@@ -12601,6 +12601,20 @@ fn zir_native_op_supported(o:ZOp,fs:ArrayList[ZirNativeFn],ret_ty:[]u8)i32{
     }
     if(@strEq(o.name,"func.call")){
         if(o.attrs.len!=1||!@strEq(o.attrs.data[0].key,"callee")){return 0;}
+        // The runtime allocation externs are lowered inline by the direct route:
+        // _zag_malloc becomes a raw mmap syscall (its result is zeroed memory,
+        // matching the arena), _zag_free a no-op.  This is what makes any program
+        // that allocates reachable at all — without it the module-wide subset
+        // gate excludes every real loop over heap memory.
+        if(@strEq(o.attrs.data[0].val,"_zag_malloc")){
+            // Result type unchecked: every value in this route lives in a full
+            // word, and the pointer-ness is a type-level fact the emitter does
+            // not depend on.
+            return (o.operands.len==1&&o.results.len==1) as i32;
+        }
+        if(@strEq(o.attrs.data[0].val,"_zag_free")){
+            return (o.operands.len==1&&o.results.len==0) as i32;
+        }
         let fi:i32=zir_native_fn_index(fs,o.attrs.data[0].val);if(fi<0){return 0;}
         let callee:ZirNativeFn=fs.data[fi];if(o.operands.len!=callee.params.len){return 0;}
         let p:i32=0;while(p<o.operands.len){if(!@strEq(o.operands.data[p].ty,callee.params.data[p].ty)){return 0;}p=p+1;}
@@ -13155,9 +13169,26 @@ fn zir_native_emit_block(out:*ArrayList[Instr],blk:ZBlock,slots:map.StringMap[i3
                 push[Instr](out,i_store(R_RBP(),zir_native_disp(slots,o.operands.data[1].name),R_RAX()));
             }
         }else if(@strEq(o.name,"func.call")){
-            let a:i32=0;while(a<o.operands.len){push[Instr](out,i_load(arg_reg(a),R_RBP(),zir_native_disp(slots,o.operands.data[a].name)));a=a+1;}
-            let na:i32=o.operands.len;if(na>6){na=6;}push[Instr](out,i_call_a(zir_native_fn_label(fs,attr_val(o,"callee")),na));
-            if(o.results.len==1){push[Instr](out,i_store(R_RBP(),zir_native_disp(slots,o.results.data[0].name),R_RAX()));}
+            if(@strEq(attr_val(o,"callee"),"_zag_malloc")){
+                // mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)
+                push[Instr](out,i_load(R_RSI(),R_RBP(),zir_native_disp(slots,o.operands.data[0].name)));
+                push[Instr](out,i_mov_imm(R_RAX(),9));
+                push[Instr](out,i_mov_imm(R_RDI(),0));
+                push[Instr](out,i_mov_imm(R_RDX(),3));
+                push[Instr](out,i_mov_imm(R_R10(),34));
+                push[Instr](out,i_mov_imm(R_R8(),0-1));
+                push[Instr](out,i_mov_imm(R_R9(),0));
+                push[Instr](out,i_syscall());
+                push[Instr](out,i_store(R_RBP(),zir_native_disp(slots,o.results.data[0].name),R_RAX()));
+            }else if(@strEq(attr_val(o,"callee"),"_zag_free")){
+                // freeing an mmap arena is a leak in the direct route: the length
+                // is not recoverable here, and the semantic difference is memory
+                // pressure, not correctness.
+            }else{
+                let a:i32=0;while(a<o.operands.len){push[Instr](out,i_load(arg_reg(a),R_RBP(),zir_native_disp(slots,o.operands.data[a].name)));a=a+1;}
+                let na:i32=o.operands.len;if(na>6){na=6;}push[Instr](out,i_call_a(zir_native_fn_label(fs,attr_val(o,"callee")),na));
+                if(o.results.len==1){push[Instr](out,i_store(R_RBP(),zir_native_disp(slots,o.results.data[0].name),R_RAX()));}
+            }
         }else if(@strEq(o.name,"func.return")){
             if(o.operands.len==1){push[Instr](out,i_load(R_RAX(),R_RBP(),zir_native_disp(slots,o.operands.data[0].name)));}
             else{push[Instr](out,i_mov_imm(R_RAX(),0));}push[Instr](out,i_jmp(epilogue));
@@ -13224,6 +13255,39 @@ fn zir_native_emit_fn(out:*ArrayList[Instr],f:ZFunc,lbl:i32,fs:ArrayList[ZirNati
     push[Instr](out,i_mov_rr(R_RSP(),R_RBP()));push[Instr](out,i_pop(R_RBP()));push[Instr](out,i_ret());
     free[ZirNativeBind](&bs);
 }
+fn zir_native_block_has_vec(blk:ZBlock)i32{
+    let i:i32=0;
+    while(i<blk.ops.len){
+        let o:ZOp=blk.ops.data[i];
+        if(o.name.len>=7){
+            let pre:[]u8="vector";
+            if(o.name.len>=7&&o.name[0]=='v'&&o.name[1]=='e'&&o.name[2]=='c'&&o.name[3]=='t'&&o.name[4]=='o'&&o.name[5]=='r'&&o.name[6]=='.'){return 1;}
+        }
+        let r:i32=0;
+        while(r<o.regions.len){
+            let b:i32=0;
+            while(b<o.regions.data[r].blocks.len){
+                if(zir_native_block_has_vec(o.regions.data[r].blocks.data[b])==1){return 1;}
+                b=b+1;}
+            r=r+1;}
+        i=i+1;}
+    return 0;
+}
+
+
+// Does the module carry any vector.* op?  The direct scalar backend exists for
+// vectorized code; a scalar-only module is STRICTLY better served by the mature
+// optimizing oracle (shrink-wrap, recursion transform, frame passes), because
+// the direct emitter is memory-resident by construction and the shared
+// optimizer cannot fully recover that shape.  fib regression measured: 285ms
+// direct vs 153ms oracle.
+fn zir_native_module_has_vec(ir:ZirAuthority)i32{
+    let i:i32=0;
+    while(i<ir.module.funcs.len){
+        if(zir_native_block_has_vec(ir.module.funcs.data[i].body)==1){return 1;}
+        i=i+1;}
+    return 0;
+}
 fn lower_zir_scalar_program(ir:ZirAuthority,dataout:*ArrayList[u8],route:*i32)ArrayList[Instr]{
     let out:ArrayList[Instr]=make[Instr](128);let fs:ArrayList[ZirNativeFn]=make[ZirNativeFn](ir.module.funcs.len+1);
     let i:i32=0;while(i<ir.module.funcs.len){let f:ZFunc=ir.module.funcs.data[i];
@@ -13253,7 +13317,8 @@ fn lower_zir_program_mode_cpu_with_route(ir:ZirAuthority,errout:*i32,dataout:*Ar
         return make[Instr](1);
     }
     if(dynamic_mode==0&&safety_checked==0&&sanitize_memory==0&&v2_edition==0&&
-       object_mode==0&&zir_native_subset_supported(ir)==1){
+       object_mode==0&&zir_native_subset_supported(ir)==1&&
+       zir_native_module_has_vec(ir)==1){
         return lower_zir_scalar_program(ir,dataout,route);
     }
     return lower_program_mode_cpu(ir.ast_bridge,errout,dataout,dynamic_mode,

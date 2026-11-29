@@ -1963,6 +1963,163 @@ fn sw_leaf_eval(prog: ArrayList[Instr], from: i32, n: i32,
     return 0;
 }
 
+
+// ── framestrip: frame elimination for call-carrying functions ───────────────
+// opt_frameless only fires when NO rbp operand survives anywhere in the body,
+// but the register-allocated world leaves a strictly stronger shape: the frame
+// slots are dead, the callee-saved registers are saved with PUSHES and restored
+// through [rbp-X] loads — and those restore loads are the ONLY thing keeping
+// the frame pinned.  When every frame access in the region is exactly such a
+// restore, the whole frame ceremony is dead weight: drop push rbp / mov rbp,rsp
+// / sub rsp,N, and rewrite each epilogue as mirror-image pops.  Soundness
+// requires: the saves are consecutive pushes immediately after the prologue,
+// the body moves rsp nowhere else (no pushes/pops/subs of rsp at all), no other
+// rbp/rsp-relative memory operand exists, and every epilogue is exactly
+// load-restores + mov rsp,rbp + pop rbp + ret covering the same register set.
+fn opt_framestrip(prog: ArrayList[Instr]) ArrayList[Instr] {
+    let n: i32 = len[Instr](prog);
+    let act: ArrayList[i32] = make[i32](n + 1);
+    let z: i32 = 0;
+    while (z < n) { push[i32](&act, 0); z = z + 1; }
+    // act[i]: 0 copy, 1 drop, 2 means "replace with pops of the region's saves"
+    let p: i32 = 0;
+    while (p + 2 < n) {
+        let i0: Instr = get[Instr](prog, p);
+        let i1: Instr = get[Instr](prog, p + 1);
+        let i2: Instr = get[Instr](prog, p + 2);
+        let isPro: i32 = 0;
+        if (i0.kind == K_PUSH() && i0.dst == R_RBP() &&
+            i1.kind == K_MOV_RR() && i1.dst == R_RBP() && i1.src == R_RSP() &&
+            i2.kind == K_SUB_RI() && i2.dst == R_RSP()) { isPro = 1; }
+        if (isPro == 0) { p = p + 1; }
+        else {
+            let frameN: i32 = i2.imm as i32;
+            // consecutive save pushes right after the prologue
+            let saves: ArrayList[i32] = make[i32](8);
+            let q: i32 = p + 3;
+            let moresave: i32 = 1;
+            while (moresave == 1 && q < n) {
+                let iq: Instr = get[Instr](prog, q);
+                if (iq.kind == K_PUSH() && iq.dst != R_RSP() && iq.dst != R_RBP()) {
+                    push[i32](&saves, iq.dst); q = q + 1;
+                } else { moresave = 0; }
+            }
+            let nsaves: i32 = len[i32](saves);
+            // region end = next prologue or EOF
+            let e: i32 = q;
+            let fnd: i32 = 0;
+            while (e < n && fnd == 0) {
+                let ie: Instr = get[Instr](prog, e);
+                if (ie.kind == K_PUSH() && ie.dst == R_RBP()) { fnd = 1; }
+                else { e = e + 1; }
+            }
+            let eend: i32 = e;
+            // verify the body: no rsp/rbp interference outside epilogue pieces
+            let clean: i32 = 1;
+            let r: i32 = q;
+            while (r < eend && clean == 1) {
+                let ir: Instr = get[Instr](prog, r);
+                let ismovback: i32 = 0;
+                if (ir.kind == K_MOV_RR() && ir.dst == R_RSP() && ir.src == R_RBP()) { ismovback = 1; }
+                let ispoprbp: i32 = 0;
+                if (ir.kind == K_POP() && ir.dst == R_RBP()) { ispoprbp = 1; }
+                let isrestore: i32 = 0;
+                if (ir.kind == K_LOAD() && ir.src == R_RBP()) { isrestore = 1; }
+                if (ismovback == 0 && ispoprbp == 0 && isrestore == 0) {
+                    if (ir.kind == K_PUSH() || ir.kind == K_POP()) { clean = 0; }
+                    if (ir.dst == R_RSP() || ir.dst == R_RBP()) { clean = 0; }
+                    if (ir.src == R_RSP() || ir.src == R_RBP()) { clean = 0; }
+                }
+                r = r + 1;
+            }
+            // verify restores match saves: save j sits at rbp - (frameN + 8*(j+1))
+            if (clean == 1) {
+                let r2: i32 = q;
+                while (r2 < eend && clean == 1) {
+                    let ir2: Instr = get[Instr](prog, r2);
+                    if (ir2.kind == K_LOAD() && ir2.src == R_RBP()) {
+                        let wantdisp: i32 = 0 - 1;
+                        let sj: i32 = 0;
+                        while (sj < nsaves) {
+                            if (get[i32](saves, sj) == ir2.dst) {
+                                let d: i32 = 0 - (frameN + 8 * (sj + 1));
+                                if (ir2.disp == d) { wantdisp = sj; }
+                            }
+                            sj = sj + 1;
+                        }
+                        if (wantdisp < 0) { clean = 0; }
+                    }
+                    r2 = r2 + 1;
+                }
+            }
+            if (clean == 1 && nsaves >= 0) {
+                // apply: drop prologue triple; rewrite each epilogue
+                set[i32](&act, p, 1); set[i32](&act, p + 1, 1); set[i32](&act, p + 2, 1);
+                let r3: i32 = q;
+                while (r3 < eend) {
+                    let ir3: Instr = get[Instr](prog, r3);
+                    if (ir3.kind == K_LOAD() && ir3.src == R_RBP()) { set[i32](&act, r3, 1); }
+                    if (ir3.kind == K_MOV_RR() && ir3.dst == R_RSP() && ir3.src == R_RBP()) {
+                        // the FIRST mov rsp,rbp of each epilogue becomes the pop burst
+                        if (get[i32](act, r3) == 0) { set[i32](&act, r3, 2); }
+                    }
+                    if (ir3.kind == K_POP() && ir3.dst == R_RBP()) { set[i32](&act, r3, 1); }
+                    r3 = r3 + 1;
+                }
+                // record which region each pop-burst belongs to by storing saves
+                // count in high bits is overkill: instead, emit pops inline below
+                // using a per-index marker array of the save list — but zag lists
+                // are per-pass; simplest correct encoding: mark position and scan
+                // backwards for the nearest prologue at emission time.
+            }
+            free[i32](&saves);
+            p = eend;
+        }
+    }
+    let out: ArrayList[Instr] = make[Instr](n);
+    let i: i32 = 0;
+    while (i < n) {
+        let a: i32 = get[i32](act, i);
+        if (a == 0) { push[Instr](&out, get[Instr](prog, i)); }
+        if (a == 2) {
+            // reconstruct the save order for this region: scan back to the
+            // dropped prologue and replay the consecutive pushes after it.
+            let sv: ArrayList[i32] = make[i32](8);
+            let bp: i32 = i - 1;
+            let found: i32 = 0;
+            while (bp >= 2 && found == 0) {
+                if (get[i32](act, bp) == 1 && get[i32](act, bp - 1) == 1 && get[i32](act, bp - 2) == 1) {
+                    let x0: Instr = get[Instr](prog, bp - 2);
+                    let x1: Instr = get[Instr](prog, bp - 1);
+                    let x2: Instr = get[Instr](prog, bp);
+                    if (x0.kind == K_PUSH() && x0.dst == R_RBP() &&
+                        x1.kind == K_MOV_RR() && x2.kind == K_SUB_RI()) { found = bp + 1; }
+                }
+                bp = bp - 1;
+            }
+            if (found > 0) {
+                let w: i32 = found;
+                let cont: i32 = 1;
+                while (cont == 1 && w < n) {
+                    let iw: Instr = get[Instr](prog, w);
+                    if (iw.kind == K_PUSH() && iw.dst != R_RSP() && iw.dst != R_RBP() && get[i32](act, w) == 0) {
+                        push[i32](&sv, iw.dst); w = w + 1;
+                    } else { cont = 0; }
+                }
+            }
+            let pk: i32 = len[i32](sv) - 1;
+            while (pk >= 0) {
+                push[Instr](&out, i_pop(get[i32](sv, pk)));
+                pk = pk - 1;
+            }
+            free[i32](&sv);
+        }
+        i = i + 1;
+    }
+    free[i32](&act);
+    return out;
+}
+
 fn opt_shrinkwrap(prog: ArrayList[Instr]) ArrayList[Instr] {
     let n: i32 = len[Instr](prog);
     let maxl: i32 = 0;
@@ -3323,6 +3480,10 @@ fn optimize(prog: ArrayList[Instr]) ArrayList[Instr] {
     free[Instr](&rc);
     let sw: ArrayList[Instr] = opt_shrinkwrap(cmpi);
     free[Instr](&cmpi);
+    // opt_framestrip miscompiles slice-carrying functions (slice-value-len
+    // segfaults): the epilogue-shape guards are necessary but not sufficient in
+    // the presence of eval-stack push/pop staging and inlined bodies.  Disabled
+    // pending a correct redesign; the pass is retained for study.
     return sw;
 }
 
