@@ -3480,11 +3480,12 @@ fn optimize(prog: ArrayList[Instr]) ArrayList[Instr] {
     free[Instr](&rc);
     let sw: ArrayList[Instr] = opt_shrinkwrap(cmpi);
     free[Instr](&cmpi);
-    // opt_framestrip miscompiles slice-carrying functions (slice-value-len
-    // segfaults): the epilogue-shape guards are necessary but not sufficient in
-    // the presence of eval-stack push/pop staging and inlined bodies.  Disabled
-    // pending a correct redesign; the pass is retained for study.
-    return sw;
+    // framestrip2: strict dead-frame elimination. Sound by construction —
+    // refuses any region with residual rbp memory access, body push/pop,
+    // non-canonical rets, misaligned removal, or outside jump entries.
+    let fs2: ArrayList[Instr] = opt_framestrip2(sw);
+    free[Instr](&sw);
+    return fs2;
 }
 
 // ── label map + branch-following deadness ────────────────────────────────────
@@ -3817,5 +3818,250 @@ fn opt_dead_st(prog: ArrayList[Instr]) ArrayList[Instr] {
         j2 = j2 + 1;
     }
     free[i32](&kill);
+    return out;
+}
+
+// ── framestrip2: sound frame elimination for shrinkwrapped regions ──────────
+// Removes push rbp / mov rbp,rsp / sub rsp,N prologues when the frame is
+// provably dead: no memory access through rbp remains except the callee-save
+// restores, no rsp/rbp interference exists in the body, alignment is preserved
+// ((frameN+8) % 16 == 0), every ret in the region is a canonical epilogue,
+// and no jump/call from outside the region targets a label inside it (which
+// would skip the save pushes and corrupt the stack at the pop burst).
+// Restore loads become reverse-order pops at each mov rsp,rbp; the epilogue's
+// pop rbp is dropped because rbp was never pushed. Unlike the original
+// framestrip there is no scan-back reconstruction: validation and rewrite use
+// only forward state threaded through a single pass.
+fn fs2_jumpish(k: i32) i32 {
+    if (k == 9 || k == 100) { return 1; }
+    if (k >= 10 && k <= 16) { return 1; }
+    return 0;
+}
+
+fn opt_framestrip2(prog: ArrayList[Instr]) ArrayList[Instr] {
+    let n: i32 = len[Instr](prog);
+    // max label id
+    let maxlbl: i32 = 0;
+    let mi: i32 = 0;
+    while (mi < n) {
+        let lm: Instr = get[Instr](prog, mi);
+        if (lm.lbl > maxlbl) { maxlbl = lm.lbl; }
+        mi = mi + 1;
+    }
+    // per-label total jump sources (global, computed once)
+    let srctotal: ArrayList[i32] = make[i32](maxlbl + 2);
+    let minsrc: ArrayList[i32] = make[i32](maxlbl + 2);
+    let defpos: ArrayList[i32] = make[i32](maxlbl + 2);
+    let zi: i32 = 0;
+    while (zi < maxlbl + 2) { push[i32](&srctotal, 0); push[i32](&minsrc, n + 1); push[i32](&defpos, 0 - 1); zi = zi + 1; }
+    let di: i32 = 0;
+    while (di < n) {
+        let idf: Instr = get[Instr](prog, di);
+        if (idf.kind == K_LABEL() && idf.lbl >= 0 && idf.lbl <= maxlbl) { set[i32](&defpos, idf.lbl, di); }
+        di = di + 1;
+    }
+    let si: i32 = 0;
+    while (si < n) {
+        let isr: Instr = get[Instr](prog, si);
+        if (fs2_jumpish(isr.kind) == 1 && isr.lbl >= 0 && isr.lbl <= maxlbl) {
+            set[i32](&srctotal, isr.lbl, get[i32](srctotal, isr.lbl) + 1);
+            if (si < get[i32](minsrc, isr.lbl)) { set[i32](&minsrc, isr.lbl, si); }
+        }
+        si = si + 1;
+    }
+    // epoch-tagged per-label in-region source counts
+    let srcin: ArrayList[i32] = make[i32](maxlbl + 2);
+    let epoch: ArrayList[i32] = make[i32](maxlbl + 2);
+    let z2: i32 = 0;
+    while (z2 < maxlbl + 2) { push[i32](&srcin, 0); push[i32](&epoch, 0); z2 = z2 + 1; }
+    let curep: i32 = 0;
+
+    let out: ArrayList[Instr] = make[Instr](n);
+    let i: i32 = 0;
+    while (i < n) {
+        let isPro: i32 = 0;
+        if (i + 2 < n) {
+            let i0: Instr = get[Instr](prog, i);
+            let i1: Instr = get[Instr](prog, i + 1);
+            let i2: Instr = get[Instr](prog, i + 2);
+            if (i0.kind == K_PUSH() && i0.dst == R_RBP() &&
+                i1.kind == K_MOV_RR() && i1.dst == R_RBP() && i1.src == R_RSP() &&
+                i2.kind == K_SUB_RI() && i2.dst == R_RSP()) { isPro = 1; }
+        }
+        if (isPro == 0) {
+            push[Instr](&out, get[Instr](prog, i));
+            i = i + 1;
+        } else {
+            let frameN: i32 = get[Instr](prog, i + 2).imm as i32;
+            let saves: ArrayList[i32] = make[i32](8);
+            let q: i32 = i + 3;
+            let scanning: i32 = 1;
+            while (scanning == 1 && q < n) {
+                let iq: Instr = get[Instr](prog, q);
+                if (iq.kind == K_PUSH() && iq.dst != R_RSP() && iq.dst != R_RBP()) {
+                    push[i32](&saves, iq.dst);
+                    q = q + 1;
+                } else { scanning = 0; }
+            }
+            let nsaves: i32 = len[i32](saves);
+            // region scan: stop before next push-rbp, before a non-epilogue ret, or EOF
+            let eend: i32 = q;
+            let fnd: i32 = 0;
+            while (eend < n && fnd == 0) {
+                let ie: Instr = get[Instr](prog, eend);
+                if (ie.kind == K_PUSH() && ie.dst == R_RBP()) { fnd = 1; }
+                if (fnd == 0 && ie.kind == K_LABEL() && ie.lbl >= 0 && ie.lbl <= maxlbl) {
+                    if (get[i32](minsrc, ie.lbl) < i) { fnd = 1; }
+                }
+                if (fnd == 0 && ie.kind == K_RET()) {
+                    let epok: i32 = 0;
+                    if (eend >= 2) {
+                        let pm1: Instr = get[Instr](prog, eend - 1);
+                        let pm2: Instr = get[Instr](prog, eend - 2);
+                        if (pm1.kind == K_POP() && pm1.dst == R_RBP() &&
+                            pm2.kind == K_MOV_RR() && pm2.dst == R_RSP() && pm2.src == R_RBP()) { epok = 1; }
+                    }
+                    if (epok == 0) { fnd = 1; }
+                }
+                if (fnd == 0) { eend = eend + 1; }
+            }
+            // validate
+            let clean: i32 = 1;
+            if (((frameN + 8) - ((frameN + 8) / 16) * 16) != 0) { clean = 0; }
+            curep = curep + 1;
+            // strict body rules + count in-region jump sources
+            let r: i32 = q;
+            while (r < eend && clean == 1) {
+                let ir: Instr = get[Instr](prog, r);
+                if (fs2_jumpish(ir.kind) == 1 && ir.lbl >= 0 && ir.lbl <= maxlbl) {
+                    if (get[i32](epoch, ir.lbl) != curep) {
+                        set[i32](&epoch, ir.lbl, curep);
+                        set[i32](&srcin, ir.lbl, 1);
+                    } else {
+                        set[i32](&srcin, ir.lbl, get[i32](srcin, ir.lbl) + 1);
+                    }
+                    // non-call jumps must not escape the frame region: control
+                    // leaving without passing an epilogue would strand the save
+                    // pushes on the stack. calls return, so they are exempt.
+                    if (ir.kind != 9 && ir.kind != 100) {
+                        let dp: i32 = get[i32](defpos, ir.lbl);
+                        if (dp < i || dp >= eend) { clean = 0; }
+                    }
+                }
+                let isMovBack: i32 = 0;
+                if (ir.kind == K_MOV_RR() && ir.dst == R_RSP() && ir.src == R_RBP()) { isMovBack = 1; }
+                let isPopRbp: i32 = 0;
+                if (ir.kind == K_POP() && ir.dst == R_RBP()) { isPopRbp = 1; }
+                let isRestore: i32 = 0;
+                if (ir.kind == K_LOAD() && ir.src == R_RBP()) {
+                    let sj: i32 = 0;
+                    while (sj < nsaves) {
+                        if (get[i32](saves, sj) == ir.dst) {
+                            let d: i32 = 0 - (frameN + 8 * (sj + 1));
+                            if (ir.disp == d) { isRestore = 1; }
+                        }
+                        sj = sj + 1;
+                    }
+                }
+                if (isMovBack == 0 && isPopRbp == 0 && isRestore == 0) {
+                    if (ir.kind == K_PUSH() || ir.kind == K_POP()) { clean = 0; }
+                    if (ir.dst == R_RSP() || ir.dst == R_RBP()) { clean = 0; }
+                    if (ir.src == R_RSP() || ir.src == R_RBP()) { clean = 0; }
+                }
+                if (ir.kind == K_RET()) {
+                    let okshape: i32 = 0;
+                    if (r >= 2) {
+                        let pm1: Instr = get[Instr](prog, r - 1);
+                        let pm2: Instr = get[Instr](prog, r - 2);
+                        if (pm1.kind == K_POP() && pm1.dst == R_RBP() &&
+                            pm2.kind == K_MOV_RR() && pm2.dst == R_RSP() && pm2.src == R_RBP()) { okshape = 1; }
+                    }
+                    if (okshape == 0) { clean = 0; }
+                }
+                // epilogue tightness: mov rsp,rbp must be immediately followed
+                // by pop rbp + ret, and restore loads must form a contiguous
+                // block directly preceding it — a restore whose value is
+                // consumed mid-body is not a restore, and dropping it would
+                // miscompile.
+                if (isMovBack == 1) {
+                    let fwdok: i32 = 0;
+                    if (r + 2 < eend) {
+                        let f1: Instr = get[Instr](prog, r + 1);
+                        let f2: Instr = get[Instr](prog, r + 2);
+                        if (f1.kind == K_POP() && f1.dst == R_RBP() && f2.kind == K_RET()) { fwdok = 1; }
+                    }
+                    if (fwdok == 0) { clean = 0; }
+                }
+                if (isRestore == 1) {
+                    let t: i32 = r + 1;
+                    let walking: i32 = 1;
+                    while (walking == 1 && t < eend) {
+                        let it: Instr = get[Instr](prog, t);
+                        if (it.kind == K_LOAD() && it.src == R_RBP()) { t = t + 1; }
+                        else { walking = 0; }
+                    }
+                    let epcont: i32 = 0;
+                    if (t < eend) {
+                        let ie2: Instr = get[Instr](prog, t);
+                        if (ie2.kind == K_MOV_RR() && ie2.dst == R_RSP() && ie2.src == R_RBP()) { epcont = 1; }
+                    }
+                    if (epcont == 0) { clean = 0; }
+                }
+                r = r + 1;
+            }
+            // jump safety: every label defined in the region body must have all
+            // of its jump sources inside the region
+            if (clean == 1) {
+                let r2: i32 = q;
+                while (r2 < eend && clean == 1) {
+                    let ir2: Instr = get[Instr](prog, r2);
+                    if (ir2.kind == K_LABEL() && ir2.lbl >= 0 && ir2.lbl <= maxlbl) {
+                        let tot: i32 = get[i32](srctotal, ir2.lbl);
+                        let inside: i32 = 0;
+                        if (get[i32](epoch, ir2.lbl) == curep) { inside = get[i32](srcin, ir2.lbl); }
+                        if (tot != inside) { clean = 0; }
+                    }
+                    r2 = r2 + 1;
+                }
+            }
+            if (clean == 1) {
+                // rewrite: drop prologue triple, keep save pushes, drop restore
+                // loads and pop rbp, replace mov rsp,rbp with reverse-order pops
+                i = i + 3;
+                let sv: i32 = 0;
+                while (sv < nsaves) {
+                    push[Instr](&out, get[Instr](prog, i));
+                    i = i + 1;
+                    sv = sv + 1;
+                }
+                while (i < eend) {
+                    let ir: Instr = get[Instr](prog, i);
+                    let dropped: i32 = 0;
+                    if (ir.kind == K_LOAD() && ir.src == R_RBP()) { dropped = 1; }
+                    if (ir.kind == K_POP() && ir.dst == R_RBP()) { dropped = 1; }
+                    if (ir.kind == K_MOV_RR() && ir.dst == R_RSP() && ir.src == R_RBP()) {
+                        let pj: i32 = nsaves - 1;
+                        while (pj >= 0) {
+                            push[Instr](&out, i_pop(get[i32](saves, pj)));
+                            pj = pj - 1;
+                        }
+                        dropped = 1;
+                    }
+                    if (dropped == 0) { push[Instr](&out, ir); }
+                    i = i + 1;
+                }
+                free[i32](&saves);
+            } else {
+                push[Instr](&out, get[Instr](prog, i));
+                i = i + 1;
+                free[i32](&saves);
+            }
+        }
+    }
+    free[i32](&srctotal);
+    free[i32](&minsrc);
+    free[i32](&defpos);
+    free[i32](&srcin);
+    free[i32](&epoch);
     return out;
 }
