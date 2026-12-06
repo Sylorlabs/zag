@@ -192,13 +192,13 @@ Missing declarations, unavailable features, unknown labels, and
 reason.
 
 An eligible `popcount` or `andn` row means only that generic-target profile
-evidence has been validated. The foreground compiler automatically consumes
-that metadata only after the exact parsed module contents, compiler image,
+evidence has been validated. The foreground compiler consumes that metadata
+for `--profile-report` after the exact parsed module contents, compiler image,
 semantic source and graph, target, semantic-plan identity, row count, and
 checksum all match. A hit has `codegen_effect=none`: it does not change
 lowering, optimization passes, machine-cache keys, emitted bytes, source, or
-target selection. `--profile-report` exposes hit/miss provenance and
-`--no-zagd-profile` disables the read. `znc suggest` still marks the evidence
+target selection. `--no-zagd-profile` disables the read and reports a miss.
+`znc suggest` still marks the evidence
 unsupported and non-automatic because there is no exact
 declaration-to-machine-region map. This is a production fail-closed metadata
 consumer, not implemented PGO code generation, auto-vectorization, or GPU

@@ -13,12 +13,15 @@ while IFS= read -r file; do
     case "$file" in
         ./tests/reference_apps/dynamic_plugin/answer_plugin.c|./tests/fixtures/macos_dylib_loader.c|\
         ./benchmarks/cases/loop_chain.c|./benchmarks/cases/loop_chain.rs|\
-        ./benchmarks/cases/loop_chain_args.c|./benchmarks/cases/loop_chain_args.rs) ;;
+        ./benchmarks/cases/loop_chain.goose|./benchmarks/cases/loop_chain_args.c|\
+        ./benchmarks/cases/loop_chain_args.rs|./benchmarks/cases/loop_chain_args.goose|\
+        ./benchmarks/cases/division_chain.c|\
+        ./benchmarks/cases/division_chain.rs|./benchmarks/cases/division_chain.goose) ;;
         *) forbidden_files=$'\n'"$file"$forbidden_files ;;
     esac
 done <<EOF
 $(find . \( -path './.git' -o -path './build' \) -prune -o -type f \
-    \( -iname '*.c' -o -iname '*.h' -o -iname '*.py' -o -iname '*.zig' -o \
+    \( -iname '*.c' -o -iname '*.h' -o -iname '*.py' -o -iname '*.zig' -o -iname '*.goose' -o \
        -iname '*.rs' -o -iname '*.js' -o -iname 'Cargo.toml' -o -iname 'Cargo.lock' \) -print)
 EOF
 

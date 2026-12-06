@@ -38,6 +38,7 @@
 @import("ncodegen_generics.zag")  // monomorphization, clone, inference, expansion
 @import("ncodegen_layout.zag")    // struct/union/enum layout, sizing, offsets
 @import("ncodegen_env.zag")       // FnSym, Env, scope, slots, break/continue
+@import("affine_loop.zag")        // opt-in bounded i32 recurrence lowering
 @import("ncodegen_scan.zag")      // frame pre-scan, type inference, runtime classification
 @import("../zir_contract.zag")    // shared typed IR contract; producer stays out of backend
 @import("../vector_contract.zag") // vector type/op/width vocabulary shared with the vector passes
@@ -469,6 +470,8 @@ struct Cg {
     sanitize_memory:i32, // checked provenance plus exit-time ordinary-allocation leak failure
     v2_edition:i32,     // 1 when the project is edition 2027 (v2 ownership rules)
     globals: *ArrayList[GlobalSym], // explicit zero-initialized v2 scalar globals
+    affine_loops: i32,
+    affine_count: i32,
 }
 
 // User globals occupy the unused tail of the writable BSS mapping.  This is
@@ -2736,6 +2739,41 @@ fn cg_lower_vsa_bin(out: *ArrayList[Instr], bb: Bin, lty: []u8, rty: []u8,
     push[Instr](out, i_push(R_RAX()));
 }
 
+// Return log2 of a positive power-of-two divisor, or -1 if it is ineligible.
+fn cg_positive_pow2_shift(divisor: i64) i32 {
+    if (divisor <= 0 || (divisor & (divisor - 1)) != 0) { return 0 - 1; }
+    let shift: i32 = 0;
+    while (divisor > 1) {
+        divisor = divisor >> 1;
+        shift = shift + 1;
+    }
+    return shift;
+}
+
+// Compute signed truncating / or % of RAX by 2^shift, for 0 <= shift <= 62.
+// A signed right shift rounds down. Bias negative dividends by 2^shift-1
+// before shifting to round towards zero. For remainder, take the biased
+// dividend's low bits and remove the bias. The bias addition cannot overflow:
+// it only adds a bounded nonnegative number to a negative dividend.
+fn cg_emit_signed_pow2_divrem(out: *ArrayList[Instr], shift: i32, is_remainder: i32) void {
+    if (shift == 0) {
+        if (is_remainder == 1) { push[Instr](out, i_mov_imm(R_RAX(), 0)); }
+        return;
+    }
+    push[Instr](out, i_mov_rr(R_RDX(), R_RAX()));
+    if (shift > 1) { push[Instr](out, i_sar_imm(R_RDX(), 63)); }
+    push[Instr](out, i_shr_imm(R_RDX(), 64 - shift));
+    push[Instr](out, i_add(R_RAX(), R_RDX()));
+    if (is_remainder == 1) {
+        let one: i64 = 1;
+        push[Instr](out, i_mov_imm(R_RCX(), (one << shift) - 1));
+        push[Instr](out, i_and(R_RAX(), R_RCX()));
+        push[Instr](out, i_sub(R_RAX(), R_RDX()));
+    } else {
+        push[Instr](out, i_sar_imm(R_RAX(), shift));
+    }
+}
+
 // ── binary operators (incl. short-circuit && / ||, optional orelse) ──────────
 fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSym], cg: *Cg) void {
     // `opt orelse default` — unwrap the optional or take the default.
@@ -2974,6 +3012,49 @@ fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSy
                     return;
                 }
                 // /, %, comparisons (non-mask ops): fall through to strict path.
+            }
+        }
+    }
+
+    // A nonnegative imm32 clears the high dword and its sign bit, so the
+    // result is already canonical as either i32 or u32.
+    if (@strEq(bb.op, "&")) {
+        switch (bb.r.*) {
+            .ilit => |literal| {
+                if (cg_is_int_text(literal.text) == 1) {
+                    let mask: i64 = cg_parse_i64(literal.text);
+                    if (mask >= 0 && mask <= 2147483647) {
+                        cg_lower_expr(out, bb.l, env, syms, cg);
+                        push[Instr](out, i_pop(R_RAX()));
+                        push[Instr](out, i_and_imm(R_RAX(), mask));
+                        push[Instr](out, i_push(R_RAX()));
+                        return;
+                    }
+                }
+            }
+            else => {}
+        }
+    }
+
+    if (@strEq(bb.op, "/") || @strEq(bb.op, "%")) {
+        let operand_ty: []u8 = cg_norm_type(lty);
+        if (@strEq(operand_ty, "i32") || @strEq(operand_ty, "i64")) {
+            switch (bb.r.*) {
+                .ilit => |literal| {
+                    // Match the literal parser used by cg_lower_expr.
+                    if (cg_is_int_text(literal.text) == 1) {
+                        let shift: i32 = cg_positive_pow2_shift(cg_parse_i64(literal.text));
+                        if (shift >= 0) {
+                            cg_lower_expr(out, bb.l, env, syms, cg);
+                            push[Instr](out, i_pop(R_RAX()));
+                            cg_emit_signed_pow2_divrem(out, shift, @strEq(bb.op, "%") as i32);
+                            cg_emit_norm_scalar_for_ty(out, operand_ty, R_RAX());
+                            push[Instr](out, i_push(R_RAX()));
+                            return;
+                        }
+                    }
+                }
+                else => {}
             }
         }
     }
@@ -7634,6 +7715,46 @@ fn cg_lower_block(out: *ArrayList[Instr], body: ArrayList[*Node], env: *Env, sym
     }
 }
 
+// The root block has the whole prefix needed to rule out earlier exposure of
+// the two frame slots. After a non-initializer, don't admit any more loops.
+fn cg_lower_affine_root(out: *ArrayList[Instr], body: ArrayList[*Node],
+    env: *Env, syms: ArrayList[FnSym], cg: *Cg) void {
+    let prefix_pure: i32 = 1;
+    let i: i32 = 0;
+    while (i < body.len) {
+        let stmt: *Node = body.data[i];
+        let optimized: i32 = 0;
+        if (prefix_pure == 1 && affine_prefix_let(stmt, env.*) != 1) {
+            prefix_pure = 0;
+            switch (stmt.*) {
+                .while_ => |w| {
+                    let plan: AffineLoop = affine_plan(w, body, i, env.*);
+                    if (plan.form.valid == 1) {
+                        optimized = 1;
+                        cg.*.affine_count = cg.*.affine_count + 1;
+                        if (plan.start != affine_unknown_bound() && plan.bound != affine_unknown_bound()) {
+                            affine_emit_static(out, plan);
+                        } else {
+                            let fallback: i32 = cg_fresh(cg);
+                            let end: i32 = cg_fresh(cg);
+                            let loop: i32 = cg_fresh(cg);
+                            let square: i32 = cg_fresh(cg);
+                            let done: i32 = cg_fresh(cg);
+                            affine_emit_runtime(out, plan, fallback, end, loop, square, done);
+                            push[Instr](out, i_label(fallback));
+                            cg_lower_stmt(out, stmt, env, syms, cg);
+                            push[Instr](out, i_label(end));
+                        }
+                    }
+                }
+                else => {}
+            }
+        }
+        if (optimized == 0) { cg_lower_stmt(out, stmt, env, syms, cg); }
+        i = i + 1;
+    }
+}
+
 // Lower a nested lexical block with its own binding layer. Frame slots remain
 // allocated (frame_words is monotonic), but names introduced in the block are
 // removed from lookup when control leaves it, revealing any outer binding with
@@ -7879,7 +8000,11 @@ fn cg_lower_fn(out: *ArrayList[Instr], f: FnDecl, lbl: i32, syms: ArrayList[FnSy
         push[Instr](out, i_jmp(async_init_lbl));
         push[Instr](out, i_label(async_body_lbl));
     }
-    cg_lower_block(out, f.body, &env, syms, cg);
+    if (cg.*.affine_loops == 1 && is_clos == 0 && has_async_tasks == 0) {
+        cg_lower_affine_root(out, f.body, &env, syms, cg);
+    } else {
+        cg_lower_block(out, f.body, &env, syms, cg);
+    }
 
     // Exact async-local displacements are known only after lowering. Keep the
     // initialization block inside this function's pre-epilogue region so the
@@ -11632,6 +11757,16 @@ fn cg_numeric_rt3_src() []u8 {
 }
 
 fn lower_program_mode_cpu(decls0in: ArrayList[*Node], errout: *i32, dataout: *ArrayList[u8], dynamic_mode: i32,allow_popcnt:i32,allow_bmi1:i32,allow_avx2:i32,safety_checked:i32,sanitize_memory:i32,v2_edition:i32,object_mode:i32) ArrayList[Instr] {
+    let affine_count: i32 = 0;
+    return lower_program_mode_cpu_affine(decls0in, errout, dataout, dynamic_mode,
+        allow_popcnt, allow_bmi1, allow_avx2, safety_checked, sanitize_memory,
+        v2_edition, object_mode, 0, &affine_count);
+}
+
+fn lower_program_mode_cpu_affine(decls0in: ArrayList[*Node], errout: *i32, dataout: *ArrayList[u8],
+    dynamic_mode: i32, allow_popcnt: i32, allow_bmi1: i32, allow_avx2: i32, safety_checked: i32,
+    sanitize_memory: i32, v2_edition: i32, object_mode: i32, affine_loops: i32,
+    affine_count: *i32) ArrayList[Instr] {
     let out: ArrayList[Instr] = make[Instr](128);
     let top_err: i32 = 0;
 
@@ -11848,6 +11983,9 @@ fn lower_program_mode_cpu(decls0in: ArrayList[*Node], errout: *i32, dataout: *Ar
         .sanitize_memory=sanitize_memory,
         .v2_edition=v2_edition,
         .globals=&globals,
+        .affine_loops=(affine_loops==1&&dynamic_mode==0&&object_mode==0&&
+            safety_checked==0&&sanitize_memory==0&&v2_edition==0) as i32,
+        .affine_count=0,
     };
     cg_collect_globals(decls, &cg, &globals);
 
@@ -11942,6 +12080,7 @@ fn lower_program_mode_cpu(decls0in: ArrayList[*Node], errout: *i32, dataout: *Ar
     cg_emit_native_rt(&out, &cg);
 
     errout.* = cg.err;
+    affine_count.* = cg.affine_count;
     cg_release_program_indexes(&syms,&rt_used,&dynamic_names);
     free[GlobalSym](&globals);
     return out;
@@ -12538,9 +12677,22 @@ fn zir_native_collect_block_slots(blk:ZBlock,bs:*ArrayList[ZirNativeBind],words:
         let ri:i32=0;while(ri<o.regions.len){let region:ZRegion=o.regions.data[ri];let bi:i32=0;
             while(bi<region.blocks.len){zir_native_collect_block_slots(region.blocks.data[bi],bs,words);bi=bi+1;}ri=ri+1;}i=i+1;}
 }
+// A literal RHS is emitted directly before its user. Match the exact SSA
+// name so any other producer, including a nearby unrelated constant, falls
+// back to the normal division path.
+fn zir_native_divisor_shift(blk: ZBlock, at: i32, rhs: ZVal) i32 {
+    if (at == 0) { return 0 - 1; }
+    let candidate: ZOp = blk.ops.data[at - 1];
+    if (!@strEq(candidate.name, "arith.constant") || candidate.results.len != 1 ||
+        !@strEq(candidate.results.data[0].name, rhs.name)) { return 0 - 1; }
+    return cg_positive_pow2_shift(cg_parse_i64(attr_val(candidate, "value")));
+}
+
 fn zir_native_block_has_div(blk:ZBlock)i32{
     let i:i32=0;while(i<blk.ops.len){let o:ZOp=blk.ops.data[i];
-        if(@strEq(o.name,"arith.divsi")||@strEq(o.name,"arith.remsi")){return 1;}
+        if(@strEq(o.name,"arith.divsi")||@strEq(o.name,"arith.remsi")){
+            if(zir_native_divisor_shift(blk,i,o.operands.data[1])<0){return 1;}
+        }
         let r:i32=0;while(r<o.regions.len){let region:ZRegion=o.regions.data[r];let b:i32=0;
             while(b<region.blocks.len){if(zir_native_block_has_div(region.blocks.data[b])==1){return 1;}b=b+1;}r=r+1;}i=i+1;}
     return 0;
@@ -12651,11 +12803,17 @@ fn zir_native_emit_block(out:*ArrayList[Instr],blk:ZBlock,slots:map.StringMap[i3
                  @strEq(o.name,"arith.muli")||@strEq(o.name,"arith.divsi")||
                  @strEq(o.name,"arith.remsi")||@strEq(o.name,"arith.cmpi")){
             push[Instr](out,i_load(R_RAX(),R_RBP(),zir_native_disp(slots,o.operands.data[0].name)));
-            push[Instr](out,i_load(R_RCX(),R_RBP(),zir_native_disp(slots,o.operands.data[1].name)));
-            if(@strEq(o.name,"arith.addi")){push[Instr](out,i_add(R_RAX(),R_RCX()));}
+            let div_rem: i32 = (@strEq(o.name,"arith.divsi") || @strEq(o.name,"arith.remsi")) as i32;
+            let shift: i32 = 0 - 1;
+            if (div_rem == 1) { shift = zir_native_divisor_shift(blk, i, o.operands.data[1]); }
+            if (shift < 0) {
+                push[Instr](out,i_load(R_RCX(),R_RBP(),zir_native_disp(slots,o.operands.data[1].name)));
+            }
+            if (shift >= 0) { cg_emit_signed_pow2_divrem(out, shift, @strEq(o.name,"arith.remsi") as i32); }
+            else if(@strEq(o.name,"arith.addi")){push[Instr](out,i_add(R_RAX(),R_RCX()));}
             else if(@strEq(o.name,"arith.subi")){push[Instr](out,i_sub(R_RAX(),R_RCX()));}
             else if(@strEq(o.name,"arith.muli")){push[Instr](out,i_imul(R_RAX(),R_RCX()));}
-            else if(@strEq(o.name,"arith.divsi")||@strEq(o.name,"arith.remsi")){
+            else if(div_rem==1){
                 let nonzero:i32=next.*;next.*=next.*+1;let normal:i32=next.*;next.*=next.*+1;
                 let done:i32=next.*;next.*=next.*+1;push[Instr](out,i_cmp_imm(R_RCX(),0));
                 push[Instr](out,i_jne(nonzero));push[Instr](out,i_call(div0_lbl));push[Instr](out,i_label(nonzero));
@@ -12910,4 +13068,19 @@ fn lower_zir_program_mode_cpu(ir:ZirAuthority,errout:*i32,dataout:*ArrayList[u8]
     let route:i32=0;return lower_zir_program_mode_cpu_with_route(ir,errout,dataout,
         dynamic_mode,allow_popcnt,allow_bmi1,allow_avx2,safety_checked,sanitize_memory,
         v2_edition,object_mode,&route);
+}
+
+// The experiment consumes the checked AST bridge only. Leave direct ZIR
+// selection and admission rules as they are on the ordinary build path.
+fn lower_zir_program_mode_cpu_affine(ir: ZirAuthority, errors: *i32, data: *ArrayList[u8],
+    dynamic_mode: i32, popcnt: i32, bmi1: i32, avx2: i32, safety_checked: i32,
+    sanitize_memory: i32, v2_edition: i32, object_mode: i32, affine_loops: i32,
+    affine_count: *i32) ArrayList[Instr] {
+    if (affine_loops != 1 || dynamic_mode != 0 || safety_checked != 0 || sanitize_memory != 0 ||
+        v2_edition != 0 || object_mode != 0 || ir.valid == 0 || zir_native_subset_supported(ir) == 1) {
+        return lower_zir_program_mode_cpu(ir, errors, data, dynamic_mode, popcnt, bmi1, avx2,
+            safety_checked, sanitize_memory, v2_edition, object_mode);
+    }
+    return lower_program_mode_cpu_affine(ir.ast_bridge, errors, data, 0,
+        popcnt, bmi1, avx2, 0, 0, 0, 0, 1, affine_count);
 }

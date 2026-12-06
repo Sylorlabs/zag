@@ -8,9 +8,8 @@ out="$tmp/zagd_profile_test"
 "$compiler" selfhost/zagd_profile_test.zag -o "$out" --no-zagd >/dev/null
 "$out"
 
-# The build path consumes profile data automatically but reports an ordinary
-# fail-closed miss when no exact current v3 plan exists. Opt-out remains an
-# explicit, painless one-shot choice and neither path changes executable truth.
+# The foreground report records a miss when no exact current v3 plan exists.
+# Ordinary, reporting and opt-out builds emit the same bytes.
 mkdir -p "$tmp/project"
 printf 'name = "foreground-profile-fixture"\n' >"$tmp/project/zag.mod"
 printf 'fn main() i32 { return 17; }\n' >"$tmp/project/main.zag"
@@ -26,4 +25,7 @@ test "$rc" -eq 17
     --no-zagd-profile --no-zagd --no-analyze --no-foreground-cache >"$tmp/disabled.log"
 grep -q '^znc profile: METADATA-MISS reason=disabled-by-command codegen_effect=none cache_key_effect=none$' "$tmp/disabled.log"
 cmp "$tmp/project/app" "$tmp/project/app-disabled"
+"$compiler" "$tmp/project/main.zag" -o "$tmp/project/app-quiet" +    --no-zagd --no-analyze --no-foreground-cache >"$tmp/quiet.log"
+if grep -q '^znc profile:' "$tmp/quiet.log"; then exit 1; fi
+cmp "$tmp/project/app" "$tmp/project/app-quiet"
 echo 'zagd foreground profile integration: PASS'

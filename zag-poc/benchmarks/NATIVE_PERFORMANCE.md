@@ -46,13 +46,64 @@ also fused eight updates in the fixed-trip loop and moved the mask out of
 the hot loop. This confirms that the amount of work depends on both the
 toolchain and the input model.
 
+## Native backend results
+
+Each runtime row used the same source within Zag, an exact output witness,
+and a separate comparison campaign. The Zag candidates were built through a
+focused driver around the repository parser, native lowerer, register
+allocator, optimizer, and ELF writer. Full compiler-driver and self-host
+qualification are tracked in the draft PR.
+
+| Workload | Tracked Zag seed or same backend with pass off | Changed Zag backend | Other same-workload runs |
+| --- | ---: | ---: | --- |
+| Fixed-trip recurrence, scalar width and mask instruction changes | 284.51 ms | 98.80 ms | C 43.83 ms, C++ 44.17 ms, Goose 44.21 ms, Rust 5.04 ms |
+| Runtime-input recurrence, opt-in affine recognition | 283.30 ms | 1.46 ms | C 43.88 ms, C++ 43.82 ms, Goose 44.03–44.26 ms, Rust 10.83 ms |
+| Signed division and remainder by constants | 379.0 ms | 169.0 ms | C 180.0 ms, C++ 179.0 ms, Rust 184.0 ms, checked Rust 158.0 ms, Goose 156.0–160.0 ms |
+
+The scalar campaign used 35 interleaved runs on CPU 0 and compared the
+tracked seed with the focused backend. It still executed all 50 million
+steps. Disassembly showed the dedicated dword extensions and the immediate
+mask. The kernel remains behind the optimized references.
+
+The affine campaign used 35 interleaved runs on CPU 1, with the exact same
+ordinary source and compiler harness for both Zag modes. The pass replaced
+one runtime-input loop using affine composition and preserved the state and
+counter when the input requested zero trips. The optimized process wall time
+was startup dominated. Child CPU medians were 282.78 ms with the pass off and
+0.16 ms with it on. Hand-written fast-forward controls in all five languages
+took 1.30–1.94 ms wall time. The experiment shows the effect of automatically
+recognizing the fast-forward algorithm on this loop family.
+
+The division row uses 30 alternating pairs per comparison on CPU 2. The
+candidate timings ranged from 169.0 to 174.5 ms across those pairs. The
+compiler replaced two hot-loop signed divides with exact shift and arithmetic
+sequences. A machine-code differential checked 943,760 quotient and remainder
+results over the positive power-of-two divisors for i32 and i64. The test
+exercised ZIR direct and AST bridge paths, runtime values, and integer limits.
+The zero-divisor trap also matched. The exact commands are in the
+[benchmark protocol](README.md).
+
+## Cold compiler experiments
+
+Indexing declarations by name changed the isolated arity and duplicate
+checks from repeated scans to map lookups. Across 31 alternating runs on
+2,048 generated declarations, those passes took 144 ms before and 14 ms after.
+The diagnostic output matched byte for byte. This measures the two passes.
+
+The compiler-image hash alone took 135 ms on the tracked 8.3 MB executable.
+It now runs when the machine-code cache or an explicit profile report needs
+that identity. When both need it they share the same digest. Two exact
+reciprocal-multiplication alternatives to the hash ran slower. The existing
+hash algorithm preserves cache compatibility.
+
 ## Experiments
 
 **Scalar instruction selection.** Use `movsxd` and a 32-bit register
 move for canonical signed and unsigned 32-bit words. Look separately at
 stack traffic before claiming any instruction-selection gain. PR #37 is
 prior Zag work on both problems and includes broader ABI and runtime changes.
-The dword forms in draft PR #38 were verified on low and extended registers.
+The dword forms in [draft PR #38](https://github.com/Sylorlabs/zag/pull/38)
+were verified on low and extended registers.
 Independent 64-bit bit-vector checks found no counterexample to either
 replacement.
 
