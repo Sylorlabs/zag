@@ -56,10 +56,39 @@ nt "while loop"      'fn main() i32 { let s: i32 = 0; let i: i32 = 1; while (i <
 nt "continue nested" 'fn main() i32 { let i: i32 = 0; let s: i32 = 0; while (i < 8) { i = i + 1; if (i % 2 == 0) { continue; } let j: i32 = 0; while (j < 3) { j = j + 1; if (j == 2) { continue; } s = s + 1; } } return s; }' 8
 nt "factorial"       'fn fact(n: i32) i32 { if (n < 2) { return 1; } return n * fact(n - 1); } fn main() i32 { return fact(5); }' 120
 nt "div and mod"     'fn main() i32 { return (100 / 7) + (100 % 7); }' 16
+nt "wide signed literal division" 'fn check(n: i64) i32 { let d: i64 = 4611686018427387904; if (n / 4611686018427387904 != n / d || n % 4611686018427387904 != n % d) { return 1; } if (n / 0x8 != -1152921504606846975 || n % 0x8 != -7) { return 2; } return 42; } fn main() i32 { return check(0 - 9223372036854775807); }' 42
+nto "remainder by one evaluates dividend" 'fn next() i64 { print_int(42); return 11; } fn main() i32 { return (next() % 1) as i32; }' "42" 0
 # Gap 6: i32 overflow must wrap at 32 bits — `x as i64` sign-extends the low
 # dword (LCG step from GAPS.md). Before the fix, x as i64 read the full 64-bit
 # product and printed 205497925614448 instead of 920370032.
 nto "i32 overflow wrap" 'fn main() i32 { let x: i32 = 123456789; x = x * 1664525 + 1013904223; _zag_println(_zag_i64_to_str(x as i64)); return 0; }' "920370032" 0
+nt "signed and unsigned dword extension" '
+fn signed(x: i64) i64 { let y: i32 = x as i32; return y as i64; }
+fn unsigned(x: i64) u64 { let y: u32 = x as u32; return y as u64; }
+fn main() i32 {
+    if (signed(6459228160) != (0 - 2130706432)) { return 1; }
+    if (signed(4294967295) != (0 - 1)) { return 2; }
+    if (signed(4294967296) != 0) { return 3; }
+    if (unsigned(8589934591) != (4294967295 as u64)) { return 4; }
+    if (unsigned(4294967296) != (0 as u64)) { return 5; }
+    let hi: i64 = 6442450944;
+    if (((hi as i32) as i64) != (0 - 2147483648)) { return 6; }
+    return 0;
+}' 0
+nt "low mask preserves result across a signed wrap" '
+fn mask(x: i32) i64 {
+    let y: i32 = (x * 33 + 17) & 16777215;
+    return y as i64;
+}
+fn wider_mask(x: i64) i64 { return x & 6442450943; }
+fn small_mask(x: i32) i32 { return x & 127; }
+fn main() i32 {
+    if (mask(2147483647) != 16777200) { return 1; }
+    if (mask(0 - 2147483648) != 17) { return 2; }
+    if (wider_mask(0 - 1) != 6442450943) { return 3; }
+    if (small_mask(0 - 1) != 127) { return 4; }
+    return 0;
+}' 0
 nt "unary minus"     'fn main() i32 { let a: i32 = 50; return 0 - a + 57; }' 7
 nt "nested if/else"  'fn main() i32 { let x: i32 = 7; if (x < 5) { return 1; } else if (x < 10) { return 99; } else { return 2; } }' 99
 
@@ -497,6 +526,13 @@ else
     fi
 fi
 rm -f "$WORK/zag_embed_test" "$WORK/embed_test.zag"
+
+echo "── experimental affine loop regression ──"
+if ZNC="$ZNC" bash tests/run_affine_loops.sh; then
+    pass=$((pass+1))
+else
+    echo "  XX  experimental affine loop regression failed"; fail=$((fail+1))
+fi
 
 echo "════ native pass=$pass fail=$fail ════"
 [ "$fail" -eq 0 ]

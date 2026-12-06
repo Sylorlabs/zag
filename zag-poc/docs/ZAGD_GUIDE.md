@@ -188,11 +188,11 @@ checksum-bound `profile-plan.record`. The v3 plan binds its samples to the
 daemon executable, exact sibling `znc` image, compiler version, semantic source
 and complete graph, and CPU cache key. Each hot label must match a current
 semantic function declaration; absent labels and unavailable features are
-shown as rejected rows with a reason. A foreground build automatically reads
-this record as metadata only. It rejects any compiler, parsed-module, source,
-graph, semantic-identity, target, row, or checksum mismatch and never feeds the
-record into code generation or the machine-cache key. Use `--profile-report`
-to inspect the decision or `--no-zagd-profile` to disable the read.
+shown as rejected rows with a reason. A foreground build reads this record
+when `--profile-report` is requested. It rejects any compiler, parsed-module,
+source, graph, semantic-identity, target, row, or checksum mismatch. The record
+has no effect on code generation or the machine-cache key. Add
+`--no-zagd-profile` to report a miss without reading the record.
 `znc suggest` exposes a current profile plan as
 `profile-guided-hot-regions`, always with `supported=false` and
 `automatic=false`: it is reviewable PGO evidence, not a PGO rewrite. It does
