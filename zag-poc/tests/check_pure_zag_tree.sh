@@ -5,12 +5,14 @@ cd "$(dirname "$0")/.."
 
 fail=0
 
-# These two external-loader fixtures provide independent C ABI oracles. Keep
-# the exceptions exact: production compiler and runtime code remains Zag.
+# The external-loader fixtures are independent C ABI oracles. The benchmark
+# exceptions are a standalone C reference and a timing harness. Use exact paths
+# so compiler and runtime implementations still have to be Zag.
 forbidden_files=
 while IFS= read -r file; do
     case "$file" in
         ./tests/reference_apps/dynamic_plugin/answer_plugin.c|./tests/fixtures/macos_dylib_loader.c) ;;
+        ./benchmarks/cases/loop_chain.c|./benchmarks/run_vector_reduction.py) ;;
         *) forbidden_files=$'\n'"$file"$forbidden_files ;;
     esac
 done <<EOF
@@ -24,7 +26,7 @@ if [ -n "$forbidden_files" ]; then
     echo "$forbidden_files"
     fail=1
 else
-    echo "ok no non-Zag implementation files; only the two explicit C ABI fixtures are allowed"
+    echo "ok no non-Zag implementation files beyond the explicit test and benchmark oracles"
 fi
 
 for path in zagc selfhost/zagc selfhost/zagc.zag selfhost/codegen.zag std/runtime.c \
