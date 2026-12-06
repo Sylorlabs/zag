@@ -30,12 +30,31 @@ Compare compiler changes with a compiler rebuilt from the corresponding
 source revision. The tracked seed is a deployment baseline. It predates
 some features in the tree and cannot serve as the only compiler baseline.
 
+The runtime-input fixture takes the initial state and iteration count as
+arguments. Its matched references agreed with an independent iterative oracle
+on 49 input pairs and rejected 12 malformed input sets. In a separate
+35-sample campaign on the same VM during compiler builds, the 50-million-step
+input took 672.78 ms in the tracked Zag seed, 101.92 ms in GCC C, 103.16 ms in
+G++ C++, 101.37 ms in default Goose, 108.07 ms in GCC-native Goose, and
+24.32 ms in default Rust. Rust with overflow checks took 168.47 ms for
+the runtime-input loop. Default Rust fused eight updates per iteration
+there, while the checked build used the original update. Compare times
+within each campaign because the VM load differed.
+
+An independent Clang-based C build using Zig 0.17.1's `zig cc -O3 -march=native`
+also fused eight updates in the fixed-trip loop and moved the mask out of
+the hot loop. This confirms that the amount of work depends on both the
+toolchain and the input model.
+
 ## Experiments
 
 **Scalar instruction selection.** Use `movsxd` and a 32-bit register
 move for canonical signed and unsigned 32-bit words. Look separately at
 stack traffic before claiming any instruction-selection gain. PR #37 is
 prior Zag work on both problems and includes broader ABI and runtime changes.
+The dword forms in draft PR #38 were verified on low and extended registers.
+Independent 64-bit bit-vector checks found no counterexample to either
+replacement.
 
 **Dword range facts.** For `0 ≤ mask ≤ 2^31−1`, the full-word result of
 `x & mask` is already a valid signed and unsigned dword. With flag-free

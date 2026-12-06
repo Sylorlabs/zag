@@ -12,7 +12,8 @@ forbidden_files=
 while IFS= read -r file; do
     case "$file" in
         ./tests/reference_apps/dynamic_plugin/answer_plugin.c|./tests/fixtures/macos_dylib_loader.c|\
-        ./benchmarks/cases/loop_chain.c|./benchmarks/cases/loop_chain.rs) ;;
+        ./benchmarks/cases/loop_chain.c|./benchmarks/cases/loop_chain.rs|\
+        ./benchmarks/cases/loop_chain_args.c|./benchmarks/cases/loop_chain_args.rs) ;;
         *) forbidden_files=$'\n'"$file"$forbidden_files ;;
     esac
 done <<EOF
