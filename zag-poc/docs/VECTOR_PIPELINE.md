@@ -94,48 +94,50 @@ Twelve reject codes gate it. The load-bearing ones are the alias rules:
   (7) that is the proof permitting a *wider* load: the `LANES`-element window is
   contiguous, inside one array, and overlaps no other access.
 
-ZR_NOOP (5) refuses a **floating-point** accumulator outright. A lane-parallel
-float carry plus a horizontal sum is not the scalar left-to-right sum, and the
-accumulator is read after the loop, so the program would compute a different
-number. Integer accumulation is accepted because wrapping integer addition is
-associative — that is the whole reason the pattern is sound for `i32` and not
-for `f32`.
+ZR_NOOP (5) requires a wrapping integer sum. The main loop adds loaded
+elements into zero-initialized lanes, then adds their total to the scalar
+accumulator. Its proof uses associativity modulo the integer width. A product
+needs a different identity and fold, and floating-point addition requires
+preserving the scalar order. The pass also refuses additional stores, an
+index read after the IV increment, and a preheader that may change the zero
+starting index.
 
-### The transform, and why it needs no phi and no peeling
+### The vector main loop and scalar tail
 
-The pass inserts a **vector main loop** before the original loop and leaves the
-original loop in place as the **epilogue**:
+The pass computes a bound rounded down to a multiple of the power-of-two lane
+count. The main loop reads full groups of lanes, and the original scalar loop
+processes the remaining elements. The structure below shows the four-lane case.
 
 ```mlir
 %vl = arith.constant 4 : i32
-scf.while { %i = memref.load %iv[]; %e = arith.addi %i, %vl; %f = arith.cmpi sle, %e, %n; scf.condition(%f) }
+%mask = arith.constant -4 : i32
+%end = arith.andi %n, %mask : i32
+%lane_sums = memref.alloca() : memref<vector<i32,4>>
+scf.while { %i = memref.load %iv[]; %f = arith.cmpi slt, %i, %end; scf.condition(%f) }
         do {
   %i2    = memref.load %iv[]
-  %acc   = memref.load %acc[] {splat = "1"}
-  %vacc  = vector.splat %acc     {lanes = "4", elem = "i32"} : vector<i32,4>
+  %vacc  = memref.load %lane_sums[] : memref<vector<i32,4>>
   %vptr  = vector.splat %a, %i2  {lanes = "4", elem = "i32", stride = "unit"} : vector<*i32,4>
   %vval  = vector.broadcast %vptr[] {lanes = "4"} : vector<i32,4>
   %vres  = vector.add %vacc, %vval : vector<i32,4>
-  memref.store %vres, %acc[] {reduce = "add"}
+  memref.store %vres, %lane_sums[] : memref<vector<i32,4>>
   %i3    = arith.addi %i2, %vl
   memref.store %i3, %iv[]
   scf.yield }
+%total = memref.load %lane_sums[] : memref<vector<i32,4>>
+memref.store %total, %acc[] {reduce = "add"}
 scf.while { ...the ORIGINAL loop, byte for byte... }
 ```
 
-Two properties make this sound and cheap:
-
-1. **The induction variable lives in memory.** The vector loop advances
-   `%iv_slot`; the epilogue then reads the advanced value. Sequencing is
-   automatic, so there is no phi to construct and no peel/peel-remainder
-   bookkeeping for an unknown trip count.
-2. **The `sle` guard cannot overrun.** The main loop runs only while
-   `i + LANES <= n`, so it covers exactly `[0, LANES*floor(n/LANES))`. Every
-   index in that range gets the identical per-lane operation in the identical
-   order, and the untouched scalar loop handles the tail.
+For a nonnegative bound `n` and lane count `L`, `n & -L` equals
+`L * floor(n / L)` and lies in `[0, n]`. The induction variable advances
+by `L` and reaches that bound exactly, so every addition of `L` fits in
+signed `i32`. For a negative `n`, the aligned bound remains negative and
+the zero starting index skips both loops. The original loop receives the
+advanced induction variable and folded accumulator through their stack slots.
 
 The generated MLIR is checked by the same def-before-use verifier as everything
-else; fresh `%v<N>` names continue past the maximum already used in the function.
+else. Fresh `%v<N>` names continue past the maximum already used in the function.
 
 ## 3. CPU-width lowering — the ladder
 
@@ -182,8 +184,8 @@ vector liveness is wired in"*. They are gone, replaced by a real model.
 
 ## 5. Machine encoders
 
-x86 gains a generalized VEX emitter (L=0/1/2), a full **EVEX** emitter for
-512-bit (P0/P1/P2 with the correct inverted `R̄/X̄/B̄/R̄'`/`V̄'`, `L'L`, and a
+The x86 reduction uses legacy SSE2 at 128 bits, VEX at 256 bits, and EVEX at
+512 bits. The encoder handles the wider forms (P0/P1/P2 with the correct inverted `R̄/X̄/B̄/R̄'`/`V̄'`, `L'L`, and a
 zero `aaa`), scaled-index SIB forms for `[base + index*scale + disp]`, and
 width-parameteric forms of every packed op. A combination with no valid encoding
 emits **nothing** and records an error — never a partial or wrong encoding.
@@ -263,26 +265,28 @@ memref.store %f, %acc[] {elem="i32", reduce="add"}  # the ONE fold
 ```
 
 ```asm
-vpxor       %xmm15, %xmm15, %xmm15      # the slot starts zeroed
-vmovdqu     %xmm15, -72(%rbp)
-loop:                                    # ── vector main loop ──
-  vmovdqu   -72(%rbp), %xmm0             #   the carried partial sums
-  vmovdqu   (%rcx,%rdx,8), %xmm1         #   the window: base + index*8
-  vpaddq    %xmm1, %xmm0, %xmm2          #   two word additions at once
-  vmovdqu   %xmm2, -72(%rbp)             #   back to the slot
+pxor       %xmm15, %xmm15              # the slot starts zeroed
+movdqu     %xmm15, -72(%rbp)
+loop:                                   # vector main loop
+  movdqu   -72(%rbp), %xmm0             # the carried partial sums
+  movdqu   (%rcx,%rdx,8), %xmm1         # the window: base + index*8
+  movdqa   %xmm0, %xmm2
+  paddq    %xmm1, %xmm2                 # two word additions at once
+  movdqu   %xmm2, -72(%rbp)             # back to the slot
   ...
-  jmp        loop
-vmovdqu     -72(%rbp), %xmm0             # ── the single fold, AFTER the loop ──
-vpshufd     $78, %xmm0, %xmm15           #   [2,3,0,1] swaps the word pair
-vpaddq      %xmm0, %xmm15, %xmm15
-vpextrq     $0, %xmm15, %rcx             #   one extraction per 128-bit chunk
+  jmp      loop
+movdqu     -72(%rbp), %xmm0             # fold after the loop
+pshufd     $78, %xmm0, %xmm15           # [2,3,0,1] swaps the word pair
+paddq      %xmm0, %xmm15
+movq       %xmm15, %rcx                # low qword contains the pair total
 ```
 
-`vpshufd $0x4E` is what makes the fold cheap: it permutes 32-bit lanes, but
-`[2,3,0,1]` **within each 128-bit chunk** swaps the two 64-bit halves. One
-existing shuffle opcode halves a word pair, so the fold is one shuffle, one add
-and one extraction per chunk — 1/2/4 extractions at 128/256/512 bits. No second
-shuffle family is needed.
+`pshufd $0x4E` permutes 32-bit lanes. The pattern `[2,3,0,1]` swaps the two
+64-bit halves within each 128-bit chunk, which a word add then totals. The
+128-, 256-, and 512-bit folds read one, two, and four chunk totals respectively.
+At 512 bits, extracting an upper chunk into the scratch register replaces its
+previous vector. The fold rebuilds the pair sums from the original accumulator
+before each subsequent upper-chunk extraction.
 
 A store of a vector into a **vector** slot and a store of a vector into a
 **scalar** slot are different instructions with different meanings, and the
@@ -312,17 +316,16 @@ language-semantics decision rather than a vector-pipeline one.
 
 ### Runtime proof
 
-`tests/run_vector_equiv_x86_64.sh` builds `tests/vectorize_equiv.zag` twice for
-x86-64 and **runs both** under an amd64 emulator. Each build compares its own
-vectorized sum against its own scalar reference over the same memory, across 18
-trip counts chosen at the boundaries that matter (below one vector, exactly one,
-one plus a tail, exact multiples, multiples plus a tail).
+`tests/run_vector_equiv_x86_64.sh` builds `tests/vectorize_equiv.zag` with and
+without vectorization at each declared x86-64 width. It executes directly on
+Linux x86-64 and can use Docker elsewhere. The fixture compares the sum against
+a scalar reference for zero and negative trip counts, full lane groups, and
+scalar tails. It also checks four nearby shapes that must stay scalar.
 
 This is the only check in the suite that proves the emitted code *computes*
 anything, and it is the check that found the bugs under **Fixed**. It also
-asserts the fixture really was vectorized, because a silent fall back to the
-scalar path would make every exit code 0 and prove nothing. It skips, rather than
-fails, where no amd64 emulator is available.
+asserts that the fixture reaches the ZIR-direct lowering with a vector load.
+It skips on hosts without native execution or a usable Docker executor.
 
 A fixture that has fallen back is silent, and the fallback names its reason: a
 `refusal=<op>` on the `lowering=` line says which op the ZIR-direct route would
@@ -424,13 +427,10 @@ hand-written SSE2 program exits 0 under the same harness, while AVX2 and AVX-512
 probes exit 132 (`128 + SIGILL`). `QEMU_CPU=Haswell|Skylake-Server|Icelake-Server|max`
 does not change it.
 
-`tests/run_vector_equiv_x86_64.sh` therefore treats `#UD` as **BUILD-ONLY**, not
-as a failure: the build is proven correct and the host simply lacks the ISA. A
-machine without AVX-512 must not be able to turn a correct AVX-512 build red.
-For the same reason the `vectorize=off` control at `v4` still runs — it needs no
-AVX-512 — and passing there is what separates "the profile is broken" from "the
-CPU lacks the instructions". On real AVX-512 hardware the same script measures
-the rung with no change.
+`tests/run_vector_equiv_x86_64.sh` records an optional AVX2 or AVX-512
+vector build that raises `#UD` as **BUILD-ONLY**. That result provides no
+runtime equivalence evidence. The baseline SSE2 builds and the scalar controls
+must execute successfully at every declared profile.
 
 Two earlier probe results during this investigation were harness bugs, not
 emulator limits, and are worth recording because the failure signature

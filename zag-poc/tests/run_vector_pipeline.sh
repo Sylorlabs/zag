@@ -25,6 +25,9 @@ trap 'rm -rf "$tmp"' EXIT
 # ── 1. the vector IR, executed ──────────────────────────────────────────────
 "$ZNC" tests/vector_ir_test.zag -o "$tmp/vector_ir_test" "${TARGET[@]}" --no-analyze >/dev/null
 "$tmp/vector_ir_test"
+"$ZNC" selfhost/native/sse2_reduction_encoder_test.zag -o "$tmp/sse2_reduction_encoder_test" \
+    "${TARGET[@]}" --no-analyze >/dev/null
+"$tmp/sse2_reduction_encoder_test"
 
 # ── 2. the auto-vectorizer, end to end ──────────────────────────────────────
 # The fixture has one loop the pass must vectorize and two it must refuse.
@@ -191,7 +194,7 @@ PYEOF
         echo "the emitted machine code contains undecodable bytes" >&2
         exit 1
     fi
-    for m in vpxor vmovdqu vpaddq vpshufd vpextrq; do
+    for m in pxor movdqu paddq pshufd movq; do
         grep -q "$m" "$tmp/dis.txt" || { echo "expected $m in the disassembly" >&2; exit 1; }
     done
     # The scaled-index load must really be scaled by 8, i.e. base + index*8, and
@@ -199,9 +202,13 @@ PYEOF
     # register while decoding perfectly).
     grep -qF '(%rcx,%rdx,8)' "$tmp/dis.txt" \
         || { echo "the vector load is not a scale-8 indexed load" >&2; exit 1; }
-    # The single fold extraction is qword lane 0 of the scratch register.
-    grep -qE 'vpextrq[[:space:]]+\$0,' "$tmp/dis.txt" \
+    # The baseline fold reads the low qword of the reserved scratch register.
+    grep -qE 'movq[[:space:]]+%xmm15,[[:space:]]*%rcx' "$tmp/dis.txt" \
         || { echo "the fold does not extract qword lane 0" >&2; exit 1; }
+    if grep -qE '(^|[[:space:]])v(pxor|movdqu|paddq|pshufd|pextrq)' "$tmp/dis.txt"; then
+        echo "the baseline reduction emitted an AVX instruction" >&2
+        exit 1
+    fi
 fi
 
 # ── 4. the boundary ─────────────────────────────────────────────────────────
