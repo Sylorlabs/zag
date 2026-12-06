@@ -89,3 +89,66 @@ versions, build commands, and flags with the result. The runner includes
 process startup and captured output, so this workload's long loop is intended
 to dominate those costs. This single kernel is a starting point for measurement,
 not evidence that Zag is faster across programs or workloads.
+
+The same recurrence is available in Goose and Rust. All versions use the
+same seed, trip count, multiplier, addend, mask, expected output, and success
+status. The reference can also be compiled in C++ mode. Run the following
+commands from `zag-poc/` on Linux.
+
+```sh
+gcc -O3 -march=native benchmarks/cases/loop_chain.c -o /tmp/c-loop
+g++ -x c++ -O3 -march=native benchmarks/cases/loop_chain.c -o /tmp/cpp-loop
+rustc -C opt-level=3 -C target-cpu=native benchmarks/cases/loop_chain.rs \
+  -o /tmp/rust-loop
+rustc -C opt-level=3 -C target-cpu=native -C overflow-checks=yes \
+  benchmarks/cases/loop_chain.rs -o /tmp/rust-checked-loop
+goose build benchmarks/cases/loop_chain.goose -O2 --cc "$(command -v gcc)" \
+  -o /tmp/goose-loop
+goose -O2 --standalone -o /tmp/goose-loop.c benchmarks/cases/loop_chain.goose
+gcc -O3 -march=native /tmp/goose-loop.c -lm -pthread -ldl -o /tmp/goose-native-loop
+```
+
+Record both `goose version` and the downstream GCC version. The tested
+`goose build` release path used GCC `-O2`. The standalone C command separately
+tests Goose with the same GCC optimization and target flags as the C reference.
+Record `rustc --version --verbose` with both Rust rows. The Rust reference has
+been observed to fuse multiple recurrence steps per machine-code iteration,
+which can bring it below the Bash timer's recommended workload duration.
+Use a higher-resolution timer that checks stdout, stderr, and exit status on
+every run, or increase the trip count in every source and recompute the witness
+before comparing the executables.
+
+### Runtime inputs and startup calibration
+
+The `cases/loop_chain_args.*` programs take two arguments, the seed and the
+trip count. Each uses one to ten ASCII digits. The seed ranges from 0 to
+16,777,215 and the trip count ranges from 0 to 2,147,483,647. All
+implementations print the final state and a newline. Invalid arguments exit
+with status 2 and no output.
+Passing arguments instead of building them into the sources keeps the seed
+and loop bound unknown at compile time.
+
+Use the same build flags from the fixed-trip case with the new source
+filenames. The Zag kernel is in a separate function that takes the validated
+seed and trip count as signed 32-bit values. The intermediate arithmetic
+stays in range across valid seeds, so the C, C++, Goose, Rust, and Zag
+versions use the same arithmetic on this domain.
+
+```sh
+./znc benchmarks/cases/loop_chain_args.zag -o /tmp/zag-loop-args --cpu native \
+  --no-zagd --no-analyze --no-foreground-cache
+gcc -O3 -march=native benchmarks/cases/loop_chain_args.c -o /tmp/c-loop-args
+RUNS=30 benchmarks/run_pair.sh /dev/null /tmp/zag-loop-args /tmp/c-loop-args \
+  benchmarks/results/loop_chain_args.csv 1234567 500000000
+```
+
+The pair runner forwards trailing arguments to both executables and records
+the arguments and warm-up output hashes in its metadata. It compares the
+output hashes and successful exit status on each timed pair.
+
+Include a zero-trip run with the same seed and binaries to measure the cost
+of process startup, argument parsing, and printing. Use a high-resolution
+timer for that run or when a compiler can finish the work within Bash's
+display precision. Report zero-trip and nonzero-trip medians separately.
+If they are close, the wall-clock result mainly measures the process and
+does not resolve the work inside the recurrence.

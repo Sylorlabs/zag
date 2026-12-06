@@ -38,6 +38,7 @@
 @import("ncodegen_generics.zag")  // monomorphization, clone, inference, expansion
 @import("ncodegen_layout.zag")    // struct/union/enum layout, sizing, offsets
 @import("ncodegen_env.zag")       // FnSym, Env, scope, slots, break/continue
+@import("affine_loop.zag")        // opt-in bounded i32 recurrence lowering
 @import("ncodegen_scan.zag")      // frame pre-scan, type inference, runtime classification
 @import("../zir_contract.zag")    // shared typed IR contract; producer stays out of backend
 @import("../vector_contract.zag") // vector type/op/width vocabulary shared with the vector passes
@@ -469,6 +470,8 @@ struct Cg {
     sanitize_memory:i32, // checked provenance plus exit-time ordinary-allocation leak failure
     v2_edition:i32,     // 1 when the project is edition 2027 (v2 ownership rules)
     globals: *ArrayList[GlobalSym], // explicit zero-initialized v2 scalar globals
+    affine_loops: i32,
+    affine_count: i32,
 }
 
 // User globals occupy the unused tail of the writable BSS mapping.  This is
@@ -7641,6 +7644,70 @@ fn cg_lower_block(out: *ArrayList[Instr], body: ArrayList[*Node], env: *Env, sym
     }
 }
 
+fn cg_lower_square_recurrence(out: *ArrayList[Instr], stmt: *Node, plan: AffineLoop,
+    env: *Env, syms: ArrayList[FnSym], cg: *Cg) i32 {
+    if (plan.start != affine_unknown_bound() && plan.bound != affine_unknown_bound()) {
+        let trips: i64 = plan.bound - plan.start;
+        if (trips <= 0) { return 1; }
+        if (trips < (plan.square_settle as i64)) { return 0; }
+        affine_emit_square_final(out, plan);
+        return 1;
+    }
+    let fallback: i32 = cg_fresh(cg);
+    let end: i32 = cg_fresh(cg);
+    affine_emit_trip_guard(out, plan, R_RDI(), fallback, end);
+    push[Instr](out, i_cmp_imm(R_RDI(), plan.square_settle as i64));
+    push[Instr](out, i_jl(fallback));
+    affine_emit_square_final(out, plan);
+    push[Instr](out, i_jmp(end));
+    push[Instr](out, i_label(fallback));
+    cg_lower_stmt(out, stmt, env, syms, cg);
+    push[Instr](out, i_label(end));
+    return 1;
+}
+
+// The root block has the whole prefix needed to rule out earlier exposure of
+// the two frame slots. After a non-initializer, don't admit any more loops.
+fn cg_lower_affine_root(out: *ArrayList[Instr], body: ArrayList[*Node],
+    env: *Env, syms: ArrayList[FnSym], cg: *Cg) void {
+    let prefix_pure: i32 = 1;
+    let i: i32 = 0;
+    while (i < body.len) {
+        let stmt: *Node = body.data[i];
+        let optimized: i32 = 0;
+        if (prefix_pure == 1 && affine_prefix_let(stmt, env.*) != 1) {
+            prefix_pure = 0;
+            switch (stmt.*) {
+                .while_ => |w| {
+                    let plan: AffineLoop = affine_plan(w, body, i, env.*);
+                    if (plan.square_settle > 0) {
+                        optimized = cg_lower_square_recurrence(out, stmt, plan, env, syms, cg);
+                    } else if (plan.form.valid == 1) {
+                        optimized = 1;
+                        if (plan.start != affine_unknown_bound() && plan.bound != affine_unknown_bound()) {
+                            affine_emit_static(out, plan);
+                        } else {
+                            let fallback: i32 = cg_fresh(cg);
+                            let end: i32 = cg_fresh(cg);
+                            let loop: i32 = cg_fresh(cg);
+                            let square: i32 = cg_fresh(cg);
+                            let done: i32 = cg_fresh(cg);
+                            affine_emit_runtime(out, plan, fallback, end, loop, square, done);
+                            push[Instr](out, i_label(fallback));
+                            cg_lower_stmt(out, stmt, env, syms, cg);
+                            push[Instr](out, i_label(end));
+                        }
+                    }
+                }
+                else => {}
+            }
+        }
+        if (optimized == 1) { cg.*.affine_count = cg.*.affine_count + 1; }
+        if (optimized == 0) { cg_lower_stmt(out, stmt, env, syms, cg); }
+        i = i + 1;
+    }
+}
+
 // Lower a nested lexical block with its own binding layer. Frame slots remain
 // allocated (frame_words is monotonic), but names introduced in the block are
 // removed from lookup when control leaves it, revealing any outer binding with
@@ -7886,7 +7953,11 @@ fn cg_lower_fn(out: *ArrayList[Instr], f: FnDecl, lbl: i32, syms: ArrayList[FnSy
         push[Instr](out, i_jmp(async_init_lbl));
         push[Instr](out, i_label(async_body_lbl));
     }
-    cg_lower_block(out, f.body, &env, syms, cg);
+    if (cg.*.affine_loops == 1 && is_clos == 0 && has_async_tasks == 0) {
+        cg_lower_affine_root(out, f.body, &env, syms, cg);
+    } else {
+        cg_lower_block(out, f.body, &env, syms, cg);
+    }
 
     // Exact async-local displacements are known only after lowering. Keep the
     // initialization block inside this function's pre-epilogue region so the
@@ -11639,6 +11710,16 @@ fn cg_numeric_rt3_src() []u8 {
 }
 
 fn lower_program_mode_cpu(decls0in: ArrayList[*Node], errout: *i32, dataout: *ArrayList[u8], dynamic_mode: i32,allow_popcnt:i32,allow_bmi1:i32,allow_avx2:i32,safety_checked:i32,sanitize_memory:i32,v2_edition:i32,object_mode:i32) ArrayList[Instr] {
+    let affine_count: i32 = 0;
+    return lower_program_mode_cpu_affine(decls0in, errout, dataout, dynamic_mode,
+        allow_popcnt, allow_bmi1, allow_avx2, safety_checked, sanitize_memory,
+        v2_edition, object_mode, 0, &affine_count);
+}
+
+fn lower_program_mode_cpu_affine(decls0in: ArrayList[*Node], errout: *i32, dataout: *ArrayList[u8],
+    dynamic_mode: i32, allow_popcnt: i32, allow_bmi1: i32, allow_avx2: i32, safety_checked: i32,
+    sanitize_memory: i32, v2_edition: i32, object_mode: i32, affine_loops: i32,
+    affine_count: *i32) ArrayList[Instr] {
     let out: ArrayList[Instr] = make[Instr](128);
     let top_err: i32 = 0;
 
@@ -11855,6 +11936,9 @@ fn lower_program_mode_cpu(decls0in: ArrayList[*Node], errout: *i32, dataout: *Ar
         .sanitize_memory=sanitize_memory,
         .v2_edition=v2_edition,
         .globals=&globals,
+        .affine_loops=(affine_loops==1&&dynamic_mode==0&&object_mode==0&&
+            safety_checked==0&&sanitize_memory==0&&v2_edition==0) as i32,
+        .affine_count=0,
     };
     cg_collect_globals(decls, &cg, &globals);
 
@@ -11949,6 +12033,7 @@ fn lower_program_mode_cpu(decls0in: ArrayList[*Node], errout: *i32, dataout: *Ar
     cg_emit_native_rt(&out, &cg);
 
     errout.* = cg.err;
+    affine_count.* = cg.affine_count;
     cg_release_program_indexes(&syms,&rt_used,&dynamic_names);
     free[GlobalSym](&globals);
     return out;
@@ -12917,4 +13002,19 @@ fn lower_zir_program_mode_cpu(ir:ZirAuthority,errout:*i32,dataout:*ArrayList[u8]
     let route:i32=0;return lower_zir_program_mode_cpu_with_route(ir,errout,dataout,
         dynamic_mode,allow_popcnt,allow_bmi1,allow_avx2,safety_checked,sanitize_memory,
         v2_edition,object_mode,&route);
+}
+
+// The experiment consumes the checked AST bridge only. Leave direct ZIR
+// selection and admission rules as they are on the ordinary build path.
+fn lower_zir_program_mode_cpu_affine(ir: ZirAuthority, errors: *i32, data: *ArrayList[u8],
+    dynamic_mode: i32, popcnt: i32, bmi1: i32, avx2: i32, safety_checked: i32,
+    sanitize_memory: i32, v2_edition: i32, object_mode: i32, affine_loops: i32,
+    affine_count: *i32) ArrayList[Instr] {
+    if (affine_loops != 1 || dynamic_mode != 0 || safety_checked != 0 || sanitize_memory != 0 ||
+        v2_edition != 0 || object_mode != 0 || ir.valid == 0 || zir_native_subset_supported(ir) == 1) {
+        return lower_zir_program_mode_cpu(ir, errors, data, dynamic_mode, popcnt, bmi1, avx2,
+            safety_checked, sanitize_memory, v2_edition, object_mode);
+    }
+    return lower_program_mode_cpu_affine(ir.ast_bridge, errors, data, 0,
+        popcnt, bmi1, avx2, 0, 0, 0, 0, 1, affine_count);
 }
