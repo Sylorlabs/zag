@@ -73,6 +73,10 @@ was startup dominated. Child CPU medians were 282.78 ms with the pass off and
 0.16 ms with it on. Hand-written fast-forward controls in all five languages
 took 1.30–1.94 ms wall time. The experiment shows the effect of automatically
 recognizing the fast-forward algorithm on this loop family.
+The [repeated-call comparison](AFFINE_REPEATED.md) reduces the weight of
+process startup. Across 200,000 calls, automatically recognized Zag took
+4.72 ms, handwritten GCC C took 3.52 ms, and handwritten Clang C took
+5.37 ms for the same fast-forward algorithm.
 
 The division row uses 30 alternating pairs per comparison on CPU 2. The
 candidate timings ranged from 169.0 to 174.5 ms across those pairs. The
@@ -82,6 +86,11 @@ results over the positive power-of-two divisors for i32 and i64. The test
 exercised ZIR direct and AST bridge paths, runtime values, and integer limits.
 The zero-divisor trap also matched. The exact commands are in the
 [benchmark protocol](README.md).
+An interleaved Clang 22.1.8 cross-check used the same original sources
+and `-O3 -march=native`. For signed division, Zag took 171.21 ms, Clang C
+158.32 ms, Clang C++ 158.26 ms, and Goose with Clang 157.40 ms. For the
+fixed-trip scalar recurrence, Zag took 99.88 ms, Clang C 8.84 ms, Clang C++
+8.93 ms, Goose with Clang 24.68 ms, and Rust 5.03 ms.
 
 ## Cold compiler experiments
 
@@ -147,6 +156,13 @@ check their equivalence before selection. Count candidate search and
 verification in cold builds. This approach can serve base Zag first, then
 the fragments of Zag Script whose types and effects make native lowering
 legal. Alive2 is prior art for bounded translation validation.
+
+**Loop rotation.** A separate candidate reduced an ordinary while loop to
+one conditional backward branch. The control-flow checks preserved zero
+trips, continue, break, and effectful conditions. The fixed i32 benchmark
+remained at 141 ms with the candidate's width and register changes held
+constant. A second i64 dependency chain moved from 210.0 ms to 211.5 ms
+across 30 pairs. The measurements leave loop rotation outside this draft.
 
 Sources: [Goose compiler implementation](https://aardappel.github.io/goose/docs/implementation.html),
 [LLVM vectorization](https://llvm.org/docs/Vectorizers.html),
