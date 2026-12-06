@@ -212,3 +212,6 @@ complete self-host compiler and other architectures were outside this run.
 
 Each row uses 30 alternating pairs with equal stdout, stderr, and exit status
 on every run. The timings include startup and printing the checksum.
+
+The [signed reciprocal experiment](SIGNED_RECIPROCAL.md) measures division by
+seven on a runtime-input signed dword recurrence against C, C++, Rust, and Goose.

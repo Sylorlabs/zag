@@ -58,6 +58,29 @@ nt "factorial"       'fn fact(n: i32) i32 { if (n < 2) { return 1; } return n * 
 nt "div and mod"     'fn main() i32 { return (100 / 7) + (100 % 7); }' 16
 nt "wide signed literal division" 'fn check(n: i64) i32 { let d: i64 = 4611686018427387904; if (n / 4611686018427387904 != n / d || n % 4611686018427387904 != n % d) { return 1; } if (n / 0x8 != -1152921504606846975 || n % 0x8 != -7) { return 2; } return 42; } fn main() i32 { return check(0 - 9223372036854775807); }' 42
 nto "remainder by one evaluates dividend" 'fn next() i64 { print_int(42); return 11; } fn main() i32 { return (next() % 1) as i32; }' "42" 0
+nt "signed literal reciprocal handles extrema and truncation" '
+fn quotient(n: i32) i32 { return (n as i32) / 7; }
+fn largest(n: i32) i32 { return n / 2147483647; }
+fn main() i32 {
+    if (quotient(0 - 2147483647 - 1) != -306783378) { return 1; }
+    if (quotient(2147483647) != 306783378 || quotient(-8) != -1 || quotient(-6) != 0) { return 2; }
+    if (largest(0 - 2147483647 - 1) != -1 || largest(2147483647) != 1) { return 3; }
+    print_int(42);
+    return 42;
+}' 42
+nt "signed literal reciprocal preserves a legacy wide frame word" '
+fn overwrite(p: *i32, value: i64) void {
+    let wide: *i64 = p as *i64;
+    wide.* = value;
+}
+fn main() i32 {
+    let n: i32 = 0;
+    overwrite(&n, 4294967296);
+    if (n / 7 != 613566756) { return 1; }
+    overwrite(&n, 0 - 4294967297);
+    if (n / 7 != -613566756) { return 2; }
+    return 42;
+}' 42
 # Gap 6: i32 overflow must wrap at 32 bits — `x as i64` sign-extends the low
 # dword (LCG step from GAPS.md). Before the fix, x as i64 read the full 64-bit
 # product and printed 205497925614448 instead of 920370032.
