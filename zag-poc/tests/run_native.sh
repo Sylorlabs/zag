@@ -62,6 +62,26 @@ nto "remainder by one evaluates dividend" 'fn next() i64 { print_int(42); return
 # dword (LCG step from GAPS.md). Before the fix, x as i64 read the full 64-bit
 # product and printed 205497925614448 instead of 920370032.
 nto "i32 overflow wrap" 'fn main() i32 { let x: i32 = 123456789; x = x * 1664525 + 1013904223; _zag_println(_zag_i64_to_str(x as i64)); return 0; }' "920370032" 0
+nto "dword arithmetic trees retain their observation boundaries" '
+fn logged(tag: i32, value: i32) i32 { print_i32(tag); return value; }
+fn signed_tree(a: i32, b: i32) i64 {
+    return ((a + 1) * (b - 1) - b) as i64;
+}
+fn unsigned_tree(a: u32, b: u32) u64 {
+    return ((a + 1) * (b - 1) + (a - b)) as u64;
+}
+fn main() i32 {
+    let max: i32 = 2147483647;
+    let umax: u32 = 4294967295;
+    let divisor: i32 = 3;
+    if (signed_tree(max, 5) != (0 - 5)) { return 1; }
+    if (unsigned_tree(umax, 2 as u32) != (4294967293 as u64)) { return 2; }
+    if ((((max + 1) as i64) * 3 + 4) != (0 - 6442450940)) { return 3; }
+    if (((max + 1) / divisor + 4) != (0 - 715827878)) { return 4; }
+    if ((((max + 1) >> 30) + 13) != 11) { return 5; }
+    print_i64(((logged(1, max) + 1) - logged(2, 5) * 3) as i64);
+    return 0;
+}' "$(printf '1\n2\n2147483633')" 0
 nt "signed and unsigned dword extension" '
 fn signed(x: i64) i64 { let y: i32 = x as i32; return y as i64; }
 fn unsigned(x: i64) u64 { let y: u32 = x as u32; return y as u64; }
