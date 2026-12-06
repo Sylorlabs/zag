@@ -12616,6 +12616,100 @@ fn zir_native_vec_reduce(out:*ArrayList[Instr],vreg:i32,lanes:i32,eb:i32,w:i32,s
     if(lanes<1){return;}
     zir_native_vec_fold_word(out,vreg,lanes,w,scratch);
 }
+// Lower the main loop produced by zv_build_vector_loop: the signed i32 IV
+// starts at zero and advances by the vector width to the aligned bound. The
+// synthesized region has no calls and touches only the input and two private
+// slots. Keep both carries in registers and publish them for the scalar tail
+// and horizontal fold once the loop exits.
+fn zir_native_emit_vector_loop(out: *ArrayList[Instr], o: ZOp,
+    slots: map.StringMap[i32], next: *i32) i32 {
+    if (!@strEq(attr_val(o,"native-vector-loop"),"i32-word-sum") ||
+        o.regions.len != 2 || o.regions.data[0].blocks.len != 1 ||
+        o.regions.data[1].blocks.len != 1) { return 0; }
+
+    let cond: ZBlock = o.regions.data[0].blocks.data[0];
+    let body: ZBlock = o.regions.data[1].blocks.data[0];
+    if (cond.ops.len != 3 || body.ops.len != 9) { return 0; }
+    let induction: ZOp = body.ops.data[0];
+    let carried: ZOp = body.ops.data[1];
+    let address: ZOp = body.ops.data[2];
+    let read: ZOp = body.ops.data[3];
+    let add: ZOp = body.ops.data[4];
+    let store: ZOp = body.ops.data[5];
+    let step: ZOp = body.ops.data[6];
+    let iv_store: ZOp = body.ops.data[7];
+    let test_iv: ZOp = cond.ops.data[0];
+    let compare: ZOp = cond.ops.data[1];
+    let condition: ZOp = cond.ops.data[2];
+    if (!@strEq(induction.name,"memref.load") || !@strEq(carried.name,"memref.load") ||
+        !@strEq(address.name,"vector.splat") || !@strEq(read.name,"vector.broadcast") ||
+        !@strEq(add.name,"vector.add") || !@strEq(store.name,"memref.store") ||
+        !@strEq(step.name,"arith.addi") || !@strEq(iv_store.name,"memref.store") ||
+        !@strEq(body.ops.data[8].name,"scf.yield") ||
+        !@strEq(test_iv.name,"memref.load") || !@strEq(compare.name,"arith.cmpi") ||
+        !@strEq(attr_val(compare,"predicate"),"slt") || !@strEq(condition.name,"scf.condition")) {
+        return 0;
+    }
+
+    // The direct-subset verifier has already checked each op's arity and type.
+    // Check the producer's wiring before eliding the memory-form loop.
+    let iv: []u8 = induction.operands.data[0].name;
+    let acc: []u8 = carried.operands.data[0].name;
+    let index: []u8 = induction.results.data[0].name;
+    let partial: []u8 = carried.results.data[0].name;
+    let values: []u8 = read.results.data[0].name;
+    if (address.operands.len != 2 ||
+        !@strEq(test_iv.operands.data[0].name,iv) ||
+        !@strEq(compare.operands.data[0].name,test_iv.results.data[0].name) ||
+        !@strEq(condition.operands.data[0].name,compare.results.data[0].name) ||
+        !@strEq(address.operands.data[1].name,index) ||
+        !@strEq(read.operands.data[0].name,address.results.data[0].name) ||
+        !@strEq(add.operands.data[0].name,partial) ||
+        !@strEq(add.operands.data[1].name,values) ||
+        !@strEq(store.operands.data[0].name,add.results.data[0].name) ||
+        !@strEq(store.operands.data[1].name,acc) ||
+        !@strEq(step.operands.data[0].name,index) ||
+        !@strEq(iv_store.operands.data[0].name,step.results.data[0].name) ||
+        !@strEq(iv_store.operands.data[1].name,iv)) {
+        return 0;
+    }
+
+    let vector_ty: []u8 = carried.results.data[0].ty;
+    if (!@strEq(zvec_elem_ty(vector_ty),"i32")) { return 0; }
+    let width: i32 = zir_native_vec_w(vector_ty);
+    let lanes: i32 = zvec_lanes(vector_ty);
+    let stride: i32 = zvec_elem_stride(zvec_elem_ty(vector_ty));
+    let sum: i32 = zir_native_vreg(partial);
+    let loaded: i32 = zir_native_vreg(values);
+    if (width<0 || lanes<2 || stride<1 || sum<0 || loaded<0 ||
+        width!=zir_native_vec_w(read.results.data[0].ty)) { return 0; }
+
+    let iv_slot: i32 = zir_native_disp(slots,iv);
+    let acc_slot: i32 = zir_native_disp(slots,acc);
+    let base_slot: i32 = zir_native_disp(slots,address.operands.data[0].name);
+    let end_slot: i32 = zir_native_disp(slots,compare.operands.data[1].name);
+    let head: i32 = next.*;
+    let done: i32 = head+1;
+    next.* = head+2;
+
+    push[Instr](out,i_load(R_RDX(),R_RBP(),iv_slot));
+    push[Instr](out,i_load(R_RCX(),R_RBP(),base_slot));
+    push[Instr](out,i_load(R_R8(),R_RBP(),end_slot));
+    push[Instr](out,i_vmovdqu_load_w(sum,R_RBP(),acc_slot,width));
+    push[Instr](out,i_cmp(R_RDX(),R_R8()));
+    push[Instr](out,i_jge(done));
+    push[Instr](out,i_label(head));
+    push[Instr](out,i_vmovdqu_load_idx(loaded,R_RCX(),R_RDX(),stride,0,width));
+    push[Instr](out,i_vpaddq(sum,sum,loaded,width));
+    push[Instr](out,i_add_imm(R_RDX(),lanes as i64));
+    push[Instr](out,i_cmp(R_RDX(),R_R8()));
+    push[Instr](out,i_jl(head));
+    push[Instr](out,i_label(done));
+    push[Instr](out,i_store(R_RBP(),iv_slot,R_RDX()));
+    push[Instr](out,i_vmovdqu_store_w(R_RBP(),acc_slot,sum,width));
+    return 1;
+}
+
 fn zir_native_emit_block(out:*ArrayList[Instr],blk:ZBlock,slots:map.StringMap[i32],
     fs:ArrayList[ZirNativeFn],epilogue:i32,loop_head:i32,loop_done:i32,
     div0_lbl:i32,next:*i32)void{
@@ -12629,11 +12723,13 @@ fn zir_native_emit_block(out:*ArrayList[Instr],blk:ZBlock,slots:map.StringMap[i3
             if(o.regions.len==2){zir_native_emit_block(out,o.regions.data[1].blocks.data[0],slots,fs,epilogue,loop_head,loop_done,div0_lbl,next);}
             push[Instr](out,i_label(done_lbl));
         }else if(@strEq(o.name,"scf.while")){
-            let head:i32=next.*;next.*=next.*+1;let done:i32=next.*;next.*=next.*+1;
-            push[Instr](out,i_label(head));zir_native_emit_block(out,
-                o.regions.data[0].blocks.data[0],slots,fs,epilogue,head,done,div0_lbl,next);
-            zir_native_emit_block(out,o.regions.data[1].blocks.data[0],slots,fs,epilogue,head,done,div0_lbl,next);
-            push[Instr](out,i_jmp(head));push[Instr](out,i_label(done));
+            if(zir_native_emit_vector_loop(out,o,slots,next)==0){
+                let head:i32=next.*;next.*=next.*+1;let done:i32=next.*;next.*=next.*+1;
+                push[Instr](out,i_label(head));zir_native_emit_block(out,
+                    o.regions.data[0].blocks.data[0],slots,fs,epilogue,head,done,div0_lbl,next);
+                zir_native_emit_block(out,o.regions.data[1].blocks.data[0],slots,fs,epilogue,head,done,div0_lbl,next);
+                push[Instr](out,i_jmp(head));push[Instr](out,i_label(done));
+            }
         }else if(@strEq(o.name,"zag.switch")){
             let done:i32=next.*;next.*=next.*+1;let labels:ArrayList[i32]=make[i32](o.regions.len+1);
             let default_lbl:i32=done;let r:i32=0;while(r<o.regions.len){let lbl:i32=next.*;next.*=next.*+1;

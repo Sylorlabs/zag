@@ -237,13 +237,14 @@ each iteration — counts the running total once **per lane**, so the total come
 out `L*acc + sum(e)`. That is exact on the first iteration and wrong from the
 second on, which is why a one-iteration trip count still agrees and hides it.
 
-Carrying the vector across the back edge needs no phi and no block argument: the
-accumulator is a **vector-typed slot**, `memref<vector<ELEM,N>>`, which the loop
-body reads and writes. `memref.alloca` allocates zeroed, so the slot needs no
-initialisation store. It is also the *one* vector result that really does get
-frame space, and it must be sized at the **full register width**: reserving one
-word for a 16-byte slot puts the next value inside it, and the loop's step
-constant then reads as zero and the loop never terminates.
+The vector IR models the carry through a full-width, zero-initialized
+`memref<vector<ELEM,N>>` slot. For the verified synthesized integer-sum loop,
+the x86 lowerer loads that slot once before entering the vector loop, keeps the
+partial sums in one virtual vector register across the back edge, and stores the
+sum back before the fold. The integer index and loop bound likewise stay in
+registers. The scalar tail receives the final index and folded accumulator
+through the same slots. The slot still needs the full register width for these
+entry and exit transfers.
 
 ## End to end: vector IR to encoded machine code
 
@@ -267,15 +268,19 @@ memref.store %f, %acc[] {elem="i32", reduce="add"}  # the ONE fold
 ```asm
 pxor       %xmm15, %xmm15              # the slot starts zeroed
 movdqu     %xmm15, -72(%rbp)
-loop:                                   # vector main loop
-  movdqu   -72(%rbp), %xmm0             # the carried partial sums
-  movdqu   (%rcx,%rdx,8), %xmm1         # the window: base + index*8
-  movdqa   %xmm0, %xmm2
-  paddq    %xmm1, %xmm2                 # two word additions at once
-  movdqu   %xmm2, -72(%rbp)             # back to the slot
-  ...
-  jmp      loop
-movdqu     -72(%rbp), %xmm0             # fold after the loop
+...
+movdqu     -72(%rbp), %xmm0             # read the initial carry once
+cmp        %r8, %rdx                   # aligned bound, current index
+jge        done
+loop:
+  movdqu   (%rcx,%rdx,8), %xmm1         # base + index*8
+  paddq    %xmm1, %xmm0                 # update the register carry
+  add      $2, %rdx
+  cmp      %r8, %rdx
+  jl       loop
+done:
+movdqu     %xmm0, -72(%rbp)             # publish the carry before the fold
+movdqu     -72(%rbp), %xmm0
 pshufd     $78, %xmm0, %xmm15           # [2,3,0,1] swaps the word pair
 paddq      %xmm0, %xmm15
 movq       %xmm15, %rcx                # low qword contains the pair total
@@ -336,12 +341,9 @@ vectorizer still reports success.
 
 ### The size bound, and why it exists
 
-This only works for functions small enough for the **ZIR-direct** route, because
-that route resolves every SSA name through `zir_native_disp`, a linear scan of the
-function's slot table. Its cost is O(words²). `ZIR_NATIVE_MAX_WORDS` in
-`ncodegen.zag` bounds the route by the module's total slot words; a larger module
-falls back to the AST bridge exactly as it did before. Widening the route to
-arbitrary programs needs a real slot map first, not a bigger constant.
+Execution of auto-vectorized code depends on the ZIR-direct route. The
+compiler checks the source subset and supported operations for the module.
+Applications that require an unsupported operation take the AST bridge.
 
 A second, related limit: a vector value that is live across a `call` is refused,
 because every vector register is caller-saved. There is no vector callee-saved
@@ -349,23 +351,6 @@ convention in this ABI yet.
 
 ## What is still not done
 
-* **The accumulator still round-trips through the stack every iteration.** The
-  lane-wise form is right — disjoint partial sums, one fold after the loop — but
-  the partial sums live in a frame slot, so each iteration stores and reloads
-  them, putting store-to-load forwarding on the accumulator's dependency chain.
-  The fold is already hoisted out; only the carrier needs to change.
-
-  The obvious next step — make the slot *register-resident*, so no store and no
-  reload at all, leaving one load and one `vpaddq` per `L` elements — was built
-  and reverted. The emitted sequence was right (`vpxor` to zero, `vmovdqu` load,
-  `vpaddq`, a rename-eliminated `vpxor` move, and the fold reading the register
-  directly), and it disassembled cleanly, and it still computed the wrong answer.
-  The one part that is not obviously sound is that it needs the *vector register
-  allocator* to keep one register live across the loop's back edge, which is a
-  block-structured liveness question the current linear backward pass does not
-  answer; building the lowering on an assumption about it, rather than proving
-  it, is what produced the wrong result. Do it as a change to `vregalloc` with a
-  test that fails without loop-carried intervals, not as an emitter shortcut.
 * **Only `vector.add` reductions are modelled.** `vector.mul` and the bitwise
   ops lower, but no reduction other than `add` is accepted, and a loop whose
   elementwise op is a multiply is refused rather than vectorized-then-reduced.
