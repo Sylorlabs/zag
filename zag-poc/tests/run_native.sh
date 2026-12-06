@@ -60,6 +60,19 @@ nt "div and mod"     'fn main() i32 { return (100 / 7) + (100 % 7); }' 16
 # dword (LCG step from GAPS.md). Before the fix, x as i64 read the full 64-bit
 # product and printed 205497925614448 instead of 920370032.
 nto "i32 overflow wrap" 'fn main() i32 { let x: i32 = 123456789; x = x * 1664525 + 1013904223; _zag_println(_zag_i64_to_str(x as i64)); return 0; }' "920370032" 0
+nt "signed and unsigned dword extension" '
+fn signed(x: i64) i64 { let y: i32 = x as i32; return y as i64; }
+fn unsigned(x: i64) u64 { let y: u32 = x as u32; return y as u64; }
+fn main() i32 {
+    if (signed(6459228160) != (0 - 2130706432)) { return 1; }
+    if (signed(4294967295) != (0 - 1)) { return 2; }
+    if (signed(4294967296) != 0) { return 3; }
+    if (unsigned(8589934591) != (4294967295 as u64)) { return 4; }
+    if (unsigned(4294967296) != (0 as u64)) { return 5; }
+    let hi: i64 = 6442450944;
+    if (((hi as i32) as i64) != (0 - 2147483648)) { return 6; }
+    return 0;
+}' 0
 nt "unary minus"     'fn main() i32 { let a: i32 = 50; return 0 - a + 57; }' 7
 nt "nested if/else"  'fn main() i32 { let x: i32 = 7; if (x < 5) { return 1; } else if (x < 10) { return 99; } else { return 2; } }' 99
 
