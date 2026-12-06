@@ -30,13 +30,28 @@ cmp "$work/refuse-plain" "$work/refuse-experiment"
 "$work/refuse-experiment" >"$work/side-effects"
 test "$(grep -cx 'observable' "$work/side-effects")" = 3
 
-for disabled in --safety=checked --sanitize=memory --vectorize=on --target=arm64 --debug; do
-    if compile tests/fixtures/affine_loops.zag -o "$work/unsupported" \
-        --experimental-affine-loops "$disabled" >"$work/unsupported.log" 2>&1; then
-        echo "unexpectedly accepted experimental affine loops with $disabled" >&2
+reject_combination() {
+    if compile "$@" -o "$work/unsupported" --experimental-affine-loops \
+        >"$work/unsupported.log" 2>&1; then
+        echo "unexpectedly accepted experimental affine loops with $*" >&2
         exit 1
     fi
     test ! -e "$work/unsupported"
     grep -q -- '--experimental-affine-loops requires ' "$work/unsupported.log"
+}
+
+for disabled in --vectorize=on --target=arm64 --debug; do
+    reject_combination tests/fixtures/affine_loops.zag "$disabled"
+done
+
+# Machine safety modes require edition 2027. Use a source valid in those
+# modes so the affine gate, rather than the edition preflight, refuses it.
+printf 'name = "affine-safety-control"\nedition = "2027"\n' > "$work/zag.mod"
+printf 'fn main() i32 { return 0; }\n' > "$work/safety-control.zag"
+reject_combination "$work/safety-control.zag"
+for disabled in --safety=checked --sanitize=memory; do
+    compile "$work/safety-control.zag" "$disabled" -o "$work/safety-control"
+    "$work/safety-control"
+    reject_combination "$work/safety-control.zag" "$disabled"
 done
 printf '%s\n' 'ok: affine runtime/static equivalence, observable counter, and refusal boundaries'

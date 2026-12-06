@@ -46,6 +46,37 @@ also fused eight updates in the fixed-trip loop and moved the mask out of
 the hot loop. This confirms that the amount of work depends on both the
 toolchain and the input model.
 
+## Rebuilt CLI results
+
+The first integrated compiler generation rebuilt from Zag source compiled
+and ran these fixtures through the ordinary `znc` CLI. Times are medians
+of interleaved 31- or 35-run trials. The two compile rows use fresh output
+paths and disable the foreground cache.
+
+| Workload | Baseline | Integrated compiler |
+| --- | ---: | ---: |
+| Fixed scalar recurrence against the tracked seed | 287.38 ms | 100.77 ms |
+| Runtime-input recurrence with affine off and on | 104.62 ms | 1.48 ms |
+| Signed quotient and remainder against the tracked seed | 382.57 ms | 171.37 ms |
+| Small compile and link against the rebuilt width-only compiler | 114.54 ms | 5.84 ms |
+| 512-declaration compile and link against the rebuilt width-only compiler | 740.97 ms | 597.14 ms |
+
+The signed-division CLI run also measured Clang C at 156.64 ms, Goose with
+GCC at 157.07 ms, and checked Rust at 157.71 ms. On the scalar recurrence,
+Clang C took 9.02 ms and Rust 4.91 ms. The affine run reported one
+transformed loop and preserved the seed on the zero-trip control.
+
+In a separate 35-run compile-and-link campaign on the runtime-input
+recurrence, integrated Zag took 22.25 ms, GCC C 42.09 ms, G++ C++ 54.07 ms,
+Clang C 20.86 ms, Clang C++ 26.55 ms, Rust 106.29 ms, and Goose 94.08 ms.
+The campaign used a warm file cache, prebuilt Goose runtime, and fresh
+executables with the same checked output.
+
+The integrated first generation passed the affine refusal gate, 26
+semantic cases, seven no-artifact diagnostic cases, foreground cache
+integration, and profile integration. The full byte-identical self-host
+bootstrap continues separately.
+
 ## Native backend results
 
 Each runtime row used the same source within Zag, an exact output witness,
@@ -168,6 +199,47 @@ Sources: [Goose compiler implementation](https://aardappel.github.io/goose/docs/
 [LLVM vectorization](https://llvm.org/docs/Vectorizers.html),
 [Alive2](https://doi.org/10.1145/3453483.3454030),
 [Zag PR #37](https://github.com/Sylorlabs/zag/pull/37).
+
+## Further experiments
+
+The signed-expression candidate defers dword normalization to the next
+observable typed boundary. On two separate focused-driver loops this
+reduced fixed recurrence time from 100.25 to 86.80 ms and signed arithmetic
+tree time from 188.57 to 128.86 ms. The unsigned outputs match the baseline
+byte for byte. [Signed-expression branch](https://github.com/Sylorlabs/zag/tree/d5dabe2b12c7bf3b7706744e75a714cb3cf8ad4f)
+
+Precomputing affine powers avoids per-call squaring. On 200,000 calls,
+radix-16 took 2.49 ms and radix-8 took 2.76 ms against a 4.69 ms binary-power
+baseline. The respective per-site data costs were 2,048 and 704 bytes.
+Handwritten GCC with the same tables took 2.23 and 2.51 ms. This is a
+speed-versus-size choice for proven hot sites. [Packed affine lab](https://github.com/Sylorlabs/zag/blob/84a834d8271883a6d7557010f261cd7adbb0a1b0/zag-poc/docs/AFFINE_PACKED_WINDOW.md)
+
+Modular squaring gives a nonlinear case. An even input reaches zero as
+the number of factors of two doubles under each square. An odd input
+reaches one once the power contains enough factors of two for the unit
+group modulo the mask. The checked compiler prototype preserved zero trips
+and the final counter, including the full signed i32 endpoint range.
+On one million calls with the same shortcut, Zag took 10.89 ms and
+handwritten GCC took 2.17 ms. [Modular squaring lab](https://github.com/Sylorlabs/zag/blob/6e17c0b33dc501f2be4a9b6ea514464061f15137/zag-poc/benchmarks/MODULAR_SQUARE_REPEATED.md)
+
+For the wider recurrence `x = a*x^p mod 2^k`, each iteration rescales the
+exponent of the incoming state and adds one to the exponent of the
+coefficient. For odd inputs and coefficients, both exponents can be
+composed modulo the exponent of the unit group. This reuses affine
+composition without dividing the geometric sum. If either value is even,
+track the growing exponent of two until the state reaches zero. A separate
+model matched 265,632 signed and mixed-parity cases. In a hand-coded
+runtime cubing probe, Zag fell from 257.52 ms to 2.04 ms when using this
+algorithm and matched the C oracle. Handwritten C with the same algorithm
+took 2.20 ms, with overlapping timings.
+
+The verified SIMD reduction now keeps its carries in registers. On the
+32 MiB matched-stride input, tuned Rust reduced the same modulo-2^32
+checksum to 28.21 ms by summing whole 64-bit words with four independent
+accumulators. Zag took 32.14 ms in that campaign. The dense-layout
+references read half as many input bytes. A next storage experiment is
+to pack private, nonescaping i32 arrays and carry the proven stride through
+the allocator, scalar accesses, and vector lowering. [SIMD draft](https://github.com/Sylorlabs/zag/pull/39)
 
 ## Evidence for wider claims
 
