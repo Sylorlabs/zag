@@ -1,0 +1,341 @@
+// Closed forms for side-effect-free i32 recurrences in the x86 AST bridge.
+// All affine coefficients inhabit Z/(mask+1). Labels and frame slots come
+// from the caller only after admission has finished.
+@import("ncodegen_env.zag")
+@import("isa.zag")
+
+fn affine_unknown_bound() i64 { return 0 - 2147483649; }
+
+fn affine_magnitude(n: *Node, limit: i64) i64 {
+    switch (n.*) {
+        .ilit => |lit| {
+            let value: i64 = 0;
+            let i: i32 = 0;
+            if (lit.text.len == 0 || lit.text.len > 10) { return affine_unknown_bound(); }
+            while (i < lit.text.len) {
+                let byte: u8 = lit.text[i];
+                if (byte < '0' || byte > '9') { return affine_unknown_bound(); }
+                value = value * 10 + ((byte as i64) - 48);
+                i = i + 1;
+            }
+            if (value <= limit) { return value; }
+        }
+        else => {}
+    }
+    return affine_unknown_bound();
+}
+
+fn affine_literal_i32(n: *Node) i64 {
+    switch (n.*) {
+        .un => |prefix| {
+            if (@strEq(prefix.op, "-")) {
+                let mag: i64 = affine_magnitude(prefix.e, 2147483648);
+                if (mag >= 0) { return 0 - mag; }
+            }
+            return affine_unknown_bound();
+        }
+        else => { return affine_magnitude(n, 2147483647); }
+    }
+}
+
+fn affine_identifier(n: *Node) []u8 {
+    switch (n.*) {
+        .id => |id| { return id.name; }
+        else => { return ""; }
+    }
+}
+
+fn affine_i32_slot(env: Env, name: []u8) i32 {
+    if (name.len > 0 && @strEq(cg_slot_type(env, name), "i32") &&
+        cg_slot_byref(env, name) == 0) {
+        return cg_slot_find(env, name);
+    }
+    return cg_not_found();
+}
+
+// Before the candidate, admit only non-shadowing explicit i32 declarations
+// from signed literals or previously available by-value scalars. No previous
+// operation in this invocation can observe or publish either frame slot.
+fn affine_prefix_let(n: *Node, env: Env) i32 {
+    switch (n.*) {
+        .let_ => |l| {
+            if (l.has_dty != 1 || l.has_init != 1 || l.is_global != 0 ||
+                l.calign != 0 || !@strEq(l.dty, "i32") ||
+                cg_slot_find(env, l.name) != cg_not_found()) { return 0; }
+            return (affine_literal_i32(l.expr) != affine_unknown_bound() ||
+                affine_i32_slot(env, affine_identifier(l.expr)) != cg_not_found()) as i32;
+        }
+        else => { return 0; }
+    }
+}
+
+fn affine_known_initial(body: ArrayList[*Node], prefix: i32, name: []u8) i64 {
+    let i: i32 = 0;
+    while (i < prefix) {
+        let n: *Node = body.data[i];
+        switch (n.*) {
+            .let_ => |l| { if (@strEq(l.name, name)) { return affine_literal_i32(l.expr); } }
+            else => { return affine_unknown_bound(); }
+        }
+        i = i + 1;
+    }
+    return affine_unknown_bound();
+}
+
+struct AffineForm { mult: i64, add: i64, valid: i32 }
+
+fn affine_invalid_form() AffineForm { return AffineForm{ .mult = 0, .add = 0, .valid = 0 }; }
+
+fn affine_expr(n: *Node, state: []u8, mask: i64, depth: i32) AffineForm {
+    if (depth > 12) { return affine_invalid_form(); }
+    let value: i64 = affine_literal_i32(n);
+    if (value != affine_unknown_bound()) {
+        return AffineForm{ .mult = 0, .add = value & mask, .valid = 1 };
+    }
+    switch (n.*) {
+        .id => |id| {
+            if (@strEq(id.name, state)) {
+                return AffineForm{ .mult = 1 & mask, .add = 0, .valid = 1 };
+            }
+        }
+        .bin => |b| {
+            if (!@strEq(b.op, "+") && !@strEq(b.op, "-") && !@strEq(b.op, "*")) {
+                return affine_invalid_form();
+            }
+            let l: AffineForm = affine_expr(b.l, state, mask, depth + 1);
+            let r: AffineForm = affine_expr(b.r, state, mask, depth + 1);
+            if (l.valid != 1 || r.valid != 1) { return affine_invalid_form(); }
+            if (@strEq(b.op, "+")) {
+                return AffineForm{ .mult = (l.mult + r.mult) & mask,
+                    .add = (l.add + r.add) & mask, .valid = 1 };
+            }
+            if (@strEq(b.op, "-")) {
+                return AffineForm{ .mult = (l.mult - r.mult) & mask,
+                    .add = (l.add - r.add) & mask, .valid = 1 };
+            }
+            if (l.mult != 0 && r.mult != 0) { return affine_invalid_form(); }
+            return AffineForm{ .mult = (l.mult * r.add + r.mult * l.add) & mask,
+                .add = (l.add * r.add) & mask, .valid = 1 };
+        }
+        else => {}
+    }
+    return affine_invalid_form();
+}
+
+struct AffineLoop {
+    state: i32,
+    counter: i32,
+    bound_slot: i32,
+    bound: i64,
+    start: i64,
+    mask: i64,
+    form: AffineForm
+}
+
+fn affine_invalid_loop() AffineLoop {
+    return AffineLoop{ .state = 0, .counter = 0, .bound_slot = 0, .bound = 0,
+        .start = 0, .mask = 0, .form = affine_invalid_form() };
+}
+
+fn affine_assign_target(n: *Node) []u8 {
+    switch (n.*) {
+        .assign => |a| { return affine_identifier(a.target); }
+        else => { return ""; }
+    }
+}
+
+fn affine_assign_expr(n: *Node) *Node {
+    switch (n.*) {
+        .assign => |a| { return a.expr; }
+        else => { return n; }
+    }
+}
+
+fn affine_counter_step(n: *Node, counter: []u8) i32 {
+    switch (n.*) {
+        .bin => |b| {
+            return (@strEq(b.op, "+") && @strEq(affine_identifier(b.l), counter) &&
+                affine_literal_i32(b.r) == 1) as i32;
+        }
+        else => { return 0; }
+    }
+}
+
+fn affine_loop_body(w: While, counter: []u8, plan: AffineLoop, env: Env) AffineLoop {
+    let steps: ArrayList[*Node] = w.body;
+    let state: []u8 = affine_assign_target(steps.data[0]);
+    let slot: i32 = affine_i32_slot(env, state);
+    if (slot == cg_not_found() || slot == plan.counter || slot == plan.bound_slot ||
+        !@strEq(affine_assign_target(steps.data[steps.len - 1]), counter) ||
+        affine_counter_step(affine_assign_expr(steps.data[steps.len - 1]), counter) != 1) {
+        return affine_invalid_loop();
+    }
+    let masked: *Node = affine_assign_expr(steps.data[steps.len - 2]);
+    if (!@strEq(affine_assign_target(steps.data[steps.len - 2]), state)) {
+        return affine_invalid_loop();
+    }
+    switch (masked.*) {
+        .bin => |b| {
+            if (!@strEq(b.op, "&")) { return affine_invalid_loop(); }
+            let mask: i64 = affine_literal_i32(b.r);
+            if (mask < 0 || (mask & (mask + 1)) != 0) { return affine_invalid_loop(); }
+            let inner: *Node = b.l;
+            if (steps.len == 3) {
+                if (!@strEq(affine_identifier(b.l), state)) { return affine_invalid_loop(); }
+                inner = affine_assign_expr(steps.data[0]);
+            }
+            let result: AffineLoop = plan;
+            result.state = slot;
+            result.mask = mask;
+            result.form = affine_expr(inner, state, mask, 0);
+            return result;
+        }
+        else => { return affine_invalid_loop(); }
+    }
+}
+
+fn affine_plan(w: While, body: ArrayList[*Node], prefix: i32, env: Env) AffineLoop {
+    if (w.has_cap != 0 || w.body.len < 2 || w.body.len > 3) { return affine_invalid_loop(); }
+    switch (w.cond.*) {
+        .bin => |condition| {
+            if (!@strEq(condition.op, "<")) { return affine_invalid_loop(); }
+            let counter: []u8 = affine_identifier(condition.l);
+            let counter_slot: i32 = affine_i32_slot(env, counter);
+            if (counter_slot == cg_not_found()) { return affine_invalid_loop(); }
+            let plan: AffineLoop = affine_invalid_loop();
+            plan.counter = counter_slot;
+            plan.start = affine_known_initial(body, prefix, counter);
+            plan.bound = affine_literal_i32(condition.r);
+            plan.bound_slot = cg_not_found();
+            if (plan.bound == affine_unknown_bound()) {
+                let name: []u8 = affine_identifier(condition.r);
+                plan.bound_slot = affine_i32_slot(env, name);
+                if (plan.bound_slot == cg_not_found() || plan.bound_slot == counter_slot) {
+                    return affine_invalid_loop();
+                }
+                plan.bound = affine_known_initial(body, prefix, name);
+            }
+            return affine_loop_body(w, counter, plan, env);
+        }
+        else => { return affine_invalid_loop(); }
+    }
+}
+
+fn affine_compose(outer: AffineForm, inner: AffineForm, mask: i64) AffineForm {
+    return AffineForm{ .mult = (outer.mult * inner.mult) & mask,
+        .add = (outer.mult * inner.add + outer.add) & mask, .valid = 1 };
+}
+
+fn affine_static_power(form: AffineForm, trips: i64, mask: i64) AffineForm {
+    let power: AffineForm = form;
+    let result: AffineForm = AffineForm{ .mult = 1 & mask, .add = 0, .valid = 1 };
+    while (trips > 0) {
+        if ((trips & 1) != 0) { result = affine_compose(power, result, mask); }
+        trips = trips >> 1;
+        if (trips > 0) { power = affine_compose(power, power, mask); }
+    }
+    return result;
+}
+
+fn affine_emit_static(out: *ArrayList[Instr], plan: AffineLoop) void {
+    if (plan.start >= plan.bound) { return; }
+    let result: AffineForm = affine_static_power(plan.form, plan.bound - plan.start, plan.mask);
+    push[Instr](out, i_load(R_RAX(), R_RBP(), plan.state));
+    push[Instr](out, i_mov_imm(R_RCX(), result.mult));
+    push[Instr](out, i_imul(R_RAX(), R_RCX()));
+    push[Instr](out, i_add_imm(R_RAX(), result.add));
+    push[Instr](out, i_mov_imm(R_RCX(), plan.mask));
+    push[Instr](out, i_and(R_RAX(), R_RCX()));
+    push[Instr](out, i_store(R_RBP(), plan.state, R_RAX()));
+    push[Instr](out, i_mov_imm(R_RAX(), plan.bound));
+    push[Instr](out, i_store(R_RBP(), plan.counter, R_RAX()));
+}
+
+fn affine_emit_bound(out: *ArrayList[Instr], plan: AffineLoop, reg: i32) void {
+    if (plan.bound == affine_unknown_bound()) {
+        push[Instr](out, i_load(reg, R_RBP(), plan.bound_slot));
+    } else {
+        push[Instr](out, i_mov_imm(reg, plan.bound));
+    }
+}
+
+fn affine_emit_range_check(out: *ArrayList[Instr], reg: i32, fallback: i32) void {
+    push[Instr](out, i_cmp_imm(reg, 0 - 2147483648));
+    push[Instr](out, i_jl(fallback));
+    push[Instr](out, i_cmp_imm(reg, 2147483647));
+    push[Instr](out, i_jg(fallback));
+}
+
+// Radix-8 powers keep the coefficient products outside the runtime loop.
+// Row j contains F raised to d*8^j for all digits d in 0..7.
+fn affine_append_dword(data: *ArrayList[u8], value: i64) void {
+    let i: i32 = 0;
+    while (i < 4) {
+        push[u8](data, (value & 255) as u8);
+        value = value >> 8;
+        i = i + 1;
+    }
+}
+
+fn affine_window_data(data: *ArrayList[u8], plan: AffineLoop) i64 {
+    let offset: i32 = data.*.len;
+    let base: AffineForm = plan.form;
+    let position: i32 = 0;
+    while (position < 11) {
+        let digit: i32 = 0;
+        let power: AffineForm = AffineForm{.mult = 1 & plan.mask, .add = 0, .valid = 1};
+        while (digit < 8) {
+            affine_append_dword(data, power.mult);
+            affine_append_dword(data, power.add);
+            power = affine_compose(base, power, plan.mask);
+            digit = digit + 1;
+        }
+        base = power;
+        position = position + 1;
+    }
+    return DATA_VBASE() + (offset as i64);
+}
+
+fn affine_emit_runtime(out: *ArrayList[Instr], plan: AffineLoop, fallback: i32,
+    end: i32, loop: i32, table_address: i64) void {
+    let trips: i32 = R_RDI();
+    let digit_mask: i32 = R_R9();
+    let state_mask: i32 = R_R10();
+    let row: i32 = R_R8();
+    let entry: i32 = R_R11();
+    affine_emit_bound(out, plan, trips);
+    push[Instr](out, i_load(R_RDX(), R_RBP(), plan.counter));
+    push[Instr](out, i_cmp(R_RDX(), trips));
+    push[Instr](out, i_jge(end));
+    if (plan.bound == affine_unknown_bound()) { affine_emit_range_check(out, trips, fallback); }
+    if (plan.start == affine_unknown_bound()) { affine_emit_range_check(out, R_RDX(), fallback); }
+    push[Instr](out, i_sub(trips, R_RDX()));
+    push[Instr](out, i_cmp_imm(trips, 32));
+    push[Instr](out, i_jl(fallback));
+
+    push[Instr](out, i_load(R_RAX(), R_RBP(), plan.state));
+    push[Instr](out, i_mov_imm(row, table_address));
+    push[Instr](out, i_mov_imm(digit_mask, 7));
+    push[Instr](out, i_mov_imm(state_mask, plan.mask));
+    push[Instr](out, i_mov_imm(R_RCX(), 3));
+    push[Instr](out, i_label(loop));
+    push[Instr](out, i_mov_rr(entry, trips));
+    push[Instr](out, i_and(entry, digit_mask));
+    // Each entry is two dwords, so scaling a digit for addressing and
+    // consuming that octal digit both use the same shift count.
+    push[Instr](out, i_shl_cl(entry));
+    push[Instr](out, i_add(entry, row));
+    push[Instr](out, i_load32(R_RDX(), entry, 0));
+    push[Instr](out, i_imul(R_RAX(), R_RDX()));
+    push[Instr](out, i_load32(R_RDX(), entry, 4));
+    push[Instr](out, i_add(R_RAX(), R_RDX()));
+    push[Instr](out, i_and(R_RAX(), state_mask));
+    push[Instr](out, i_add_imm(row, 64));
+    push[Instr](out, i_shr_cl(trips));
+    push[Instr](out, i_cmp_imm(trips, 0));
+    push[Instr](out, i_jne(loop));
+    push[Instr](out, i_store(R_RBP(), plan.state, R_RAX()));
+    affine_emit_bound(out, plan, R_RAX());
+    push[Instr](out, i_store(R_RBP(), plan.counter, R_RAX()));
+    push[Instr](out, i_jmp(end));
+}

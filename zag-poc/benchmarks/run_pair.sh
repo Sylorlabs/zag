@@ -4,15 +4,16 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: RUNS=30 benchmarks/run_pair.sh INPUT ZAG_EXECUTABLE REFERENCE_EXECUTABLE RESULTS.csv" >&2
+    echo "usage: RUNS=30 benchmarks/run_pair.sh INPUT ZAG_EXECUTABLE REFERENCE_EXECUTABLE RESULTS.csv [PROGRAM_ARG ...]" >&2
     exit 2
 }
-[ "$#" -eq 4 ] || usage
+[ "$#" -ge 4 ] || usage
 
 input=$1
 zag=$2
 reference=$3
 out=$4
+shift 4
 caller_dir=$PWD
 for name in input zag reference out; do
     value=${!name}
@@ -59,8 +60,9 @@ file_hash() {
 
 run_one() {
     local exe=$1 tag=$2 status elapsed
+    shift 2
     local TIMEFORMAT='%R'
-    if { time "$exe" < "$input" >"$tmp/$tag.out" 2>"$tmp/$tag.err"; } 2>"$tmp/$tag.time"; then
+    if { time "$exe" "$@" < "$input" >"$tmp/$tag.out" 2>"$tmp/$tag.err"; } 2>"$tmp/$tag.time"; then
         status=0
     else
         status=$?
@@ -93,8 +95,8 @@ check_witness() {
 
 # One untimed correctness/warm-up pair. Timed runs must also retain the same
 # witness, so nondeterminism cannot silently enter the results.
-run_one "$zag" warm_zag >/dev/null
-run_one "$reference" warm_ref >/dev/null
+run_one "$zag" warm_zag "$@" >/dev/null
+run_one "$reference" warm_ref "$@" >/dev/null
 check_witness warm_zag warm_ref || exit 1
 
 cpu=unavailable
@@ -115,6 +117,11 @@ fi
     echo "cpu_count=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo unavailable)"
     echo "runs=$runs"
     echo "input_sha256=$(file_hash "$input")"
+    echo "warmup_stdout_sha256=$(file_hash "$tmp/warm_zag.out")"
+    echo "warmup_stderr_sha256=$(file_hash "$tmp/warm_zag.err")"
+    printf 'program_arguments_shell_escaped='
+    if [ "$#" -gt 0 ]; then printf '%q ' "$@"; fi
+    printf '\n'
     echo "zag_executable_sha256=$(file_hash "$zag")"
     echo "reference_executable_sha256=$(file_hash "$reference")"
     echo "execution=separate processes; no shared library, FFI, or C ABI"
@@ -130,12 +137,12 @@ i=1
 while [ "$i" -le "$runs" ]; do
     if [ $((i % 2)) -eq 1 ]; then
         order=zag-first
-        zag_seconds=$(run_one "$zag" zag)
-        ref_seconds=$(run_one "$reference" ref)
+        zag_seconds=$(run_one "$zag" zag "$@")
+        ref_seconds=$(run_one "$reference" ref "$@")
     else
         order=reference-first
-        ref_seconds=$(run_one "$reference" ref)
-        zag_seconds=$(run_one "$zag" zag)
+        ref_seconds=$(run_one "$reference" ref "$@")
+        zag_seconds=$(run_one "$zag" zag "$@")
     fi
     check_witness zag ref || { echo "benchmark: correctness witness failed on run $i" >&2; exit 1; }
     if ! awk -v t="$zag_seconds" 'BEGIN { exit !(t > 0) }' ||
