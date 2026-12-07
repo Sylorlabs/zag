@@ -50,6 +50,9 @@ if [ "$executor" = native ]; then
     "$ZNC" selfhost/native/avx512_reduction_encoder_test.zag -o "$tmp/evex_encoder" \
         --no-zagd --no-analyze --no-foreground-cache >/dev/null
     "$tmp/evex_encoder"
+    "$ZNC" selfhost/native/fused_vector_add_encoder_test.zag -o "$tmp/fused_encoder" \
+        --no-zagd --no-analyze --no-foreground-cache >/dev/null
+    "$tmp/fused_encoder"
 fi
 
 # level:expected-target:expected-lanes
@@ -96,8 +99,15 @@ for rung in $RUNGS; do
         || { echo "$level admitted an increment-before-access loop" >&2; exit 1; }
     grep -q 'sum_shifted_start: rejected 3:' "$tmp/view.txt" \
         || { echo "$level admitted a loop with a conditional nonzero start" >&2; exit 1; }
-    grep -q "vmovdqu-load-idx" "$tmp/view.txt" \
-        || { echo "the equivalence fixture emitted no vector load at $level" >&2; exit 1; }
+    vector_access=vpaddq-load-idx
+    if [ "$want_target" = sse2 ]; then vector_access=vmovdqu-load-idx; fi
+    grep -q "$vector_access" "$tmp/view.txt" \
+        || { echo "the equivalence fixture did not emit $vector_access at $level" >&2; exit 1; }
+    if [ "$want_target" != sse2 ]; then
+        group_last_offset=$((3 * want_lanes * 8))
+        grep -Eq "vpaddq-load-idx .*disp=$group_last_offset " "$tmp/view.txt" \
+            || { echo "the fourth vector group did not reach the encoder at $level" >&2; exit 1; }
+    fi
     grep -q "target=$want_target lanes=$want_lanes" "$tmp/view.txt" \
         || { echo "$level did not select $want_target/$want_lanes:" >&2
              grep -i 'vectorize-requested' "$tmp/view.txt" >&2 || true; exit 1; }
