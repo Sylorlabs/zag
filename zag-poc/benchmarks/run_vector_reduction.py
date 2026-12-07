@@ -12,6 +12,8 @@ import random
 import statistics
 import struct
 import subprocess
+import sys
+import tempfile
 import time
 
 
@@ -128,6 +130,52 @@ def patch_data(exe, data):
         return
     raise RuntimeError(f'{exe} does not have an empty read-only segment')
 
+
+def guard_ordinary(compiler, root):
+    profiles = ((2, 'x86-64-v1', ''), (4, 'x86-64-v3', 'avx2'),
+                (8, 'x86-64-v4', 'avx512f'))
+    flags = Path('/proc/cpuinfo').read_text().splitlines()
+    supported = set(next(line.split(':', 1)[1].split() for line in flags
+                         if line.startswith('flags')))
+    for lanes, profile, feature in profiles:
+        if feature and feature not in supported:
+            print(f'{profile}: skipped (host lacks {feature})', flush=True)
+            continue
+        for count in (2 * lanes, 2 * lanes + 1):
+            start = 4096 - 4 - (count - 1) * 8
+            data = bytearray([0xA5] * 4096)
+            for i in range(count):
+                struct.pack_into('<I', data, start + i * 8, i + 1)
+            source = root / 'guard.zag'
+            source.write_text(f"""fn reduce(a: *i32, n: i32) i32 {{
+    let sum: i32 = 0;
+    let i: i32 = 0;
+    while (i < n) {{ sum = sum + a[i]; i = i + 1; }}
+    return sum;
+}}
+fn main() i32 {{
+    let a: *i32 = {67108864 + start} as *i32;
+    if (reduce(a, {count}) != {count * (count + 1) // 2}) {{ return 1; }}
+    return 0;
+}}
+""")
+            for mode in ('off', 'on'):
+                binary = root / 'guard'
+                options = [f'--cpu={profile}', f'--vectorize={mode}', '--no-analyze',
+                           '--no-zagd', '--no-foreground-cache']
+                view = subprocess.run([compiler, 'view', source, '--level', 'native', *options],
+                                      check=True, capture_output=True, timeout=45)
+                if (b'lowering=zir-direct' not in view.stdout or
+                    (b'reduce: vectorized' in view.stdout) != (mode == 'on')):
+                    raise RuntimeError(f'{profile}/{mode}: unexpected lowering {view.stdout!r}')
+                subprocess.run([compiler, source, '-o', binary, *options], check=True,
+                               capture_output=True, timeout=45)
+                patch_data(binary, data)
+                result = subprocess.run([binary], capture_output=True, timeout=10)
+                if (result.returncode, result.stdout, result.stderr) != (0, b'', b''):
+                    raise RuntimeError(f'{profile} n={count}, vectorize={mode}: {result!r}')
+                print(f'{profile} n={count}, vectorize={mode}: PASS', flush=True)
+
 REFERENCE = {
     'gcc-stride8': ('same-stride', []),
     'gcc-stride8-v512': ('same-stride', ['-mprefer-vector-width=512']),
@@ -229,4 +277,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == '--ordinary-guard':
+        with tempfile.TemporaryDirectory(prefix='zag-vector-guard-') as temp:
+            guard_ordinary(Path(sys.argv[2]).resolve(), Path(temp))
+    else:
+        main()
