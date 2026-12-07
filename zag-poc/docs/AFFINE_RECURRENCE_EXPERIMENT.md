@@ -1,22 +1,20 @@
-# Affine recurrence experiment
+# Affine recurrence lowering
 
-The Linux x86-64 AST bridge can recognize a bounded scalar recurrence and skip
-directly to its final state. Build a compiler from this source and enable the
-experiment for a standalone edition-2026 Zag executable.
+The Linux x86-64 AST bridge recognizes bounded scalar recurrences in ordinary
+static edition-2026 executables and computes their final state directly.
 
 ```bash
-./znc benchmarks/cases/loop_chain.zag -o /tmp/loop-plain \
-  --no-zagd --no-foreground-cache
-./znc benchmarks/cases/loop_chain.zag -o /tmp/loop-affine \
-  --no-zagd --experimental-affine-loops
-/tmp/loop-plain
+./znc benchmarks/cases/loop_chain.zag -o /tmp/loop-affine --no-zagd
+./znc view benchmarks/cases/loop_chain.zag --level native --no-zagd
 /tmp/loop-affine
 ZNC=./znc bash tests/run_affine_loops.sh
 ```
 
-The build reports the number of admitted source loops. A runtime trip count
-below 32 executes the ordinary loop after a fixed guard cost. The experimental
-option bypasses the foreground machine-code cache.
+Native inspection reports the number of admitted source loops. A runtime trip
+count below 32 executes the ordinary loop after a fixed guard cost. The
+foreground machine-code cache distinguishes enabled and disabled lowering.
+The existing `--experimental-affine-loops` flag keeps its build report,
+cache bypass, and diagnostics for unsupported combinations.
 
 ## Admission and proof
 
@@ -57,9 +55,9 @@ generators. The compiler experiment tests whether it can recover and safely
 apply that identity from ordinary typed source with runtime inputs.
 [Example derivation](https://www.afs.enea.it/software/libnag/nagdoc_fl24/pdf/G05/g05intro.pdf)
 
-The experiment stays on the verified AST bridge. The CLI refuses checked or
-sanitized builds, Zag Script, edition 2027, native build receipts, hot reload,
-debug emission, linked inputs and other transformation requests. The test
-suite checks static and runtime results, a full signed counter range, unchanged
-artifacts for unsupported loops, and preservation of an observable body
-side effect when the transformation refuses it.
+The verified AST bridge owns this transform. Checked and sanitized builds,
+Zag Script, edition 2027, native build receipts, hot reload, debug emission,
+linked inputs, and explicit vectorization or semantic transform requests retain
+their existing lowering. The suite checks static and runtime results, a full
+signed counter range, cold and warm cache output, and retention of observable
+side effects in loops outside the admission rules.
