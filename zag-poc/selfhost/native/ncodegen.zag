@@ -2774,6 +2774,83 @@ fn cg_emit_signed_pow2_divrem(out: *ArrayList[Instr], shift: i32, is_remainder: 
     }
 }
 
+struct CgI32Reciprocal { factor: i64, shift: i32 }
+
+// For d > 0 and a rounded-up factor m = ceil(2^s/d), let e = m*d - 2^s.
+// The strict error bound 2^31*e < 2^s keeps positive dividends below the
+// next quotient boundary. Negative dividends use the strictly rounded-up
+// product and add one after the arithmetic shift to round towards zero.
+fn cg_i32_reciprocal(divisor: i64) CgI32Reciprocal {
+    let missing: CgI32Reciprocal = CgI32Reciprocal{ .factor = 0, .shift = 0 };
+    if (divisor < 3 || divisor > 2147483647) { return missing; }
+    let limit: i64 = 2147483648;
+    let power: i64 = limit;
+    let shift: i32 = 31;
+    while (shift <= 62) {
+        let factor: i64 = (power + divisor - 1) / divisor;
+        let error: i64 = factor * divisor - power;
+        if (error > 0 && limit * error < power && factor <= 4294967295) {
+            return CgI32Reciprocal{ .factor = factor, .shift = shift };
+        }
+        if (shift == 62) { return missing; }
+        power = power * 2;
+        shift = shift + 1;
+    }
+    return missing;
+}
+
+// The coarse expression type alone does not prove that the original native
+// operand is canonical. Look at a producer immediately before its push.
+fn cg_pushed_signed_dword(out: *ArrayList[Instr], first: i32) i32 {
+    if (out.*.len - first < 2) { return 0; }
+    let save: Instr = out.*.data[out.*.len - 1];
+    let def: Instr = out.*.data[out.*.len - 2];
+    if (save.kind != K_PUSH() || save.dst != def.dst) { return 0; }
+    if (def.kind == K_MOVSXD()) { return 1; }
+    return (def.kind == K_MOV_IMM() && def.imm >= (0 - 2147483648) &&
+            def.imm <= 2147483647) as i32;
+}
+
+// A signed dword times a factor below 2^32 fits exactly in an i64. If the
+// producer did not prove that range, test it and preserve the old full-word
+// division on the other path. The admitted literal has magnitude at least 3.
+fn cg_emit_i32_reciprocal(out: *ArrayList[Instr], cg: *Cg, divisor: i64,
+                         reciprocal: CgI32Reciprocal, canonical: i32,
+                         negate_quotient: i32) void {
+    let done: i32 = 0;
+    if (canonical == 1) {
+        push[Instr](out, i_mov_rr(R_RDX(), R_RAX()));
+    } else {
+        let fast: i32 = cg_fresh(cg);
+        done = cg_fresh(cg);
+        push[Instr](out, i_movsxd(R_RDX(), R_RAX()));
+        push[Instr](out, i_cmp(R_RAX(), R_RDX()));
+        push[Instr](out, i_je(fast));
+        push[Instr](out, i_mov_imm(R_RCX(), divisor));
+        push[Instr](out, i_idiv(R_RCX()));
+        cg_emit_sext_i32_reg(out, R_RAX());
+        push[Instr](out, i_jmp(done));
+        push[Instr](out, i_label(fast));
+    }
+    if (negate_quotient == 1 && canonical == 1) {
+        // The arithmetic sign mask is the negative of the positive-divisor
+        // correction bit. Subtract the scaled product directly from it.
+        push[Instr](out, i_mov_imm(R_RCX(), reciprocal.factor));
+        push[Instr](out, i_imul(R_RDX(), R_RCX()));
+        push[Instr](out, i_sar_imm(R_RDX(), reciprocal.shift));
+        push[Instr](out, i_sar_imm(R_RAX(), 63));
+        push[Instr](out, i_sub(R_RAX(), R_RDX()));
+    } else {
+        push[Instr](out, i_shr_imm(R_RDX(), 63));
+        push[Instr](out, i_mov_imm(R_RCX(), reciprocal.factor));
+        push[Instr](out, i_imul(R_RAX(), R_RCX()));
+        push[Instr](out, i_sar_imm(R_RAX(), reciprocal.shift));
+        push[Instr](out, i_add(R_RAX(), R_RDX()));
+        if (negate_quotient == 1) { push[Instr](out, i_neg(R_RAX())); }
+    }
+    if (canonical == 0) { push[Instr](out, i_label(done)); }
+}
+
 // ── binary operators (incl. short-circuit && / ||, optional orelse) ──────────
 fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSym], cg: *Cg) void {
     // `opt orelse default` — unwrap the optional or take the default.
@@ -3043,7 +3120,8 @@ fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSy
                 .ilit => |literal| {
                     // Match the literal parser used by cg_lower_expr.
                     if (cg_is_int_text(literal.text) == 1) {
-                        let shift: i32 = cg_positive_pow2_shift(cg_parse_i64(literal.text));
+                        let divisor: i64 = cg_parse_i64(literal.text);
+                        let shift: i32 = cg_positive_pow2_shift(divisor);
                         if (shift >= 0) {
                             cg_lower_expr(out, bb.l, env, syms, cg);
                             push[Instr](out, i_pop(R_RAX()));
@@ -3051,6 +3129,45 @@ fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSy
                             cg_emit_norm_scalar_for_ty(out, operand_ty, R_RAX());
                             push[Instr](out, i_push(R_RAX()));
                             return;
+                        }
+                        if (@strEq(bb.op, "/") && @strEq(operand_ty, "i32")) {
+                            let reciprocal: CgI32Reciprocal = cg_i32_reciprocal(divisor);
+                            if (reciprocal.shift != 0) {
+                                let first: i32 = out.*.len;
+                                cg_lower_expr(out, bb.l, env, syms, cg);
+                                let canonical: i32 = cg_pushed_signed_dword(out, first);
+                                push[Instr](out, i_pop(R_RAX()));
+                                cg_emit_i32_reciprocal(out, cg, divisor, reciprocal, canonical, 0);
+                                push[Instr](out, i_push(R_RAX()));
+                                return;
+                            }
+                        }
+                    }
+                }
+                .un => |negative| {
+                    // The parser represents a negative literal as unary minus
+                    // over an integer literal. For d < -2, n/d is exactly the
+                    // negation of n/(-d), including truncation toward zero.
+                    if (@strEq(bb.op, "/") && @strEq(operand_ty, "i32") &&
+                        @strEq(negative.op, "-")) {
+                        switch (negative.e.*) {
+                            .ilit => |literal| {
+                                if (cg_is_int_text(literal.text) == 1) {
+                                    let magnitude: i64 = cg_parse_i64(literal.text);
+                                    let reciprocal: CgI32Reciprocal = cg_i32_reciprocal(magnitude);
+                                    if (reciprocal.shift != 0) {
+                                        let first: i32 = out.*.len;
+                                        cg_lower_expr(out, bb.l, env, syms, cg);
+                                        let canonical: i32 = cg_pushed_signed_dword(out, first);
+                                        push[Instr](out, i_pop(R_RAX()));
+                                        cg_emit_i32_reciprocal(out, cg, 0 - magnitude,
+                                                               reciprocal, canonical, 1);
+                                        push[Instr](out, i_push(R_RAX()));
+                                        return;
+                                    }
+                                }
+                            }
+                            else => { }
                         }
                     }
                 }
