@@ -89,8 +89,10 @@ for rung in $RUNGS; do
         || { echo "the equivalence fixture was NOT vectorized at $level; the run would prove nothing" >&2; exit 1; }
     grep -q 'lowering=zir-direct' "$tmp/view.txt" \
         || { echo "$level fell back to the scalar compiler path" >&2; exit 1; }
-    grep -q 'arith.andi %n,' "$tmp/view.txt" \
-        || { echo "$level did not precompute the aligned vector bound" >&2; exit 1; }
+    grep -q 'arith.subi %n,' "$tmp/view.txt" &&
+        grep -q 'arith.ori ' "$tmp/view.txt" &&
+        grep -q 'arith.andi ' "$tmp/view.txt" \
+        || { echo "$level did not precompute the signed vector bound with a scalar final element" >&2; exit 1; }
     grep -q 'product: rejected 5:' "$tmp/view.txt" \
         || { echo "$level admitted a non-add reduction" >&2; exit 1; }
     grep -q 'sum_with_extra_store: rejected 10:' "$tmp/view.txt" \
