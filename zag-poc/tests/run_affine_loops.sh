@@ -18,9 +18,41 @@ compile() {
 compile tests/fixtures/affine_loops.zag -o "$work/plain"
 compile tests/fixtures/affine_loops.zag -o "$work/affine" --experimental-affine-loops >"$work/build.log"
 grep -qx 'znc: experimental affine loops transformed=5' "$work/build.log"
+cmp "$work/plain" "$work/affine"
 "$work/plain"
 "$work/affine"
-timeout 5 "$work/affine" full-range
+timeout 5 "$work/plain" full-range
+
+cp tests/fixtures/affine_loops.zag "$work/cache.zag"
+affine_view() {
+    "$ZNC" view "$work/cache.zag" --level native --no-zagd --no-analyze "$@"
+}
+affine_view >"$work/view.log"
+grep -qx '// affine-loops=5' "$work/view.log"
+for disabled in --debug --hot --vectorize=on; do
+    affine_view "$disabled" >"$work/view-disabled.log"
+    grep -qx '// affine-loops=0' "$work/view-disabled.log"
+done
+
+compile_cached() {
+    "$ZNC" "$work/cache.zag" --no-zagd --no-analyze --cache-report "$@"
+}
+compile_cached -o "$work/cold" >"$work/cold.log"
+compile_cached -o "$work/warm" >"$work/warm.log"
+grep -q 'MISS stored machine code and data; lowering_calls=1' "$work/cold.log"
+grep -q 'HIT revalidated machine code and data; codegen skipped; lowering_calls=0' "$work/warm.log"
+cmp "$work/plain" "$work/cold"
+cmp "$work/cold" "$work/warm"
+timeout 5 "$work/warm" full-range
+
+# The debug request lowers the same source through the iterative route.
+# A warm affine cache entry must not be reused for this build.
+compile_cached --debug -o "$work/debug-cold" >"$work/debug-cold.log"
+compile_cached --debug -o "$work/debug-warm" >"$work/debug-warm.log"
+grep -q 'MISS stored machine code and data; lowering_calls=1' "$work/debug-cold.log"
+grep -q 'HIT revalidated machine code and data; codegen skipped; lowering_calls=0' "$work/debug-warm.log"
+cmp "$work/debug-cold" "$work/debug-warm"
+"$work/debug-warm"
 
 compile tests/fixtures/affine_loops_refusals.zag -o "$work/refuse-plain"
 compile tests/fixtures/affine_loops_refusals.zag -o "$work/refuse-experiment" \
@@ -54,4 +86,4 @@ for disabled in --safety=checked --sanitize=memory; do
     "$work/safety-control"
     reject_combination "$work/safety-control.zag" "$disabled"
 done
-printf '%s\n' 'ok: affine runtime/static equivalence, observable counter, and refusal boundaries'
+printf '%s\n' 'ok: default affine lowering, cache modes, observable counter, and refusal boundaries'
