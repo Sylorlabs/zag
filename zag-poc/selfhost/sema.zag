@@ -735,6 +735,103 @@ fn body_eff(body: ArrayList[*Node], eff: map.StringMap[i32]) i32 {
     return acc;
 }
 
+// Reverse call edges for the latent-effect fixed point. A rule reads effect-map
+// rows named by calls in its body. @total's Panic proof also consults the
+// conservative name of an indirect call, so include that lookup while building
+// the graph.
+fn effect_add_reader(name: []u8, reader: i32, fn_index: map.StringMap[i32],
+                     heads: *ArrayList[i32], readers: *ArrayList[i32],
+                     next: *ArrayList[i32]) void {
+    let writer: i32 = map.get[i32](fn_index, name) orelse -1;
+    if (writer < 0) { return; }
+    push[i32](readers, reader);
+    push[i32](next, heads.*.data[writer]);
+    heads.*.data[writer] = readers.*.len - 1;
+}
+
+fn effect_expr_readers(n: *Node, reader: i32, fn_index: map.StringMap[i32],
+                       heads: *ArrayList[i32], readers: *ArrayList[i32],
+                       next: *ArrayList[i32]) void {
+    switch (n.*) {
+        .call => |c| {
+            let i: i32 = 0;
+            while (i < len[*Node](c.args)) {
+                effect_expr_readers(get[*Node](c.args, i), reader, fn_index, heads, readers, next);
+                i = i + 1;
+            }
+            effect_expr_readers(c.callee, reader, fn_index, heads, readers, next);
+            // call_eff reads the row for direct identifiers. fn_total_safe also
+            // reads callee_name for field/index calls while deciding whether it
+            // may clear Panic, so record that conservative lookup as well.
+            effect_add_reader(callee_name(c.callee), reader, fn_index, heads, readers, next);
+        }
+        .bin => |b| {
+            effect_expr_readers(b.l, reader, fn_index, heads, readers, next);
+            effect_expr_readers(b.r, reader, fn_index, heads, readers, next);
+        }
+        .un => |u| { effect_expr_readers(u.e, reader, fn_index, heads, readers, next); }
+        .idx => |x| {
+            effect_expr_readers(x.base, reader, fn_index, heads, readers, next);
+            effect_expr_readers(x.idx, reader, fn_index, heads, readers, next);
+        }
+        .fld => |f| { effect_expr_readers(f.base, reader, fn_index, heads, readers, next); }
+        .slit_ => |s| {
+            let i: i32 = 0;
+            while (i < len[FieldInit](s.fields)) {
+                effect_expr_readers(get[FieldInit](s.fields, i).val, reader, fn_index, heads, readers, next);
+                i = i + 1;
+            }
+        }
+        .slice_ => |s| {
+            effect_expr_readers(s.base, reader, fn_index, heads, readers, next);
+            effect_expr_readers(s.lo, reader, fn_index, heads, readers, next);
+            effect_expr_readers(s.hi, reader, fn_index, heads, readers, next);
+        }
+        .cast_ => |c| { effect_expr_readers(c.expr, reader, fn_index, heads, readers, next); }
+        else => { }
+    }
+}
+
+fn effect_body_readers(body: ArrayList[*Node], reader: i32, fn_index: map.StringMap[i32],
+                       heads: *ArrayList[i32], readers: *ArrayList[i32],
+                       next: *ArrayList[i32]) void {
+    let i: i32 = 0;
+    while (i < len[*Node](body)) {
+        let n: *Node = get[*Node](body, i);
+        switch (n.*) {
+            .let_ => |l| { effect_expr_readers(l.expr, reader, fn_index, heads, readers, next); }
+            .ret => |r| { if (r.has_expr == 1) { effect_expr_readers(r.expr, reader, fn_index, heads, readers, next); } }
+            .if_ => |x| {
+                effect_expr_readers(x.cond, reader, fn_index, heads, readers, next);
+                effect_body_readers(x.then_body, reader, fn_index, heads, readers, next);
+                if (x.has_els == 1) { effect_body_readers(x.els_body, reader, fn_index, heads, readers, next); }
+            }
+            .while_ => |w| {
+                effect_expr_readers(w.cond, reader, fn_index, heads, readers, next);
+                effect_body_readers(w.body, reader, fn_index, heads, readers, next);
+            }
+            .unsafe_ => |u| { effect_body_readers(u.body, reader, fn_index, heads, readers, next); }
+            .defer_ => |d| { effect_expr_readers(d.expr, reader, fn_index, heads, readers, next); }
+            .assign => |a| {
+                effect_expr_readers(a.target, reader, fn_index, heads, readers, next);
+                effect_expr_readers(a.expr, reader, fn_index, heads, readers, next);
+            }
+            .switch_ => |sw| {
+                effect_expr_readers(sw.subject, reader, fn_index, heads, readers, next);
+                let arm: i32 = 0;
+                while (arm < len[SwitchArm](sw.arms)) {
+                    effect_body_readers(get[SwitchArm](sw.arms, arm).body, reader, fn_index, heads, readers, next);
+                    arm = arm + 1;
+                }
+                if (sw.has_els == 1) { effect_body_readers(sw.els_body, reader, fn_index, heads, readers, next); }
+            }
+            .estmt => |e| { effect_expr_readers(e.expr, reader, fn_index, heads, readers, next); }
+            else => { }
+        }
+        i = i + 1;
+    }
+}
+
 // ── fixpoint analysis ───────────────────────────────────────────────────────
 fn seed_extern(d: *Node, eff: *map.StringMap[i32]) void {
     switch (d.*) {
@@ -793,20 +890,81 @@ fn recompute_fn(f: FnDecl, eff: *map.StringMap[i32]) bool {
 // Compute the latent-effect mask of every function (fixpoint over the call graph).
 fn analyze(decls: ArrayList[*Node]) map.StringMap[i32] {
     let eff: map.StringMap[i32] = map.make[i32](64);
+    let fn_index: map.StringMap[i32] = map.make[i32](64);
+    let heads: ArrayList[i32] = make[i32](decls.len);
+    let dirty: ArrayList[i32] = make[i32](decls.len);
+    let readers: ArrayList[i32] = make[i32](decls.len);
+    let next: ArrayList[i32] = make[i32](decls.len);
+    let duplicate_fn_names: bool = false;
     let i: i32 = 0;
     while (i < len[*Node](decls)) {
         seed_extern(get[*Node](decls, i), &eff);
+        push[i32](&heads, -1);
+        push[i32](&dirty, 1);
+        switch (get[*Node](decls, i).*) {
+            .fn_decl => |f| {
+                if (f.is_extern == 0) {
+                    if (map.has[i32](fn_index, f.name)) { duplicate_fn_names = true; }
+                    map.put[i32](&fn_index, f.name, i);
+                }
+            }
+            else => { }
+        }
         i = i + 1;
     }
-    let changed: bool = true;
-    while (changed) {
-        changed = false;
+    // Ordinary compiler entry points reject duplicate definitions before
+    // analysis. Keep analyze itself compatible for direct test/library callers:
+    // several rules writing one map row require the original full sweep.
+    if (duplicate_fn_names) {
+        let changed: bool = true;
+        while (changed) {
+            changed = false;
+            let j: i32 = 0;
+            while (j < len[*Node](decls)) {
+                if (recompute(get[*Node](decls, j), &eff)) { changed = true; }
+                j = j + 1;
+            }
+        }
+        map.free[i32](&fn_index);
+        free[i32](&heads); free[i32](&dirty); free[i32](&readers); free[i32](&next);
+        return eff;
+    }
+    i = 0;
+    while (i < len[*Node](decls)) {
+        switch (get[*Node](decls, i).*) {
+            .fn_decl => |f| {
+                if (f.is_extern == 0) {
+                    effect_body_readers(f.body, i, fn_index, &heads, &readers, &next);
+                }
+            }
+            else => { }
+        }
+        i = i + 1;
+    }
+    let pending: bool = true;
+    while (pending) {
+        pending = false;
         let j: i32 = 0;
         while (j < len[*Node](decls)) {
-            if (recompute(get[*Node](decls, j), &eff)) { changed = true; }
+            if (dirty.data[j] == 1) {
+                dirty.data[j] = 0;
+                if (recompute(get[*Node](decls, j), &eff)) {
+                    let edge: i32 = heads.data[j];
+                    while (edge >= 0) {
+                        dirty.data[readers.data[edge]] = 1;
+                        edge = next.data[edge];
+                    }
+                    pending = true;
+                }
+            }
             j = j + 1;
         }
     }
+    map.free[i32](&fn_index);
+    free[i32](&heads);
+    free[i32](&dirty);
+    free[i32](&readers);
+    free[i32](&next);
     return eff;
 }
 
