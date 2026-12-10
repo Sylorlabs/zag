@@ -39,6 +39,7 @@
 @import("ncodegen_layout.zag")    // struct/union/enum layout, sizing, offsets
 @import("ncodegen_env.zag")       // FnSym, Env, scope, slots, break/continue
 @import("affine_loop.zag")        // opt-in bounded i32 recurrence lowering
+@import("recurrence_cycle.zag")
 @import("ncodegen_scan.zag")      // frame pre-scan, type inference, runtime classification
 @import("../zir_contract.zag")    // shared typed IR contract; producer stays out of backend
 @import("../vector_contract.zag") // vector type/op/width vocabulary shared with the vector passes
@@ -7832,11 +7833,68 @@ fn cg_lower_block(out: *ArrayList[Instr], body: ArrayList[*Node], env: *Env, sym
     }
 }
 
+// Advance the original state while searching. On a repeated full frame word,
+// the remaining iterations reduce modulo the positive distance to its anchor.
+fn cg_lower_cycle(out: *ArrayList[Instr], stmt: *Node, steps: ArrayList[*Node],
+    plan: CycleLoop, env: *Env, syms: ArrayList[FnSym], cg: *Cg) void {
+    let ordinary: i32 = cg_fresh(cg);
+    let loop: i32 = cg_fresh(cg);
+    let repeated: i32 = cg_fresh(cg);
+    let anchor: i32 = cg_slot_scratch(env);
+    let anchor_index: i32 = cg_slot_scratch(env);
+    let checkpoint: i32 = cg_slot_scratch(env);
+    if (plan.bound_slot != cg_not_found()) {
+        cycle_emit_bound(out, plan, R_RAX());
+        push[Instr](out, i_cmp_imm(R_RAX(), cycle_budget()));
+        push[Instr](out, i_jl(ordinary));
+        push[Instr](out, i_cmp_imm(R_RAX(), 2147483647));
+        push[Instr](out, i_jg(ordinary));
+    }
+    push[Instr](out, i_load(R_RAX(), R_RBP(), plan.state));
+    push[Instr](out, i_store(R_RBP(), anchor, R_RAX()));
+    push[Instr](out, i_mov_imm(R_RAX(), 0));
+    push[Instr](out, i_store(R_RBP(), anchor_index, R_RAX()));
+    push[Instr](out, i_mov_imm(R_RAX(), 1));
+    push[Instr](out, i_store(R_RBP(), checkpoint, R_RAX()));
+    push[Instr](out, i_label(loop));
+    cg_lower_scoped_block(out, steps, env, syms, cg);
+    push[Instr](out, i_load(R_RAX(), R_RBP(), plan.state));
+    push[Instr](out, i_load(R_RDX(), R_RBP(), anchor));
+    push[Instr](out, i_cmp(R_RAX(), R_RDX()));
+    push[Instr](out, i_je(repeated));
+    push[Instr](out, i_load(R_RCX(), R_RBP(), plan.counter));
+    push[Instr](out, i_cmp_imm(R_RCX(), cycle_budget()));
+    push[Instr](out, i_jge(ordinary));
+    push[Instr](out, i_load(R_RDX(), R_RBP(), checkpoint));
+    push[Instr](out, i_cmp(R_RCX(), R_RDX()));
+    push[Instr](out, i_jne(loop));
+    push[Instr](out, i_store(R_RBP(), anchor, R_RAX()));
+    push[Instr](out, i_store(R_RBP(), anchor_index, R_RCX()));
+    push[Instr](out, i_add(R_RDX(), R_RDX()));
+    push[Instr](out, i_add_imm(R_RDX(), 1));
+    push[Instr](out, i_store(R_RBP(), checkpoint, R_RDX()));
+    push[Instr](out, i_jmp(loop));
+
+    push[Instr](out, i_label(repeated));
+    push[Instr](out, i_load(R_RCX(), R_RBP(), plan.counter));
+    push[Instr](out, i_load(R_RDX(), R_RBP(), anchor_index));
+    cycle_emit_bound(out, plan, R_RAX());
+    push[Instr](out, i_sub(R_RAX(), R_RCX()));
+    push[Instr](out, i_sub(R_RCX(), R_RDX()));
+    push[Instr](out, i_idiv(R_RCX()));
+    cycle_emit_bound(out, plan, R_RAX());
+    push[Instr](out, i_sub(R_RAX(), R_RDX()));
+    push[Instr](out, i_store(R_RBP(), plan.counter, R_RAX()));
+    push[Instr](out, i_label(ordinary));
+    cg_lower_stmt(out, stmt, env, syms, cg);
+}
+
 // The root block has the whole prefix needed to rule out earlier exposure of
 // the two frame slots. After a non-initializer, don't admit any more loops.
 fn cg_lower_affine_root(out: *ArrayList[Instr], body: ArrayList[*Node],
     env: *Env, syms: ArrayList[FnSym], cg: *Cg) void {
     let prefix_pure: i32 = 1;
+    let cycle_prefix: i32 = 1;
     let i: i32 = 0;
     while (i < body.len) {
         let stmt: *Node = body.data[i];
@@ -7865,6 +7923,21 @@ fn cg_lower_affine_root(out: *ArrayList[Instr], body: ArrayList[*Node],
                     }
                 }
                 else => {}
+            }
+        }
+        if (cycle_prefix == 1 && cycle_prefix_let(stmt, env.*) == 0) {
+            cycle_prefix = 0;
+            if (optimized == 0) {
+                switch (stmt.*) {
+                    .while_ => |w| {
+                        let plan: CycleLoop = cycle_plan(w, body, i, env.*);
+                        if (plan.valid == 1) {
+                            optimized = 1;
+                            cg_lower_cycle(out, stmt, w.body, plan, env, syms, cg);
+                        }
+                    }
+                    else => {}
+                }
             }
         }
         if (optimized == 0) { cg_lower_stmt(out, stmt, env, syms, cg); }

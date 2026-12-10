@@ -1,0 +1,169 @@
+// Bounded cycle detection for closed, deterministic integer loop bodies.
+@import("affine_loop.zag")
+
+fn cycle_budget() i64 { return 1048576; }
+
+fn cycle_scalar(ty: []u8) i32 {
+    return (@strEq(ty, "i32") || @strEq(ty, "u32") || @strEq(ty, "i64")) as i32;
+}
+
+fn cycle_magnitude(n: *Node) i64 {
+    switch (n.*) {
+        .ilit => |lit| {
+            if (lit.text.len == 0 || lit.text.len > 13) { return 0 - 1; }
+            let result: i64 = 0;
+            let i: i32 = 0;
+            while (i < lit.text.len) {
+                let digit: u8 = lit.text[i];
+                if (digit < '0' || digit > '9') { return 0 - 1; }
+                result = result * 10 + ((digit as i64) - 48);
+                i = i + 1;
+            }
+            return result;
+        }
+        else => { return 0 - 1; }
+    }
+}
+
+fn cycle_slot(env: Env, name: []u8) i32 {
+    if (name.len == 0 || cycle_scalar(cg_slot_type(env, name)) == 0 ||
+        cg_slot_byref(env, name) != 0) { return cg_not_found(); }
+    return cg_slot_find(env, name);
+}
+
+// Zero refuses an expression. Two identifies a body which uses division or
+// remainder. Other pure expressions return one.
+fn cycle_expr(n: *Node, state: []u8, temp: []u8, env: Env, in_prefix: i32, depth: i32) i32 {
+    if (depth > 12) { return 0; }
+    switch (n.*) {
+        .ilit => |_lit| { return (cycle_magnitude(n) >= 0) as i32; }
+        .id => |id| {
+            if (in_prefix == 1) { return (cycle_slot(env, id.name) != cg_not_found()) as i32; }
+            return (@strEq(id.name, state) || @strEq(id.name, temp)) as i32;
+        }
+        .cast_ => |c| {
+            if (cycle_scalar(c.target) == 0) { return 0; }
+            return cycle_expr(c.expr, state, temp, env, in_prefix, depth + 1);
+        }
+        .un => |u| {
+            if (!@strEq(u.op, "-")) { return 0; }
+            return cycle_expr(u.e, state, temp, env, in_prefix, depth + 1);
+        }
+        .bin => |b| {
+            let left: i32 = cycle_expr(b.l, state, temp, env, in_prefix, depth + 1);
+            let right: i32 = cycle_expr(b.r, state, temp, env, in_prefix, depth + 1);
+            if (left == 0 || right == 0) { return 0; }
+            if (@strEq(b.op, "/") || @strEq(b.op, "%")) {
+                // Use a signed dword divisor away from both trapping edges.
+                let divisor: i64 = affine_literal_i32(b.r);
+                if (divisor == affine_unknown_bound() || (divisor >= 0 - 1 && divisor <= 1)) {
+                    return 0;
+                }
+                return 2;
+            }
+            if (@strEq(b.op, "+") || @strEq(b.op, "-") || @strEq(b.op, "*") ||
+                @strEq(b.op, "&") || @strEq(b.op, "|") || @strEq(b.op, "^")) {
+                if (left == 2 || right == 2) { return 2; }
+                return 1;
+            }
+            return 0;
+        }
+        else => { return 0; }
+    }
+}
+
+fn cycle_prefix_let(n: *Node, env: Env) i32 {
+    switch (n.*) {
+        .let_ => |l| {
+            return (l.has_init == 1 && l.has_dty == 1 && l.is_global == 0 &&
+                l.calign == 0 && cycle_scalar(l.dty) == 1 &&
+                cg_slot_find(env, l.name) == cg_not_found() &&
+                cycle_expr(l.expr, "", "", env, 1, 0) == 1) as i32;
+        }
+        else => { return 0; }
+    }
+}
+
+struct CycleLoop {
+    valid: i32,
+    state: i32,
+    counter: i32,
+    bound_slot: i32,
+    bound: i64
+}
+
+fn cycle_invalid() CycleLoop {
+    return CycleLoop{ .valid = 0, .state = 0, .counter = 0,
+        .bound_slot = cg_not_found(), .bound = 0 };
+}
+
+fn cycle_body(w: While, counter: []u8, plan: CycleLoop, env: Env) CycleLoop {
+    let steps: ArrayList[*Node] = w.body;
+    let last: *Node = steps.data[steps.len - 1];
+    if (!@strEq(affine_assign_target(last), counter) ||
+        affine_counter_step(affine_assign_expr(last), counter) != 1) { return cycle_invalid(); }
+    let state: []u8 = affine_assign_target(steps.data[steps.len - 2]);
+    let slot: i32 = cycle_slot(env, state);
+    if (slot == cg_not_found() || slot == plan.counter || slot == plan.bound_slot) {
+        return cycle_invalid();
+    }
+    let temp: []u8 = "";
+    let found_division: i32 = 0;
+    let i: i32 = 0;
+    switch (steps.data[0].*) {
+        .let_ => |l| {
+            if (l.has_init != 1 || l.has_dty != 1 || l.is_global != 0 ||
+                l.calign != 0 || cycle_scalar(l.dty) == 0 ||
+                cg_slot_find(env, l.name) != cg_not_found()) { return cycle_invalid(); }
+            let form: i32 = cycle_expr(l.expr, state, "", env, 0, 0);
+            if (form == 0) { return cycle_invalid(); }
+            found_division = (form == 2) as i32;
+            temp = l.name;
+            i = 1;
+        }
+        else => {}
+    }
+    while (i < steps.len - 1) {
+        if (!@strEq(affine_assign_target(steps.data[i]), state)) { return cycle_invalid(); }
+        let form: i32 = cycle_expr(affine_assign_expr(steps.data[i]), state, temp, env, 0, 0);
+        if (form == 0) { return cycle_invalid(); }
+        if (form == 2) { found_division = 1; }
+        i = i + 1;
+    }
+    let result: CycleLoop = plan;
+    result.valid = found_division;
+    result.state = slot;
+    return result;
+}
+
+fn cycle_plan(w: While, body: ArrayList[*Node], prefix: i32, env: Env) CycleLoop {
+    if (w.has_cap != 0 || w.body.len < 2 || w.body.len > 6) { return cycle_invalid(); }
+    switch (w.cond.*) {
+        .bin => |condition| {
+            if (!@strEq(condition.op, "<")) { return cycle_invalid(); }
+            let counter: []u8 = affine_identifier(condition.l);
+            let ty: []u8 = cg_slot_type(env, counter);
+            let slot: i32 = cycle_slot(env, counter);
+            if ((!@strEq(ty, "i32") && !@strEq(ty, "i64")) || slot == cg_not_found() ||
+                affine_known_initial(body, prefix, counter) != 0) { return cycle_invalid(); }
+            let plan: CycleLoop = cycle_invalid();
+            plan.counter = slot;
+            plan.bound = cycle_magnitude(condition.r);
+            if (plan.bound >= 0) {
+                if (plan.bound < cycle_budget() || plan.bound > 2147483647) { return cycle_invalid(); }
+            } else {
+                let name: []u8 = affine_identifier(condition.r);
+                plan.bound_slot = cycle_slot(env, name);
+                if (plan.bound_slot == cg_not_found() || plan.bound_slot == slot ||
+                    !@strEq(cg_slot_type(env, name), ty)) { return cycle_invalid(); }
+            }
+            return cycle_body(w, counter, plan, env);
+        }
+        else => { return cycle_invalid(); }
+    }
+}
+
+fn cycle_emit_bound(out: *ArrayList[Instr], plan: CycleLoop, reg: i32) void {
+    if (plan.bound_slot == cg_not_found()) { push[Instr](out, i_mov_imm(reg, plan.bound)); }
+    else { push[Instr](out, i_load(reg, R_RBP(), plan.bound_slot)); }
+}
