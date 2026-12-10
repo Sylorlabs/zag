@@ -18,7 +18,7 @@ while IFS= read -r file; do
         ./benchmarks/cases/loop_chain_repeated.c|./benchmarks/cases/division_chain.c|\
         ./benchmarks/cases/division_chain.rs|./benchmarks/cases/division_chain.goose|\
         ./benchmarks/cases/reciprocal_i32.c|./benchmarks/cases/reciprocal_i32.goose|\
-        ./benchmarks/cases/reciprocal_i32.rs) ;;
+        ./benchmarks/cases/reciprocal_i32.rs|./benchmarks/run_vector_reduction.py) ;;
         *) forbidden_files=$'\n'"$file"$forbidden_files ;;
     esac
 done <<EOF

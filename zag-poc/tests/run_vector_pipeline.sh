@@ -25,6 +25,9 @@ trap 'rm -rf "$tmp"' EXIT
 # ── 1. the vector IR, executed ──────────────────────────────────────────────
 "$ZNC" tests/vector_ir_test.zag -o "$tmp/vector_ir_test" "${TARGET[@]}" --no-analyze >/dev/null
 "$tmp/vector_ir_test"
+"$ZNC" selfhost/native/sse2_reduction_encoder_test.zag -o "$tmp/sse2_reduction_encoder_test" \
+    "${TARGET[@]}" --no-analyze >/dev/null
+"$tmp/sse2_reduction_encoder_test"
 
 # ── 2. the auto-vectorizer, end to end ──────────────────────────────────────
 # The fixture has one loop the pass must vectorize and two it must refuse.
@@ -149,8 +152,8 @@ grep -Eq 'vmovdqu-load-idx .*imm=12 ' "$tmp/mach.txt" \
 # slot load and the slot store, instead of after the back edge.
 grep -q 'vpxor-zero' "$tmp/mach.txt" \
     || { echo "the vector accumulator slot is not zero-initialised" >&2; exit 1; }
-# Two slot stores (initialise, then the loop body's write-back) and two slot
-# loads (the loop body's read, then the single fold's read).
+# Two slot stores (initialize, then publish at loop exit) and two slot
+# loads (read at loop entry and again for the fold).
 stores=$(grep -c 'vmovdqu-store' "$tmp/mach.txt")
 loads=$(grep -c 'vmovdqu-load ' "$tmp/mach.txt")
 [ "$stores" = "2" ] || { echo "expected 2 vector-slot stores, found $stores" >&2; exit 1; }
@@ -175,6 +178,23 @@ fi
 adds=$(grep -c 'vpaddq' "$tmp/mach.txt")
 [ "$adds" = "2" ] || { echo "expected 2 word adds (elementwise + fold), found $adds" >&2; exit 1; }
 
+# In the emitted vector body, the array load is followed by a register add,
+# an IV advance, and the back-edge compare and branch. Carry-slot traffic
+# between the per-iteration load and branch regresses this lowering.
+hot_body=$(awk '
+    /^\/\/ x86\[/ && /vmovdqu-load-idx/ { in_body = 1 }
+    in_body { print }
+    in_body && / jl kind=/ { exit }
+' "$tmp/mach.txt")
+if ! printf '%s\n' "$hot_body" | grep -q ' jl kind='; then
+    echo "could not find the register-carry vector back edge" >&2
+    exit 1
+fi
+if printf '%s\n' "$hot_body" | grep -Eq ' (load(8|16|32|64)|store(8|16|32|64)|vmovdqu-load|vmovdqu-store) kind='; then
+    echo "the vector main loop spilled a carry inside its body" >&2
+    exit 1
+fi
+
 # The encoded bytes must decode to those instructions. llvm-mc is used as an
 # oracle; the assertion is that NOTHING is undecodable, which is what a wrong
 # width class or a bad VEX/EVEX field would produce.
@@ -191,7 +211,7 @@ PYEOF
         echo "the emitted machine code contains undecodable bytes" >&2
         exit 1
     fi
-    for m in vpxor vmovdqu vpaddq vpshufd vpextrq; do
+    for m in pxor movdqu paddq pshufd movq; do
         grep -q "$m" "$tmp/dis.txt" || { echo "expected $m in the disassembly" >&2; exit 1; }
     done
     # The scaled-index load must really be scaled by 8, i.e. base + index*8, and
@@ -199,9 +219,13 @@ PYEOF
     # register while decoding perfectly).
     grep -qF '(%rcx,%rdx,8)' "$tmp/dis.txt" \
         || { echo "the vector load is not a scale-8 indexed load" >&2; exit 1; }
-    # The single fold extraction is qword lane 0 of the scratch register.
-    grep -qE 'vpextrq[[:space:]]+\$0,' "$tmp/dis.txt" \
+    # The baseline fold reads the low qword of the reserved scratch register.
+    grep -qE 'movq[[:space:]]+%xmm15,[[:space:]]*%rcx' "$tmp/dis.txt" \
         || { echo "the fold does not extract qword lane 0" >&2; exit 1; }
+    if grep -qE '(^|[[:space:]])v(pxor|movdqu|paddq|pshufd|pextrq)' "$tmp/dis.txt"; then
+        echo "the baseline reduction emitted an AVX instruction" >&2
+        exit 1
+    fi
 fi
 
 # ── 4. the boundary ─────────────────────────────────────────────────────────
