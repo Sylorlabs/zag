@@ -25,8 +25,8 @@
 # reported as BUILD-only rather than failed. That distinction matters: a host
 # without AVX-512 must not be able to turn a correct AVX-512 build red.
 #
-# It runs the x86-64 binary under Docker, so it needs an amd64 emulator and is
-# therefore SKIPPED, not failed, when one is unavailable.
+# Linux x86-64 runs the binaries directly. Other hosts can use Docker's
+# amd64 support. Without either executor the check is skipped.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . ./tests/portable.sh
@@ -36,21 +36,37 @@ case "$ZNC" in /*) ;; *) ZNC="$PWD/${ZNC#./}";; esac
 tmp=$(mktemp -d /tmp/zag-veq.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 
-have_docker=0
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    have_docker=1
-fi
-if [ "$have_docker" = 0 ]; then
-    echo "vector equivalence: SKIP (no usable docker; cannot execute x86-64 here)"
+case "$(uname -s):$(uname -m)" in
+    Linux:x86_64|Linux:amd64) executor=native ;;
+    *) executor=docker ;;
+esac
+if [ "$executor" = docker ] &&
+    { ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; }; then
+    echo "vector equivalence: SKIP (needs Linux x86-64 or usable Docker)"
     exit 0
+fi
+
+if [ "$executor" = native ]; then
+    "$ZNC" selfhost/native/avx512_reduction_encoder_test.zag -o "$tmp/evex_encoder" \
+        --no-zagd --no-analyze --no-foreground-cache >/dev/null
+    "$tmp/evex_encoder"
+    "$ZNC" selfhost/native/fused_vector_add_encoder_test.zag -o "$tmp/fused_encoder" \
+        --no-zagd --no-analyze --no-foreground-cache >/dev/null
+    "$tmp/fused_encoder"
 fi
 
 # level:expected-target:expected-lanes
 RUNGS="x86-64-v1:sse2:2 x86-64-v2:sse2:2 x86-64-v3:avx2:4 x86-64-v4:avx512:8"
 
 run_x86_64() {
-    docker run --rm --platform linux/amd64 -i alpine:3.20 \
-        sh -c 'cat > /tmp/a && chmod +x /tmp/a && timeout 300 /tmp/a; echo "exit=$?"' < "$1"
+    local code=0
+    if [ "$executor" = native ]; then
+        zag_run_bounded 300 "$1" || code=$?
+        printf 'exit=%s\n' "$code"
+    else
+        docker run --rm --platform linux/amd64 -i alpine:3.20 \
+            sh -c 'cat > /tmp/a && chmod +x /tmp/a && timeout 300 /tmp/a; echo "exit=$?"' < "$1"
+    fi
 }
 
 executed=0
@@ -66,28 +82,52 @@ for rung in $RUNGS; do
     # A silent fall back to the scalar path would make every exit code 0 and
     # prove nothing; landing on the wrong rung would prove the wrong thing.
     if ! "$ZNC" view tests/vectorize_equiv.zag --level native --no-zagd \
-            --vectorize=on --cpu="$level" > "$tmp/view.txt" 2>"$tmp/view.err"; then
+            --vectorize=on --cpu="$level" --no-foreground-cache > "$tmp/view.txt" 2>"$tmp/view.err"; then
         echo "could not view the $level vectorization" >&2; cat "$tmp/view.err" >&2; exit 1
     fi
     grep -q 'vec_sum: vectorized' "$tmp/view.txt" \
         || { echo "the equivalence fixture was NOT vectorized at $level; the run would prove nothing" >&2; exit 1; }
-    grep -q "vmovdqu-load-idx" "$tmp/view.txt" \
-        || { echo "the equivalence fixture emitted no vector load at $level" >&2; exit 1; }
+    grep -q 'lowering=zir-direct' "$tmp/view.txt" \
+        || { echo "$level fell back to the scalar compiler path" >&2; exit 1; }
+    grep -q 'arith.subi %n,' "$tmp/view.txt" &&
+        grep -q 'arith.ori ' "$tmp/view.txt" &&
+        grep -q 'arith.andi ' "$tmp/view.txt" \
+        || { echo "$level did not precompute the signed vector bound with a scalar final element" >&2; exit 1; }
+    grep -q 'product: rejected 5:' "$tmp/view.txt" \
+        || { echo "$level admitted a non-add reduction" >&2; exit 1; }
+    grep -q 'sum_with_extra_store: rejected 10:' "$tmp/view.txt" \
+        || { echo "$level admitted an observable extra store" >&2; exit 1; }
+    grep -q 'sum_next: rejected 12:' "$tmp/view.txt" \
+        || { echo "$level admitted an increment-before-access loop" >&2; exit 1; }
+    grep -q 'sum_shifted_start: rejected 3:' "$tmp/view.txt" \
+        || { echo "$level admitted a loop with a conditional nonzero start" >&2; exit 1; }
+    vector_access=vpaddq-load-idx
+    if [ "$want_target" = sse2 ]; then vector_access=vmovdqu-load-idx; fi
+    grep -q "$vector_access" "$tmp/view.txt" \
+        || { echo "the equivalence fixture did not emit $vector_access at $level" >&2; exit 1; }
+    if [ "$want_target" != sse2 ]; then
+        group_last_offset=$((3 * want_lanes * 8))
+        grep -Eq "vpaddq-load-idx .*disp=$group_last_offset " "$tmp/view.txt" \
+            || { echo "the fourth vector group did not reach the encoder at $level" >&2; exit 1; }
+    fi
     grep -q "target=$want_target lanes=$want_lanes" "$tmp/view.txt" \
         || { echo "$level did not select $want_target/$want_lanes:" >&2
              grep -i 'vectorize-requested' "$tmp/view.txt" >&2 || true; exit 1; }
 
     for mode in on off; do
         if ! "$ZNC" tests/vectorize_equiv.zag --target x86_64 -o "$tmp/eq_${level}_$mode" \
-            --vectorize=$mode --cpu="$level" --no-zagd --no-analyze >/dev/null 2>"$tmp/build.err"; then
+            --vectorize=$mode --cpu="$level" --no-zagd --no-analyze --no-foreground-cache >/dev/null 2>"$tmp/build.err"; then
             echo "could not build the $mode binary for $level" >&2; cat "$tmp/build.err" >&2; exit 1
         fi
         out=$(run_x86_64 "$tmp/eq_${level}_$mode")
         code=${out##*exit=}
         case "$code" in
             0) ;;
-            # 128+4 = SIGILL. The build is proven; the CPU simply lacks the ISA.
             132)
+                if [ "$want_target" = sse2 ] || [ "$mode" = off ]; then
+                    echo "the $mode build for $level raised SIGILL in the baseline instruction set" >&2
+                    exit 1
+                fi
                 build_only=$((build_only + 1))
                 printf 'vectorize=%-4s %-12s BUILD-ONLY (this CPU raised #UD; vector=%s)\n' \
                     "$mode" "$level" "$want_target"
