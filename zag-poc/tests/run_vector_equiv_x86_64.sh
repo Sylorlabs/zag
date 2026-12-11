@@ -109,6 +109,11 @@ for rung in $RUNGS; do
         group_last_offset=$((3 * want_lanes * 8))
         grep -Eq "vpaddq-load-idx .*disp=$group_last_offset " "$tmp/view.txt" \
             || { echo "the fourth vector group did not reach the encoder at $level" >&2; exit 1; }
+        grep -q 'vextract_upper kind=' "$tmp/view.txt" \
+            || { echo "$level did not select the register-only reduction leaf" >&2; exit 1; }
+    elif grep -q 'vextract_upper kind=' "$tmp/view.txt"; then
+        echo "$level selected a leaf that requires AVX instructions" >&2
+        exit 1
     fi
     grep -q "target=$want_target lanes=$want_lanes" "$tmp/view.txt" \
         || { echo "$level did not select $want_target/$want_lanes:" >&2

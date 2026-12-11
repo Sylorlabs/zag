@@ -13339,7 +13339,98 @@ fn zir_native_emit_block(out:*ArrayList[Instr],blk:ZBlock,slots:map.StringMap[i3
         }i=i+1;
     }
 }
+// The vectorizer marks the complete leaf only after checking its original
+// body. This entry point has already passed the direct native subset verifier.
+fn zir_native_emit_reduction_leaf(out: *ArrayList[Instr], f: ZFunc,
+    lbl: i32, next: *i32) i32 {
+    if (f.params.len != 2 || !@strEq(f.ret, "i32") ||
+        !@strEq(f.params.data[0].ty, "*i32") || !@strEq(f.params.data[1].ty, "i32")) {
+        return 0;
+    }
+    let i: i32 = 0;
+    while (i < f.body.ops.len &&
+           !@strEq(attr_val(f.body.ops.data[i], "native-reduction-leaf"), "i32-word-sum")) {
+        i = i + 1;
+    }
+    if (i == f.body.ops.len) { return 0; }
+    let loop: ZOp = f.body.ops.data[i];
+    let body: ZBlock = loop.regions.data[1].blocks.data[0];
+    let ty: []u8 = body.ops.data[1].results.data[0].ty;
+    let width: i32 = zir_native_vec_w(ty);
+    if (width != VW_512() && width != VW_256()) { return 0; }
+    let lanes: i32 = zvec_lanes(ty);
+    let stride: i32 = zvec_elem_stride("i32");
+    // This call-free leaf owns these caller-saved registers. Using physical
+    // registers also avoids asking the frame-based allocator to scope them.
+    let sum: i32 = R_YMM0();
+    let extra1: i32 = R_YMM1();
+    let extra2: i32 = R_YMM2();
+    let extra3: i32 = R_YMM3();
+
+    let vector_tail: i32 = next.*;
+    let fold: i32 = vector_tail + 1;
+    let scalar_tail: i32 = fold + 1;
+    let scalar_body: i32 = scalar_tail + 1;
+    let done: i32 = scalar_body + 1;
+    next.* = done + 1;
+    push[Instr](out, i_label(lbl));
+    push[Instr](out, i_xor(R_RAX(), R_RAX()));
+    push[Instr](out, i_cmp_imm(R_RSI(), 0));
+    push[Instr](out, i_jle(done));
+    push[Instr](out, i_xor(R_RDX(), R_RDX()));
+    push[Instr](out, i_mov_rr(R_RCX(), R_RDI()));
+    push[Instr](out, i_cmp_imm(R_RSI(), lanes as i64));
+    push[Instr](out, i_jle(scalar_tail));
+
+    // Leave the last element for a dword load. Loading its whole word
+    // could otherwise cross the end of an accessible page.
+    push[Instr](out, i_mov_rr(R_R8(), R_RSI()));
+    push[Instr](out, i_sub_imm(R_R8(), 1));
+    push[Instr](out, i_mov_imm(R_RAX(), (0 - lanes) as i64));
+    push[Instr](out, i_and(R_R8(), R_RAX()));
+    push[Instr](out, i_vzero(sum, width));
+    zir_native_emit_vector_groups(out, sum, extra1, extra2, extra3,
+        lanes, stride, width, next);
+    push[Instr](out, i_cmp(R_RDX(), R_R8()));
+    push[Instr](out, i_jge(fold));
+    push[Instr](out, i_label(vector_tail));
+    push[Instr](out, i_vpaddq_load_idx(sum, R_RCX(), R_RDX(), stride, 0, width));
+    push[Instr](out, i_add_imm(R_RDX(), lanes as i64));
+    push[Instr](out, i_cmp(R_RDX(), R_R8()));
+    push[Instr](out, i_jl(vector_tail));
+
+    push[Instr](out, i_label(fold));
+    let scratch: i32 = R_VSCRATCH();
+    if (width == VW_512()) {
+        push[Instr](out, i_vextract_upper(scratch, sum, VW_512()));
+        push[Instr](out, i_vpaddq(sum, sum, scratch, VW_256()));
+    }
+    push[Instr](out, i_vextract_upper(scratch, sum, VW_256()));
+    push[Instr](out, i_vpaddq(sum, sum, scratch, VW_256()));
+    push[Instr](out, i_vshuf32(scratch, sum, 0x4E, VW_256()));
+    push[Instr](out, i_vpaddq(sum, sum, scratch, VW_256()));
+    push[Instr](out, i_vextract64(R_RAX(), sum, 0, scratch, VW_256()));
+
+    push[Instr](out, i_label(scalar_tail));
+    push[Instr](out, i_mov_rr(R_R9(), R_RDX()));
+    push[Instr](out, i_mov_imm(R_R8(), stride as i64));
+    push[Instr](out, i_imul(R_R9(), R_R8()));
+    push[Instr](out, i_add(R_RCX(), R_R9()));
+    push[Instr](out, i_label(scalar_body));
+    push[Instr](out, i_load32(R_R9(), R_RCX(), 0));
+    push[Instr](out, i_add(R_RAX(), R_R9()));
+    push[Instr](out, i_add_imm(R_RCX(), stride as i64));
+    push[Instr](out, i_add_imm(R_RDX(), 1));
+    push[Instr](out, i_cmp(R_RDX(), R_RSI()));
+    push[Instr](out, i_jl(scalar_body));
+    cg_emit_sext_i32_reg(out, R_RAX());
+    push[Instr](out, i_label(done));
+    push[Instr](out, i_ret());
+    return 1;
+}
+
 fn zir_native_emit_fn(out:*ArrayList[Instr],f:ZFunc,lbl:i32,fs:ArrayList[ZirNativeFn],div0_lbl:i32,next:*i32)void{
+    if (zir_native_emit_reduction_leaf(out, f, lbl, next) == 1) { return; }
     let bs:ArrayList[ZirNativeBind]=make[ZirNativeBind](f.body.ops.len+f.params.len+1);
     let words:i32=0;let p:i32=0;while(p<f.params.len){words=words+1;
         push[ZirNativeBind](&bs,ZirNativeBind{.name=f.params.data[p].name,.disp=0-8*words});p=p+1;}
