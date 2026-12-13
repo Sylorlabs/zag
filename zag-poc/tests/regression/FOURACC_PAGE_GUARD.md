@@ -1,6 +1,6 @@
 # Four-accumulator page-boundary regression
 
-Run with the source-built focused driver from the four-accumulator candidate:
+The standalone runner is archived as [fouracc_page_guard_matrix.py](https://chatgpt.com/library?file_id=libfile_adb31f7c9de081918b529d388619bff5&account_id=personal). The repository's retired-language policy rejects adding new Python files, so it is not checked into this tree. Restore that archived file to `tests/regression/` to rerun it with the source-built focused driver:
 
 ```sh
 python3 tests/regression/fouracc_page_guard_matrix.py /path/to/focused-driver
