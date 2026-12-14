@@ -83,11 +83,15 @@ fn main() i32 {
 }' 42
 nt "negative signed literal reciprocal preserves truncation" '
 fn quotient(n: i32) i32 { return (n as i32) / -7; }
+fn guarded(n: i32) i32 { return n / -7; }
 fn largest(n: i32) i32 { return n / -2147483647; }
 fn main() i32 {
     if (quotient(0 - 2147483647 - 1) != 306783378) { return 1; }
     if (quotient(2147483647) != -306783378 || quotient(-8) != 1 || quotient(-6) != 0) { return 2; }
     if (largest(0 - 2147483647 - 1) != 1 || largest(2147483647) != -1) { return 3; }
+    if (guarded(0 - 2147483647 - 1) != 306783378 ||
+        guarded(2147483647) != -306783378 || guarded(-8) != 1 || guarded(-6) != 0 ||
+        guarded(8) != -1 || guarded(6) != 0) { return 4; }
     return 42;
 }' 42
 nt "negative signed reciprocal preserves legacy wide frame words" '
@@ -98,21 +102,34 @@ fn overwrite(p: *i32, value: i64) void {
 fn main() i32 {
     let n: i32 = 0;
     overwrite(&n, 4294967296);
-    if (n / -7 != -613566756) { return 1; }
+    let first: i32 = n / -7;
+    if ((first as i64) != -613566756) { return 1; }
     overwrite(&n, 0 - 4294967297);
-    if (n / -7 != 613566756) { return 2; }
+    let second: i32 = n / -7;
+    if ((second as i64) != 613566756) { return 2; }
     return 42;
 }' 42
 nto "negative signed reciprocal evaluates the dividend once" '
 fn dividend() i32 { print_int(42); return -8; }
 fn main() i32 {
-    if ((dividend() as i32) / -7 != 1) { return 1; }
+    let quotient: i32 = (dividend() as i32) / -7;
+    if (quotient != 1) { return 1; }
     return 0;
 }' "42" 0
 # Gap 6: i32 overflow must wrap at 32 bits — `x as i64` sign-extends the low
 # dword (LCG step from GAPS.md). Before the fix, x as i64 read the full 64-bit
 # product and printed 205497925614448 instead of 920370032.
 nto "i32 overflow wrap" 'fn main() i32 { let x: i32 = 123456789; x = x * 1664525 + 1013904223; _zag_println(_zag_i64_to_str(x as i64)); return 0; }' "920370032" 0
+nt "wrapping dword arithmetic preserves signed observation boundaries" '
+fn observed(x: i32, y: i32) i32 {
+    let sum: i32 = (x * y + 17) - 31;
+    if ((sum as i64) != 2147483634) { return 1; }
+    let wide: i64 = ((x * y) as i64) + 17;
+    if (wide != -2147483631) { return 2; }
+    if (x * y >= 0) { return 3; }
+    return 42;
+}
+fn main() i32 { return observed(1073741824, 2); }' 42
 nt "signed and unsigned dword extension" '
 fn signed(x: i64) i64 { let y: i32 = x as i32; return y as i64; }
 fn unsigned(x: i64) u64 { let y: u32 = x as u32; return y as u64; }

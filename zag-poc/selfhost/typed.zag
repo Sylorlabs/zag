@@ -6,6 +6,7 @@
 // This is a real first typed-front-end slice, not yet the complete typed ZIR.
 
 @import("parse.zag")
+@import("../std/map.zag") as map
 @import("v2_edition.zag")
 @import("vsa_type.zag")
 
@@ -180,7 +181,9 @@ fn zt_layout_field_name(n: *Node) []u8 {
     }
     return "";
 }
-fn zt_layout_field_exists(ty: []u8, field: []u8, decls: ArrayList[*Node]) i32 {
+// Return 1 for a member, 0 for a missing member, and -1 if the type
+// is not a declared struct. Slice properties and union tags resolve separately.
+fn zt_struct_member(ty: []u8, field: []u8, decls: ArrayList[*Node]) i32 {
     let base: []u8 = ty;
     if (is_generic_app(ty) == 1) { base = ty[0..zt_find(ty, '[')]; }
     let i: i32 = 0;
@@ -200,8 +203,15 @@ fn zt_layout_field_exists(ty: []u8, field: []u8, decls: ArrayList[*Node]) i32 {
         }
         i = i + 1;
     }
-    return 0;
+    return -1;
 }
+
+fn zt_field_error(ty: []u8, field: []u8, context: []u8) i32 {
+    _zag_eprintln(_zag_str_concat(_zag_str_concat("error[E0206]: unknown field '", field),
+        _zag_str_concat(_zag_str_concat("' on ", ty), _zag_str_concat(" in ", context))));
+    return 1;
+}
+
 fn zt_layout_builtin(c: Call, decls: ArrayList[*Node], context: []u8) ZTExpr {
     let name: []u8 = zt_direct_name(c.callee);
     if (!@strEq(name, "@alignOf") && !@strEq(name, "@offsetOf")) { return zt_expr_unknown(0); }
@@ -218,7 +228,7 @@ fn zt_layout_builtin(c: Call, decls: ArrayList[*Node], context: []u8) ZTExpr {
         else {
             let field: []u8 = zt_layout_field_name(c.args.data[0]);
             if (field.len == 0) { errors = errors + zt_machine_error("@offsetOf field name must be a string literal", context); }
-            else if (c.targs.len == 1 && zt_layout_field_exists(c.targs.data[0], field, decls) == 0) {
+            else if (c.targs.len == 1 && zt_struct_member(c.targs.data[0], field, decls) != 1) {
                 errors = errors + zt_machine_error("@offsetOf names no field in its struct type", context);
             }
         }
@@ -2089,7 +2099,11 @@ fn zt_expr_type(n: *Node, env: ArrayList[ZTBind], decls: ArrayList[*Node], conte
             }
             let i: i32 = 0;
             while (i < len[FieldInit](s.fields)) {
-                errors = errors + zt_expr_type(get[FieldInit](s.fields, i).val, env, decls, context).errors;
+                let field: FieldInit = s.fields.data[i];
+                if (s.complete_fields == 0 && zt_struct_member(s.sname, field.name, decls) == 0) {
+                    errors = errors + zt_field_error(s.sname, field.name, context);
+                }
+                errors = errors + zt_expr_type(field.val, env, decls, context).errors;
                 i = i + 1;
             }
             let ty: []u8 = s.sname;
@@ -2384,7 +2398,19 @@ fn zt_expr_type(n: *Node, env: ArrayList[ZTBind], decls: ArrayList[*Node], conte
             if(b.known==1&&b.ty.len>2&&b.ty[0]=='['&&b.ty[1]==']'){return zt_expr_known(b.ty[2..],0,b.errors+ix.errors);}if(b.known==1&&b.ty.len>1&&b.ty[0]=='*'){return zt_expr_known(b.ty[1..],0,b.errors+ix.errors);}return zt_expr_unknown(b.errors+ix.errors);
         }
         .slice_ => |x| { let b:ZTExpr=zt_expr_type(x.base,env,decls,context);let lo:ZTExpr=zt_expr_type(x.lo,env,decls,context);let errors:i32=b.errors+lo.errors;if(x.has_hi==1){errors=errors+zt_expr_type(x.hi,env,decls,context).errors;}if(b.known==1&&b.ty.len>2&&b.ty[0]=='['&&b.ty[1]==']'){return zt_expr_known(b.ty,0,errors);}return zt_expr_unknown(errors); }
-        .fld => |x| { let b:ZTExpr=zt_expr_type(x.base,env,decls,context);if(b.known==0){return zt_expr_unknown(b.errors);}if(@strEq(x.fname,"*")&&b.ty.len>1&&b.ty[0]=='*'){return zt_expr_known(zt_deref_pointee_type(b.ty),0,b.errors);}let field_type:[]u8=zt_aggregate_field_type(b.ty,x.fname,decls);if(field_type.len>0){return zt_expr_known(field_type,0,b.errors);}return zt_expr_unknown(b.errors); }
+        .fld => |x| {
+            let b: ZTExpr = zt_expr_type(x.base, env, decls, context);
+            if (b.known == 0) { return zt_expr_unknown(b.errors); }
+            if (@strEq(x.fname, "*") && b.ty.len > 1 && b.ty[0] == '*') {
+                return zt_expr_known(zt_deref_pointee_type(b.ty), 0, b.errors);
+            }
+            let field_type: []u8 = zt_aggregate_field_type(b.ty, x.fname, decls);
+            if (field_type.len > 0) { return zt_expr_known(field_type, 0, b.errors); }
+            if (zt_struct_member(b.ty, x.fname, decls) == 0) {
+                return zt_expr_unknown(b.errors + zt_field_error(b.ty, x.fname, context));
+            }
+            return zt_expr_unknown(b.errors);
+        }
         else => { return zt_expr_unknown(0); }
     }
 }
@@ -2492,6 +2518,396 @@ fn zt_expr_body(body: ArrayList[*Node], env: *ArrayList[ZTBind], decls: ArrayLis
         i = i + 1;
     }
     return errors;
+}
+
+// Closure captures are comma-separated in the parser. A leading '*'
+// records pointer capture mode and is not part of the local name.
+fn zt_visit_captures(scope: *ZTNames, names: []u8, bind: i32) void {
+    let start: i32 = 0;
+    while (start < names.len) {
+        if (names[start] == '*') { start = start + 1; }
+        let end: i32 = start;
+        while (end < names.len && names[end] != ',') { end = end + 1; }
+        if (start < end) {
+            if (bind == 1) { zt_bind_name(scope, names[start..end]); }
+            else if (zt_env_has_name(scope.*.locals, names[start..end]) == 0) {
+                zt_missing_name(scope, names[start..end], "' captured in ");
+            }
+        }
+        start = end + 1;
+    }
+}
+
+// Compiler and runtime call spellings, grouped by length to avoid a
+// linear string scan at each intrinsic call. Other names still resolve
+// against ordinary declarations, including user-defined prefixed names.
+fn zt_reserved_call(nm: []u8) i32 {
+    if (nm.len == 4) {
+        if (@strEq(nm, "@len")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 6) {
+        if (@strEq(nm, "@strEq")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 7) {
+        if (@strEq(nm, "@sizeOf") || @strEq(nm, "@strLen") || @strEq(nm, "__catch")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 8) {
+        if (@strEq(nm, "@alignOf") || @strEq(nm, "@gpuFree") || @strEq(nm, "@intCast")) { return 1; }
+        if (@strEq(nm, "@intToP8") || @strEq(nm, "@vsaWord") || @strEq(nm, "@vsaZero")) { return 1; }
+        if (@strEq(nm, "__catchc") || @strEq(nm, "_zag_arg") || @strEq(nm, "_zag_hlt")) { return 1; }
+        if (@strEq(nm, "_zag_inb") || @strEq(nm, "_zag_inl") || @strEq(nm, "_zag_inw")) { return 1; }
+        if (@strEq(nm, "_zag_ltr") || @strEq(nm, "_zag_sti")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 9) {
+        if (@strEq(nm, "@gpuAlloc") || @strEq(nm, "@gpuBlend") || @strEq(nm, "@intToP16")) { return 1; }
+        if (@strEq(nm, "@intToP64") || @strEq(nm, "@offsetOf") || @strEq(nm, "@p8ToBits")) { return 1; }
+        if (@strEq(nm, "@prefetch") || @strEq(nm, "@quireFMA") || @strEq(nm, "@truncate")) { return 1; }
+        if (@strEq(nm, "_zag_argc") || @strEq(nm, "_zag_exit") || @strEq(nm, "_zag_free")) { return 1; }
+        if (@strEq(nm, "_zag_lgdt") || @strEq(nm, "_zag_lidt") || @strEq(nm, "_zag_outb")) { return 1; }
+        if (@strEq(nm, "_zag_outl") || @strEq(nm, "_zag_outw")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 10) {
+        if (@strEq(nm, "@asyncJoin") || @strEq(nm, "@atomicI64") || @strEq(nm, "@floatCast")) { return 1; }
+        if (@strEq(nm, "@floatToP8") || @strEq(nm, "@gpuLaunch") || @strEq(nm, "@p16ToBits")) { return 1; }
+        if (@strEq(nm, "@p64ToBits") || @strEq(nm, "@p8ToFloat") || @strEq(nm, "@quireZero")) { return 1; }
+        if (@strEq(nm, "_zag_flush") || @strEq(nm, "_zag_load8") || @strEq(nm, "_zag_pause")) { return 1; }
+        if (@strEq(nm, "_zag_print") || @strEq(nm, "_zag_rdmsr") || @strEq(nm, "_zag_write")) { return 1; }
+        if (@strEq(nm, "_zag_wrmsr")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 11) {
+        if (@strEq(nm, "@asyncSpawn") || @strEq(nm, "@floatToInt") || @strEq(nm, "@floatToLog")) { return 1; }
+        if (@strEq(nm, "@floatToP16") || @strEq(nm, "@floatToP64") || @strEq(nm, "@gpuGridDim")) { return 1; }
+        if (@strEq(nm, "@intToFloat") || @strEq(nm, "@intToPosit") || @strEq(nm, "@logToFloat")) { return 1; }
+        if (@strEq(nm, "@p16ToFloat") || @strEq(nm, "@p64ToFloat") || @strEq(nm, "@threadJoin")) { return 1; }
+        if (@strEq(nm, "@vsaHamming") || @strEq(nm, "_zag_getenv") || @strEq(nm, "_zag_invlpg")) { return 1; }
+        if (@strEq(nm, "_zag_load16") || @strEq(nm, "_zag_load32") || @strEq(nm, "_zag_load64")) { return 1; }
+        if (@strEq(nm, "_zag_malloc") || @strEq(nm, "_zag_memcmp") || @strEq(nm, "_zag_memcpy")) { return 1; }
+        if (@strEq(nm, "_zag_store8") || @strEq(nm, "_zag_str_eq") || @strEq(nm, "_zag_strcmp")) { return 1; }
+        if (@strEq(nm, "_zag_strdup") || @strEq(nm, "_zag_strlen") || @strEq(nm, "_zag_wbinvd")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 12) {
+        if (@strEq(nm, "@atomicFence") || @strEq(nm, "@gpuBlockDim") || @strEq(nm, "@gpuBlockIdx")) { return 1; }
+        if (@strEq(nm, "@memoryFence") || @strEq(nm, "@positToBits") || @strEq(nm, "@simdOrI32x4")) { return 1; }
+        if (@strEq(nm, "@simdOrI32x8") || @strEq(nm, "@threadSpawn") || @strEq(nm, "_zag_println")) { return 1; }
+        if (@strEq(nm, "_zag_read_fd") || @strEq(nm, "_zag_realloc") || @strEq(nm, "_zag_store16")) { return 1; }
+        if (@strEq(nm, "_zag_store32") || @strEq(nm, "_zag_store64") || @strEq(nm, "_zag_str_len")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 13) {
+        if (@strEq(nm, "@atomicLoad64") || @strEq(nm, "@atomicWait32") || @strEq(nm, "@atomicWake32")) { return 1; }
+        if (@strEq(nm, "@floatToMxFp8") || @strEq(nm, "@floatToPosit") || @strEq(nm, "@gpuThreadIdx")) { return 1; }
+        if (@strEq(nm, "@mxFp8ToFloat") || @strEq(nm, "@positToFloat") || @strEq(nm, "@quireToPosit")) { return 1; }
+        if (@strEq(nm, "@simdAddI32x4") || @strEq(nm, "@simdAddI32x8") || @strEq(nm, "@simdAndI32x4")) { return 1; }
+        if (@strEq(nm, "@simdAndI32x8") || @strEq(nm, "@simdSubI32x4") || @strEq(nm, "@simdSubI32x8")) { return 1; }
+        if (@strEq(nm, "@simdXorI32x4") || @strEq(nm, "@simdXorI32x8") || @strEq(nm, "@volatileLoad")) { return 1; }
+        if (@strEq(nm, "@vsaDimension") || @strEq(nm, "@vsaFromWords") || @strEq(nm, "@vsaMajority3")) { return 1; }
+        if (@strEq(nm, "@vsaWordCount") || @strEq(nm, "_zag_eprintln") || @strEq(nm, "_zag_exec_cmd")) { return 1; }
+        if (@strEq(nm, "_zag_host_cwd") || @strEq(nm, "_zag_read_cr0") || @strEq(nm, "_zag_read_cr2")) { return 1; }
+        if (@strEq(nm, "_zag_read_cr3") || @strEq(nm, "_zag_read_cr4") || @strEq(nm, "_zag_str_free")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 14) {
+        if (@strEq(nm, "@allocationLen") || @strEq(nm, "@atomicStore64") || @strEq(nm, "@cacheLineSize")) { return 1; }
+        if (@strEq(nm, "@volatileLoad8") || @strEq(nm, "@volatileStore") || @strEq(nm, "_zag_print_f32")) { return 1; }
+        if (@strEq(nm, "_zag_print_f64") || @strEq(nm, "_zag_print_i32") || @strEq(nm, "_zag_print_i64")) { return 1; }
+        if (@strEq(nm, "_zag_print_u64") || @strEq(nm, "_zag_read_file") || @strEq(nm, "_zag_slice_ptr")) { return 1; }
+        if (@strEq(nm, "_zag_write_cr0") || @strEq(nm, "_zag_write_cr3") || @strEq(nm, "_zag_write_cr4")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 15) {
+        if (@strEq(nm, "@allocationFree") || @strEq(nm, "@asyncCancelled") || @strEq(nm, "@gpuSyncThreads")) { return 1; }
+        if (@strEq(nm, "@volatileLoad16") || @strEq(nm, "@volatileLoad32") || @strEq(nm, "@volatileStore8")) { return 1; }
+        if (@strEq(nm, "_zag_i64_to_str") || @strEq(nm, "_zag_script_new") || @strEq(nm, "_zag_str_concat")) { return 1; }
+        if (@strEq(nm, "_zag_str_to_i64") || @strEq(nm, "_zag_strcmp_ord") || @strEq(nm, "_zag_u64_to_str")) { return 1; }
+        if (@strEq(nm, "_zag_write_exec") || @strEq(nm, "_zag_write_file") || @strEq(nm, "_zag_x86_xgetbv")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 16) {
+        if (@strEq(nm, "@atomicFetchOr64") || @strEq(nm, "@volatileStore16") || @strEq(nm, "@volatileStore32")) { return 1; }
+        if (@strEq(nm, "_zag_code_anchor") || @strEq(nm, "_zag_darwin_fork") || @strEq(nm, "_zag_darwin_open")) { return 1; }
+        if (@strEq(nm, "_zag_file_exists") || @strEq(nm, "_zag_println_i32") || @strEq(nm, "_zag_raw_syscall")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 17) {
+        if (@strEq(nm, "@allocationCreate") || @strEq(nm, "@allocationReadU8") || @strEq(nm, "@atomicExchange64")) { return 1; }
+        if (@strEq(nm, "@atomicFetchAdd64") || @strEq(nm, "@atomicFetchAnd64") || @strEq(nm, "@atomicFetchSub64")) { return 1; }
+        if (@strEq(nm, "@atomicFetchXor64") || @strEq(nm, "@cacheAlignedFree") || @strEq(nm, "_zag_exec_capture")) { return 1; }
+        if (@strEq(nm, "_zag_process_envp") || @strEq(nm, "_zag_script_alloc") || @strEq(nm, "_zag_write_stderr")) { return 1; }
+        if (@strEq(nm, "_zag_write_stdout")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 18) {
+        if (@strEq(nm, "@allocationWriteU8") || @strEq(nm, "@atomicLoad64Order") || @strEq(nm, "@cacheAlignedAlloc")) { return 1; }
+        if (@strEq(nm, "_zag_x86_cpuid_eax") || @strEq(nm, "_zag_x86_cpuid_ebx") || @strEq(nm, "_zag_x86_cpuid_ecx")) { return 1; }
+        if (@strEq(nm, "_zag_x86_cpuid_edx")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 19) {
+        if (@strEq(nm, "@allocationValidate") || @strEq(nm, "@atomicStore64Order") || @strEq(nm, "__zag_script_format")) { return 1; }
+        if (@strEq(nm, "_zag_darwin_syscall") || @strEq(nm, "_zag_script_env_get")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 20) {
+        if (@strEq(nm, "_zag_allocation_free")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 21) {
+        if (@strEq(nm, "@allocationRegionInit") || @strEq(nm, "@atomicFetchOr64Order") || @strEq(nm, "_zag_script_file_size")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 22) {
+        if (@strEq(nm, "@allocationAllocatorId") || @strEq(nm, "@atomicExchange64Order") || @strEq(nm, "@atomicFetchAdd64Order")) { return 1; }
+        if (@strEq(nm, "@atomicFetchAnd64Order") || @strEq(nm, "@atomicFetchSub64Order") || @strEq(nm, "@atomicFetchXor64Order")) { return 1; }
+        if (@strEq(nm, "_zag_fixed_buffer_init") || @strEq(nm, "_zag_fixed_buffer_used") || @strEq(nm, "_zag_script_alloc_used")) { return 1; }
+        if (@strEq(nm, "_zag_str_index_of_byte")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 23) {
+        if (@strEq(nm, "@allocationRegionDeinit") || @strEq(nm, "_zag_clock_monotonic_ms") || @strEq(nm, "_zag_fixed_buffer_reset")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 24) {
+        if (@strEq(nm, "@atomicCompareExchange64") || @strEq(nm, "__zag_script_map_literal") || @strEq(nm, "_zag_allocation_register")) { return 1; }
+        if (@strEq(nm, "_zag_allocation_validate") || @strEq(nm, "_zag_fixed_buffer_deinit") || @strEq(nm, "_zag_script_context_init")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 25) {
+        if (@strEq(nm, "_zag_allocator_live_bytes") || @strEq(nm, "_zag_fixed_buffer_read_u8") || @strEq(nm, "_zag_process_result_state")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 26) {
+        if (@strEq(nm, "_zag_fixed_buffer_allocate") || @strEq(nm, "_zag_fixed_buffer_capacity") || @strEq(nm, "_zag_fixed_buffer_write_u8")) { return 1; }
+        if (@strEq(nm, "_zag_process_result_output") || @strEq(nm, "_zag_process_result_status") || @strEq(nm, "_zag_process_wait_readable")) { return 1; }
+        if (@strEq(nm, "_zag_script_read_file_into")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 27) {
+        if (@strEq(nm, "_zag_fixed_buffer_block_len") || @strEq(nm, "_zag_fixed_buffer_remaining") || @strEq(nm, "_zag_process_result_abi_new")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 28) {
+        if (@strEq(nm, "_zag_current_executable_path") || @strEq(nm, "_zag_fixed_buffer_generation") || @strEq(nm, "_zag_fixed_buffer_high_water")) { return 1; }
+        if (@strEq(nm, "_zag_script_context_shutdown")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 29) {
+        if (@strEq(nm, "@atomicCompareExchange64Order") || @strEq(nm, "_zag_process_read_disposition")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 30) {
+        if (@strEq(nm, "_zag_allocator_peak_live_bytes")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 31) {
+        if (@strEq(nm, "_zag_allocator_allocation_count")) { return 1; }
+        return 0;
+    }
+    if (nm.len == 34) {
+        if (@strEq(nm, "_zag_process_platform_capabilities") || @strEq(nm, "_zag_script_process_result_abi_new")) { return 1; }
+        return 0;
+    }
+    return 0;
+}
+
+fn zt_builtin_call(nm: []u8) i32 {
+    if (@strEq(nm, "popcount") || @strEq(nm, "byte_swap64") || @strEq(nm, "andn") ||
+        @strEq(nm, "leading_zeros") || @strEq(nm, "trailing_zeros")) { return 1; }
+    if (nm.len == 0) { return 1; }
+    if (nm[0] == '@' || zt_starts(nm, "_zag_") == 1 || zt_starts(nm, "__") == 1) {
+        return zt_reserved_call(nm);
+    }
+    if (@strEq(nm, "new") || @strEq(nm, "delete") || @strEq(nm, "close")) { return 1; }
+    if (@strEq(nm, "print_int") || @strEq(nm, "print_i32") || @strEq(nm, "print_u32") || @strEq(nm, "print_str")) { return 1; }
+    if (@strEq(nm, "print_f64") || @strEq(nm, "print_f32") || @strEq(nm, "print_u64") || @strEq(nm, "print_i64")) { return 1; }
+    if (@strEq(nm, "zalloc") || @strEq(nm, "zalloc_i") ||
+        @strEq(nm, "zfree") || @strEq(nm, "zfree_i")) { return 1; }
+    if (@strEq(nm, "sinf") || @strEq(nm, "cosf") || @strEq(nm, "sqrtf")) { return 1; }
+    if (@strEq(nm, "sinl") || @strEq(nm, "cosl") || @strEq(nm, "sqrtl") || @strEq(nm, "print_float")) { return 1; }
+    if (@strEq(nm, "sin") || @strEq(nm, "cos") || @strEq(nm, "sqrt")) { return 1; }
+    return 0;
+}
+
+// Resolve value names once, before inference rewrites calls and indexes.
+// Each nested scope restores the local stack on exit.
+struct ZTNames {
+    decls: ArrayList[*Node],
+    symbols: map.StringMap[i32],
+    locals: ArrayList[ZTBind],
+    context: []u8,
+    errors: i32,
+}
+
+fn zt_bind_name(scope: *ZTNames, name: []u8) void {
+    if (name.len > 0) { push[ZTBind](&scope.*.locals, ZTBind{ .name = name, .ty = "" }); }
+}
+
+fn zt_use_name(scope: *ZTNames, name: []u8, where: []u8) void {
+    if (name.len == 0 || @strEq(name, "true") || @strEq(name, "false") || @strEq(name, "null")) { return; }
+    if (zt_env_has_name(scope.*.locals, name) == 1) { return; }
+    let symbol: i32 = map.get[i32](scope.*.symbols, name) orelse 0;
+    if (symbol == 1) { return; }
+    // Lifted closures retain their declaration index. Resolve captures
+    // at the creation site, before binding them inside the closure.
+    if (symbol >= 3) {
+        switch (scope.*.decls.data[symbol - 3].*) {
+            .fn_decl => |f| { zt_visit_captures(scope, f.cap_names, 0); }
+            else => {}
+        }
+        return;
+    }
+    zt_missing_name(scope, name, where);
+}
+
+fn zt_missing_name(scope: *ZTNames, name: []u8, where: []u8) void {
+    _zag_eprintln(_zag_str_concat(_zag_str_concat("error[E0205]: unknown identifier '", name),
+        _zag_str_concat(where, scope.*.context)));
+    scope.*.errors = scope.*.errors + 1;
+}
+
+fn zt_names_node(scope: *ZTNames, n: *Node) void {
+    switch (n.*) {
+        .id => |x| { zt_use_name(scope, x.name, "' in "); }
+        .bin => |b| { zt_names_node(scope, b.l); zt_names_node(scope, b.r); }
+        .un => |u| { zt_names_node(scope, u.e); }
+        .cast_ => |c| { zt_names_node(scope, c.expr); }
+        .idx => |x| { zt_names_node(scope, x.base); zt_names_node(scope, x.idx); }
+        .slice_ => |s| {
+            zt_names_node(scope, s.base);
+            zt_names_node(scope, s.lo);
+            if (s.has_hi == 1) { zt_names_node(scope, s.hi); }
+        }
+        .fld => |f| {
+            let base: []u8 = zt_direct_name(f.base);
+            // Enum and union constructors can have a type as their receiver.
+            if (!@strEq(base, "error") && (map.get[i32](scope.*.symbols, base) orelse 0) != 2) {
+                zt_names_node(scope, f.base);
+            }
+        }
+        .slit_ => |s| {
+            let i: i32 = 0;
+            while (i < s.fields.len) {
+                zt_names_node(scope, s.fields.data[i].val);
+                i = i + 1;
+            }
+        }
+        .call => |c| {
+            let name: []u8 = zt_direct_name(c.callee);
+            if (@strEq(name, "__catchc") && c.args.len == 3) {
+                zt_names_node(scope, c.args.data[0]);
+                let saved: i32 = scope.*.locals.len;
+                zt_bind_name(scope, zt_direct_name(c.args.data[1]));
+                zt_names_node(scope, c.args.data[2]);
+                scope.*.locals.len = saved;
+                return;
+            }
+            if (name.len == 0 || zt_builtin_call(name) == 0) { zt_names_node(scope, c.callee); }
+            let i: i32 = 0;
+            while (i < c.args.len) {
+                zt_names_node(scope, c.args.data[i]);
+                i = i + 1;
+            }
+        }
+        .let_ => |l| {
+            if (l.has_init == 1) { zt_names_node(scope, l.expr); }
+            zt_bind_name(scope, l.name);
+        }
+        .ret => |r| {
+            if (r.has_expr == 1) {
+                let name: []u8 = zt_direct_name(r.expr);
+                if (name.len > 0) { zt_use_name(scope, name, "' in return from "); }
+                else { zt_names_node(scope, r.expr); }
+            }
+        }
+        .assign => |a| {
+            // Only the assignment destination may discard a value.
+            if (!@strEq(zt_direct_name(a.target), "_")) { zt_names_node(scope, a.target); }
+            zt_names_node(scope, a.expr);
+        }
+        .estmt => |e| { zt_names_node(scope, e.expr); }
+        .defer_ => |d| { zt_names_node(scope, d.expr); }
+        .unsafe_ => |u| { zt_names_block(scope, u.body, ""); }
+        .if_ => |x| {
+            zt_names_node(scope, x.cond);
+            zt_names_block(scope, x.then_body, x.cap);
+            if (x.has_els == 1) { zt_names_block(scope, x.els_body, ""); }
+        }
+        .while_ => |w| {
+            zt_names_node(scope, w.cond);
+            zt_names_block(scope, w.body, w.cap);
+        }
+        .switch_ => |s| {
+            zt_names_node(scope, s.subject);
+            let i: i32 = 0;
+            while (i < s.arms.len) {
+                let arm: SwitchArm = s.arms.data[i];
+                zt_names_block(scope, arm.body, arm.cap);
+                i = i + 1;
+            }
+            if (s.has_els == 1) { zt_names_block(scope, s.els_body, ""); }
+        }
+        else => {}
+    }
+}
+
+fn zt_names_block(scope: *ZTNames, body: ArrayList[*Node], capture: []u8) void {
+    let saved: i32 = scope.*.locals.len;
+    zt_bind_name(scope, capture);
+    let i: i32 = 0;
+    while (i < body.len) {
+        zt_names_node(scope, body.data[i]);
+        i = i + 1;
+    }
+    scope.*.locals.len = saved;
+}
+
+fn zt_check_names(decls: ArrayList[*Node]) i32 {
+    let symbols: map.StringMap[i32] = map.make[i32](64);
+    let i: i32 = 0;
+    while (i < decls.len) {
+        switch (decls.data[i].*) {
+            .fn_decl => |f| {
+                if (f.caps > 0) { map.put[i32](&symbols, f.name, i + 3); }
+                else { map.put[i32](&symbols, f.name, 1); }
+            }
+            .enum_ => |e| { map.put[i32](&symbols, e.name, 2); }
+            .union_ => |u| { map.put[i32](&symbols, u.name, 2); }
+            .struct_ => |s| { map.put[i32](&symbols, s.name, 2); }
+            .let_ => |l| { if (l.is_global == 1) { map.put[i32](&symbols, l.name, 1); } }
+            else => {}
+        }
+        i = i + 1;
+    }
+    let scope: ZTNames = ZTNames{ .decls = decls, .symbols = symbols, .locals = make[ZTBind](16), .context = "", .errors = 0 };
+    i = 0;
+    while (i < decls.len) {
+        switch (decls.data[i].*) {
+            .fn_decl => |f| {
+                if (f.is_extern == 0 && zt_starts(f.name, "__iface_") == 0) {
+                    scope.context = _zag_str_concat("function ", f.name);
+                    scope.locals.len = 0;
+                    if (f.caps > 0) { zt_visit_captures(&scope, f.cap_names, 1); }
+                    let j: i32 = 0;
+                    while (j < f.params.len) {
+                        zt_bind_name(&scope, f.params.data[j].name);
+                        j = j + 1;
+                    }
+                    zt_names_block(&scope, f.body, "");
+                }
+            }
+            else => {}
+        }
+        i = i + 1;
+    }
+    free[ZTBind](&scope.locals);
+    map.free[i32](&symbols);
+    return scope.errors;
 }
 
 fn zt_check_expressions(decls: ArrayList[*Node]) i32 {
@@ -6074,6 +6490,7 @@ fn typed_check_program(decls0: ArrayList[*Node], file: []u8) i32 {
     errors = errors + zt_check_v2_driver_handles(decls0, file);
     errors = errors + zt_check_driver_profiles(decls0, file);
     errors = errors + zt_check_driver_linux_api_annotations(decls0, file);
+    errors = errors + zt_check_names(decls0);
     errors = errors + zt_check_expressions(decls0);
     errors = errors + zt_check_machine_control(decls0);
     errors = errors + zt_check_v2_direct_frees(decls0, file);
