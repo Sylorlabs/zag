@@ -188,5 +188,24 @@ else
     cat "$tmp/scope.log"
 fi
 
+cat >"$tmp/word-slice.zag" <<'ZAG'
+fn main() i32 {
+    let words: []i32 = zalloc_i(5);
+    words[2] = 42;
+    let tail: []i32 = words[2..];
+    print_u32(tail[0] as u32);
+    zfree_i(words);
+    return 0;
+}
+ZAG
+if "$ZNC" check "$tmp/word-slice.zag" --strict >"$tmp/word-slice.log" 2>&1 &&
+   "$ZNC" "$tmp/word-slice.zag" -o "$tmp/word-slice" >>"$tmp/word-slice.log" 2>&1 &&
+   [ "$("$tmp/word-slice")" = "42" ]; then
+    ok "typed slice allocation and unsigned print builtin names"
+else
+    bad "typed slice allocation and unsigned print builtins"
+    cat "$tmp/word-slice.log"
+fi
+
 echo "════ typed-authority pass=$pass fail=$fail ════"
 [ "$fail" -eq 0 ]
