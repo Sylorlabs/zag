@@ -150,6 +150,8 @@ reject_name() {
     fi
 }
 
+reject_name unused-capture 'fn apply(f:fn() i32) i32 { return f(); } fn main() i32 { return apply(fn[missing]() i32 { return 1; }); }'
+reject_name late-capture 'fn apply(f:fn() i32) i32 { return f(); } fn main() i32 { let y = apply(fn[missing]() i32 { return missing; }); let missing:i32 = 1; return y; }'
 reject_name compound 'fn main() i32 { return 1 + missing; }'
 reject_name initializer 'fn main() i32 { let missing:i32 = missing; return missing; }'
 reject_name condition 'fn main() i32 { if (missing) { return 1; } return 0; }'
