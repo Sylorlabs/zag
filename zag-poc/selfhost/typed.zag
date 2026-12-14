@@ -6,6 +6,7 @@
 // This is a real first typed-front-end slice, not yet the complete typed ZIR.
 
 @import("parse.zag")
+@import("../std/map.zag") as map
 @import("v2_edition.zag")
 @import("vsa_type.zag")
 
@@ -2492,6 +2493,218 @@ fn zt_expr_body(body: ArrayList[*Node], env: *ArrayList[ZTBind], decls: ArrayLis
         i = i + 1;
     }
     return errors;
+}
+
+// Closure captures are comma-separated in the parser. A leading '*'
+// records pointer capture mode and is not part of the local name.
+fn zt_visit_captures(scope: *ZTNames, names: []u8, bind: i32) void {
+    let start: i32 = 0;
+    while (start < names.len) {
+        if (names[start] == '*') { start = start + 1; }
+        let end: i32 = start;
+        while (end < names.len && names[end] != ',') { end = end + 1; }
+        if (start < end) {
+            if (bind == 1) { zt_bind_name(scope, names[start..end]); }
+            else if (zt_env_has_name(scope.*.locals, names[start..end]) == 0) {
+                zt_missing_name(scope, names[start..end], "' captured in ");
+            }
+        }
+        start = end + 1;
+    }
+}
+
+fn zt_builtin_call(nm: []u8) i32 {
+    if (@strEq(nm, "popcount") || @strEq(nm, "byte_swap64") || @strEq(nm, "andn") ||
+        @strEq(nm, "leading_zeros") || @strEq(nm, "trailing_zeros")) { return 1; }
+    if (nm.len == 0) { return 1; }
+    if (nm[0] == '@') { return 1; }
+    if (zt_starts(nm, "_zag_") == 1) { return 1; }
+    if (zt_starts(nm, "__") == 1) { return 1; }
+    if (@strEq(nm, "new") || @strEq(nm, "delete") || @strEq(nm, "close")) { return 1; }
+    if (@strEq(nm, "print_int") || @strEq(nm, "print_i32") || @strEq(nm, "print_u32") || @strEq(nm, "print_str")) { return 1; }
+    if (@strEq(nm, "print_f64") || @strEq(nm, "print_f32") || @strEq(nm, "print_u64") || @strEq(nm, "print_i64")) { return 1; }
+    if (@strEq(nm, "zalloc") || @strEq(nm, "zalloc_i") ||
+        @strEq(nm, "zfree") || @strEq(nm, "zfree_i")) { return 1; }
+    if (@strEq(nm, "sinf") || @strEq(nm, "cosf") || @strEq(nm, "sqrtf")) { return 1; }
+    if (@strEq(nm, "sinl") || @strEq(nm, "cosl") || @strEq(nm, "sqrtl") || @strEq(nm, "print_float")) { return 1; }
+    if (@strEq(nm, "sin") || @strEq(nm, "cos") || @strEq(nm, "sqrt")) { return 1; }
+    return 0;
+}
+
+// Resolve value names once, before inference rewrites calls and indexes.
+// Each nested scope restores the local stack on exit.
+struct ZTNames {
+    decls: ArrayList[*Node],
+    symbols: map.StringMap[i32],
+    locals: ArrayList[ZTBind],
+    context: []u8,
+    errors: i32,
+}
+
+fn zt_bind_name(scope: *ZTNames, name: []u8) void {
+    if (name.len > 0) { push[ZTBind](&scope.*.locals, ZTBind{ .name = name, .ty = "" }); }
+}
+
+fn zt_use_name(scope: *ZTNames, name: []u8, where: []u8) void {
+    if (name.len == 0 || @strEq(name, "true") || @strEq(name, "false") || @strEq(name, "null")) { return; }
+    if (zt_env_has_name(scope.*.locals, name) == 1) { return; }
+    let symbol: i32 = map.get[i32](scope.*.symbols, name) orelse 0;
+    if (symbol == 1) { return; }
+    // Lifted closures retain their declaration index. Resolve captures
+    // at the creation site, before binding them inside the closure.
+    if (symbol >= 3) {
+        switch (scope.*.decls.data[symbol - 3].*) {
+            .fn_decl => |f| { zt_visit_captures(scope, f.cap_names, 0); }
+            else => {}
+        }
+        return;
+    }
+    zt_missing_name(scope, name, where);
+}
+
+fn zt_missing_name(scope: *ZTNames, name: []u8, where: []u8) void {
+    _zag_eprintln(_zag_str_concat(_zag_str_concat("error[E0205]: unknown identifier '", name),
+        _zag_str_concat(where, scope.*.context)));
+    scope.*.errors = scope.*.errors + 1;
+}
+
+fn zt_names_node(scope: *ZTNames, n: *Node) void {
+    switch (n.*) {
+        .id => |x| { zt_use_name(scope, x.name, "' in "); }
+        .bin => |b| { zt_names_node(scope, b.l); zt_names_node(scope, b.r); }
+        .un => |u| { zt_names_node(scope, u.e); }
+        .cast_ => |c| { zt_names_node(scope, c.expr); }
+        .idx => |x| { zt_names_node(scope, x.base); zt_names_node(scope, x.idx); }
+        .slice_ => |s| {
+            zt_names_node(scope, s.base);
+            zt_names_node(scope, s.lo);
+            if (s.has_hi == 1) { zt_names_node(scope, s.hi); }
+        }
+        .fld => |f| {
+            let base: []u8 = zt_direct_name(f.base);
+            // Enum and union constructors can have a type as their receiver.
+            if (!@strEq(base, "error") && (map.get[i32](scope.*.symbols, base) orelse 0) != 2) {
+                zt_names_node(scope, f.base);
+            }
+        }
+        .slit_ => |s| {
+            let i: i32 = 0;
+            while (i < s.fields.len) {
+                zt_names_node(scope, s.fields.data[i].val);
+                i = i + 1;
+            }
+        }
+        .call => |c| {
+            let name: []u8 = zt_direct_name(c.callee);
+            if (@strEq(name, "__catchc") && c.args.len == 3) {
+                zt_names_node(scope, c.args.data[0]);
+                let saved: i32 = scope.*.locals.len;
+                zt_bind_name(scope, zt_direct_name(c.args.data[1]));
+                zt_names_node(scope, c.args.data[2]);
+                scope.*.locals.len = saved;
+                return;
+            }
+            if (name.len == 0 || zt_builtin_call(name) == 0) { zt_names_node(scope, c.callee); }
+            let i: i32 = 0;
+            while (i < c.args.len) {
+                zt_names_node(scope, c.args.data[i]);
+                i = i + 1;
+            }
+        }
+        .let_ => |l| {
+            if (l.has_init == 1) { zt_names_node(scope, l.expr); }
+            zt_bind_name(scope, l.name);
+        }
+        .ret => |r| {
+            if (r.has_expr == 1) {
+                let name: []u8 = zt_direct_name(r.expr);
+                if (name.len > 0) { zt_use_name(scope, name, "' in return from "); }
+                else { zt_names_node(scope, r.expr); }
+            }
+        }
+        .assign => |a| {
+            // Only the assignment destination may discard a value.
+            if (!@strEq(zt_direct_name(a.target), "_")) { zt_names_node(scope, a.target); }
+            zt_names_node(scope, a.expr);
+        }
+        .estmt => |e| { zt_names_node(scope, e.expr); }
+        .defer_ => |d| { zt_names_node(scope, d.expr); }
+        .unsafe_ => |u| { zt_names_block(scope, u.body, ""); }
+        .if_ => |x| {
+            zt_names_node(scope, x.cond);
+            zt_names_block(scope, x.then_body, x.cap);
+            if (x.has_els == 1) { zt_names_block(scope, x.els_body, ""); }
+        }
+        .while_ => |w| {
+            zt_names_node(scope, w.cond);
+            zt_names_block(scope, w.body, w.cap);
+        }
+        .switch_ => |s| {
+            zt_names_node(scope, s.subject);
+            let i: i32 = 0;
+            while (i < s.arms.len) {
+                let arm: SwitchArm = s.arms.data[i];
+                zt_names_block(scope, arm.body, arm.cap);
+                i = i + 1;
+            }
+            if (s.has_els == 1) { zt_names_block(scope, s.els_body, ""); }
+        }
+        else => {}
+    }
+}
+
+fn zt_names_block(scope: *ZTNames, body: ArrayList[*Node], capture: []u8) void {
+    let saved: i32 = scope.*.locals.len;
+    zt_bind_name(scope, capture);
+    let i: i32 = 0;
+    while (i < body.len) {
+        zt_names_node(scope, body.data[i]);
+        i = i + 1;
+    }
+    scope.*.locals.len = saved;
+}
+
+fn zt_check_names(decls: ArrayList[*Node]) i32 {
+    let symbols: map.StringMap[i32] = map.make[i32](64);
+    let i: i32 = 0;
+    while (i < decls.len) {
+        switch (decls.data[i].*) {
+            .fn_decl => |f| {
+                if (f.caps > 0) { map.put[i32](&symbols, f.name, i + 3); }
+                else { map.put[i32](&symbols, f.name, 1); }
+            }
+            .enum_ => |e| { map.put[i32](&symbols, e.name, 2); }
+            .union_ => |u| { map.put[i32](&symbols, u.name, 2); }
+            .struct_ => |s| { map.put[i32](&symbols, s.name, 2); }
+            .let_ => |l| { if (l.is_global == 1) { map.put[i32](&symbols, l.name, 1); } }
+            else => {}
+        }
+        i = i + 1;
+    }
+    let scope: ZTNames = ZTNames{ .decls = decls, .symbols = symbols, .locals = make[ZTBind](16), .context = "", .errors = 0 };
+    i = 0;
+    while (i < decls.len) {
+        switch (decls.data[i].*) {
+            .fn_decl => |f| {
+                if (f.is_extern == 0 && zt_starts(f.name, "__iface_") == 0) {
+                    scope.context = _zag_str_concat("function ", f.name);
+                    scope.locals.len = 0;
+                    if (f.caps > 0) { zt_visit_captures(&scope, f.cap_names, 1); }
+                    let j: i32 = 0;
+                    while (j < f.params.len) {
+                        zt_bind_name(&scope, f.params.data[j].name);
+                        j = j + 1;
+                    }
+                    zt_names_block(&scope, f.body, "");
+                }
+            }
+            else => {}
+        }
+        i = i + 1;
+    }
+    free[ZTBind](&scope.locals);
+    map.free[i32](&symbols);
+    return scope.errors;
 }
 
 fn zt_check_expressions(decls: ArrayList[*Node]) i32 {
@@ -6074,6 +6287,7 @@ fn typed_check_program(decls0: ArrayList[*Node], file: []u8) i32 {
     errors = errors + zt_check_v2_driver_handles(decls0, file);
     errors = errors + zt_check_driver_profiles(decls0, file);
     errors = errors + zt_check_driver_linux_api_annotations(decls0, file);
+    errors = errors + zt_check_names(decls0);
     errors = errors + zt_check_expressions(decls0);
     errors = errors + zt_check_machine_control(decls0);
     errors = errors + zt_check_v2_direct_frees(decls0, file);
