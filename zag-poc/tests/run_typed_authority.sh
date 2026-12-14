@@ -134,5 +134,57 @@ else
     sed -n '1,12p' "$tmp/bound.log"
 fi
 
+reject_name() {
+    label=$1
+    printf '%s\n' "$2" >"$tmp/name.zag"
+    rm -f "$tmp/name.out"
+    if ! "$ZNC" check "$tmp/name.zag" --strict >"$tmp/name.log" 2>&1 &&
+       grep -Fq "error[E0205]: unknown identifier 'missing'" "$tmp/name.log" &&
+       ! "$ZNC" "$tmp/name.zag" -o "$tmp/name.out" >"$tmp/name-build.log" 2>&1 &&
+       grep -Fq "error[E0205]: unknown identifier 'missing'" "$tmp/name-build.log" &&
+       [ ! -e "$tmp/name.out" ]; then
+        ok "$label"
+    else
+        bad "$label"
+        cat "$tmp/name.log"
+    fi
+}
+
+reject_name compound 'fn main() i32 { return 1 + missing; }'
+reject_name initializer 'fn main() i32 { let missing:i32 = missing; return missing; }'
+reject_name condition 'fn main() i32 { if (missing) { return 1; } return 0; }'
+reject_name target 'fn main() i32 { missing = 3; return 0; }'
+reject_name callee 'fn main() i32 { return missing(); }'
+reject_name argument 'fn main() i32 { print_int(missing); return 0; }'
+reject_name deferred 'fn main() i32 { defer print_int(missing); return 0; }'
+reject_name index 'fn main() i32 { let text:[]u8 = "abc"; return text[missing] as i32; }'
+reject_name field 'fn main() i32 { return missing.field; }'
+reject_name escape 'fn main() i32 { if (true) { let missing:i32 = 1; } return missing; }'
+reject_name discard 'fn main() i32 { _ = missing; return 0; }'
+
+reject_name loop-escape 'fn f(x:?i32) i32 { while (x) |missing| { return missing; } return missing; } fn main() i32 { return 0; }'
+reject_name switch-escape 'union N { item:i32 } fn f(n:N) i32 { switch (n) { .item => |missing| { return missing; } else => { return missing; } } } fn main() i32 { return 0; }'
+reject_name catch-escape 'fn f(x:!i32) i32 { let y:i32 = x catch |missing| missing as i32; return missing; } fn main() i32 { return 0; }'
+
+cat >"$tmp/scope.zag" <<'ZAG'
+union N { item:i32 }
+fn read_item(n:N) i32 {
+    switch (n) {
+        .item => |value| { return value; }
+        else => { return 0; }
+    }
+}
+fn fallback(x:!i32) i32 { return x catch |err| err as i32; }
+fn call(f:fn(i32) i32) i32 { return f(42); }
+fn main() i32 { _ = call(next); return 0; }
+fn next(x:i32) i32 { return x + 1; }
+ZAG
+if "$ZNC" check "$tmp/scope.zag" --strict >"$tmp/scope.log" 2>&1; then
+    ok "switch and catch scope, callback, forward reference and discard"
+else
+    bad "local and function scope"
+    cat "$tmp/scope.log"
+fi
+
 echo "════ typed-authority pass=$pass fail=$fail ════"
 [ "$fail" -eq 0 ]
