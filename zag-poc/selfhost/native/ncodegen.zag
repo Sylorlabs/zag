@@ -1718,7 +1718,7 @@ fn cg_lower_expr(out: *ArrayList[Instr], n: *Node, env: *Env, syms: ArrayList[Fn
             }
         }
         .bin => |bb| {
-            cg_lower_bin(out, bb, env, syms, cg);
+            cg_lower_bin(out, bb, env, syms, cg, 0);
         }
         .call => |c| {
             cg_lower_call(out, c, env, syms, cg);
@@ -2859,8 +2859,79 @@ fn cg_emit_i32_reciprocal(out: *ArrayList[Instr], cg: *Cg, divisor: i64,
     if (canonical == 0) { push[Instr](out, i_label(done)); }
 }
 
+// Match the exact unary literal route used by signed dword division.
+fn cg_negative_i32_div_magnitude(bb: Bin, operand_ty: []u8) i64 {
+    if (!@strEq(bb.op, "/") || !@strEq(operand_ty, "i32")) { return 0; }
+    switch (bb.r.*) {
+        .un => |negative| {
+            if (!@strEq(negative.op, "-")) { return 0; }
+            switch (negative.e.*) {
+                .ilit => |literal| {
+                    if (cg_is_int_text(literal.text) == 1) { return cg_parse_i64(literal.text); }
+                }
+                else => {}
+            }
+        }
+        else => {}
+    }
+    return 0;
+}
+
+fn cg_expr_is_signed_reciprocal(n: *Node, env: *Env, syms: ArrayList[FnSym], cg: *Cg) i32 {
+    switch (n.*) {
+        .bin => |bb| {
+            if (!@strEq(bb.op, "/")) { return 0; }
+            let ty: []u8 = cg_norm_type(cg_expr_type(bb.l, env, syms, cg));
+            let mag: i64 = cg_negative_i32_div_magnitude(bb, ty);
+            if (mag != 0) {
+                let reciprocal: CgI32Reciprocal = cg_i32_reciprocal(mag);
+                return (reciprocal.shift != 0) as i32;
+            }
+        }
+        else => {}
+    }
+    return 0;
+}
+
 // ── binary operators (incl. short-circuit && / ||, optional orelse) ──────────
-fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSym], cg: *Cg) void {
+fn cg_low_dword_op(op: []u8) i32 {
+    return (@strEq(op, "+") || @strEq(op, "-") || @strEq(op, "*")) as i32;
+}
+
+fn cg_is_wrapping_dword_bin(bb: Bin, lty: []u8, rty: []u8) i32 {
+    // On x86-64 the signed extension leaves the measured dependency chain
+    // when deferred. The unsigned path keeps its existing zero extension.
+    if (cg_low_dword_op(bb.op) == 0 || !@strEq(lty, "i32")) {
+        return 0;
+    }
+    if (@strEq(lty, rty)) { return 1; }
+    if (rty.len != 0) { return 0; }
+    switch (bb.r.*) {
+        .ilit => |literal| { return cg_is_int_text(literal.text); }
+        else => {}
+    }
+    return 0;
+}
+
+// A wrapping dword arithmetic node only reads the low 32 bits of either
+// operand. Pass that demand through adjacent arithmetic nodes alone. Other
+// expression kinds retain their normal lowering at the observable boundary.
+fn cg_lower_dword_operand(out: *ArrayList[Instr], n: *Node, env: *Env,
+    syms: ArrayList[FnSym], cg: *Cg) void {
+    switch (n.*) {
+        .bin => |bb| {
+            if (cg_low_dword_op(bb.op) == 1) {
+                cg_lower_bin(out, bb, env, syms, cg, 1);
+                return;
+            }
+        }
+        else => {}
+    }
+    cg_lower_expr(out, n, env, syms, cg);
+}
+
+fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSym],
+    cg: *Cg, low_dword_only: i32) void {
     // `opt orelse default` — unwrap the optional or take the default.
     if (@strEq(bb.op, "orelse")) {
         cg_lower_orelse(out, bb, env, syms, cg);
@@ -3152,31 +3223,17 @@ fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSy
                         }
                     }
                 }
-                .un => |negative| {
-                    // The parser represents a negative literal as unary minus
-                    // over an integer literal. For d < -2, n/d is exactly the
-                    // negation of n/(-d), including truncation toward zero.
-                    if (@strEq(bb.op, "/") && @strEq(operand_ty, "i32") &&
-                        @strEq(negative.op, "-")) {
-                        switch (negative.e.*) {
-                            .ilit => |literal| {
-                                if (cg_is_int_text(literal.text) == 1) {
-                                    let magnitude: i64 = cg_parse_i64(literal.text);
-                                    let reciprocal: CgI32Reciprocal = cg_i32_reciprocal(magnitude);
-                                    if (reciprocal.shift != 0) {
-                                        let first: i32 = out.*.len;
-                                        cg_lower_expr(out, bb.l, env, syms, cg);
-                                        let canonical: i32 = cg_pushed_signed_dword(out, first);
-                                        push[Instr](out, i_pop(R_RAX()));
-                                        cg_emit_i32_reciprocal(out, cg, 0 - magnitude,
-                                                               reciprocal, canonical, 1);
-                                        push[Instr](out, i_push(R_RAX()));
-                                        return;
-                                    }
-                                }
-                            }
-                            else => { }
-                        }
+                .un => |_| {
+                    let magnitude: i64 = cg_negative_i32_div_magnitude(bb, operand_ty);
+                    let reciprocal: CgI32Reciprocal = cg_i32_reciprocal(magnitude);
+                    if (reciprocal.shift != 0) {
+                        let first: i32 = out.*.len;
+                        cg_lower_expr(out, bb.l, env, syms, cg);
+                        let canonical: i32 = cg_pushed_signed_dword(out, first);
+                        push[Instr](out, i_pop(R_RAX()));
+                        cg_emit_i32_reciprocal(out, cg, 0 - magnitude, reciprocal, canonical, 1);
+                        push[Instr](out, i_push(R_RAX()));
+                        return;
                     }
                 }
                 else => {}
@@ -3185,8 +3242,14 @@ fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSy
     }
 
     // ── strict binary ops: lower both, pop r=rcx, l=rax ──────────────────────
-    cg_lower_expr(out, bb.l, env, syms, cg);   // pushes l
-    cg_lower_expr(out, bb.r, env, syms, cg);   // pushes r
+    let wrapping_dword: i32 = cg_is_wrapping_dword_bin(bb, lty, rty);
+    if (wrapping_dword == 1) {
+        cg_lower_dword_operand(out, bb.l, env, syms, cg);
+        cg_lower_dword_operand(out, bb.r, env, syms, cg);
+    } else {
+        cg_lower_expr(out, bb.l, env, syms, cg);
+        cg_lower_expr(out, bb.r, env, syms, cg);
+    }
     push[Instr](out, i_pop(R_RCX()));          // rcx = r
     push[Instr](out, i_pop(R_RAX()));          // rax = l
 
@@ -3256,7 +3319,9 @@ fn cg_lower_bin(out: *ArrayList[Instr], bb: Bin, env: *Env, syms: ArrayList[FnSy
         cg_err(cg, "native: unsupported binary operator");
         // leave rax = l so we still push something recognizable
     }
-    cg_maybe_norm_bin_result(out, bb, env, syms, cg);
+    if (low_dword_only == 0 || wrapping_dword == 0) {
+        cg_maybe_norm_bin_result(out, bb, env, syms, cg);
+    }
     push[Instr](out, i_push(R_RAX()));
 }
 
@@ -7360,8 +7425,14 @@ fn cg_lower_stmt(out: *ArrayList[Instr], n: *Node, env: *Env, syms: ArrayList[Fn
                         }
                     }
                 }
+                let canonical: i32 = 0;
+                if (l.has_init == 1 && @strEq(cg_norm_type(lty), "i32")) {
+                    canonical = cg_expr_is_signed_reciprocal(l.expr, env, syms, cg);
+                }
                 let disp: i32 = cg_slot_alloc_typed(env, l.name, lty, 1);
-                cg_emit_norm_scalar_for_ty(out, lty, R_RAX());
+                // The reciprocal and full-width fallback both leave this
+                // expression's result sign-extended at the join.
+                if (canonical == 0) { cg_emit_norm_scalar_for_ty(out, lty, R_RAX()); }
                 push[Instr](out, i_store(R_RBP(), disp, R_RAX()));
                 if(l.has_init==1){switch(l.expr.*){.call=>|task_call|{switch(task_call.callee.*){.id=>|task_fn|{if(@strEq(task_fn.name,"@asyncSpawn")){push[i32](&env.*.async_task_disps,disp);}}else=>{}}}else=>{}}}
             }
