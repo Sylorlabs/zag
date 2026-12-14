@@ -106,5 +106,33 @@ reject_expr argument-mismatch 'fn take(x:i32) i32 { return x; } fn main() i32 { 
 reject_expr assignment-mismatch 'fn main() i32 { let x:i32=1; x="wrong"; return x; }'
 reject_expr operator-mismatch 'fn main() i32 { let x:bool=true; return x + 1; }'
 
+cat >"$tmp/missing-return.zag" <<'ZAG'
+fn main() i32 { return missing; }
+ZAG
+if ! "$ZNC" check "$tmp/missing-return.zag" --strict >"$tmp/check.log" 2>&1 &&
+   grep -Fq "error[E0205]: unknown identifier 'missing' in return from function main" "$tmp/check.log" &&
+   ! "$ZNC" "$tmp/missing-return.zag" -o "$tmp/missing-return" >"$tmp/build.log" 2>&1 &&
+   grep -Fq "error[E0205]: unknown identifier 'missing'" "$tmp/build.log" &&
+   [ ! -e "$tmp/missing-return" ]; then
+    ok "check and build reject an unbound return name before lowering"
+else
+    bad "unbound return name"
+fi
+
+cat >"$tmp/bound-return.zag" <<'ZAG'
+fn apply(f: fn() i32) i32 { return f(); }
+fn pick(x: ?i32) i32 { if (x) |value| { return value; } return 0; }
+fn main() i32 {
+    let x: i32 = 42;
+    return apply(fn[x]() i32 { return x; });
+}
+ZAG
+if "$ZNC" check "$tmp/bound-return.zag" --strict >"$tmp/bound.log" 2>&1; then
+    ok "return names include optional and closure captures"
+else
+    bad "bound return names"
+    sed -n '1,12p' "$tmp/bound.log"
+fi
+
 echo "════ typed-authority pass=$pass fail=$fail ════"
 [ "$fail" -eq 0 ]
