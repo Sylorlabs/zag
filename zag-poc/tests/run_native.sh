@@ -83,11 +83,15 @@ fn main() i32 {
 }' 42
 nt "negative signed literal reciprocal preserves truncation" '
 fn quotient(n: i32) i32 { return (n as i32) / -7; }
+fn guarded(n: i32) i32 { return n / -7; }
 fn largest(n: i32) i32 { return n / -2147483647; }
 fn main() i32 {
     if (quotient(0 - 2147483647 - 1) != 306783378) { return 1; }
     if (quotient(2147483647) != -306783378 || quotient(-8) != 1 || quotient(-6) != 0) { return 2; }
     if (largest(0 - 2147483647 - 1) != 1 || largest(2147483647) != -1) { return 3; }
+    if (guarded(0 - 2147483647 - 1) != 306783378 ||
+        guarded(2147483647) != -306783378 || guarded(-8) != 1 || guarded(-6) != 0 ||
+        guarded(8) != -1 || guarded(6) != 0) { return 4; }
     return 42;
 }' 42
 nt "negative signed reciprocal preserves legacy wide frame words" '
