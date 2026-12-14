@@ -76,6 +76,46 @@ for disabled in --vectorize=on --target=arm64 --debug; do
     reject_combination tests/fixtures/affine_loops.zag "$disabled"
 done
 
+# Observe the final live state, accumulated XOR and loop counter after a
+# million steps. The constants below come from an independent iterative oracle.
+cat > "$work/xor.zag" <<'ZAG'
+fn step(seed: u64) u64 {
+    let a: u64 = seed ^ (seed << 13);
+    let b: u64 = a ^ (a >> 7);
+    let c: u64 = b ^ (b << 17);
+    return c;
+}
+fn fold(seed: u64) i32 {
+    let state: u64 = seed;
+    let sum: u64 = 0;
+    let i: i32 = 0;
+    while (i < 1000000) {
+        state = step(state);
+        sum = sum ^ state;
+        i = i + 1;
+    }
+    if (state != 7290476056423008982) { return 1; }
+    if (sum != 2955551193493477839) { return 2; }
+    if (i != 1000000) { return 3; }
+    return 0;
+}
+fn main() i32 { return fold(88172645463325252); }
+ZAG
+compile "$work/xor.zag" -o "$work/xor"
+"$work/xor"
+"$ZNC" view "$work/xor.zag" --level native --no-zagd --no-analyze >"$work/xor-view.log"
+grep -qx '// affine-loops=1' "$work/xor-view.log"
+
+# A call that prints once per trip must retain its observable effects.
+sed -e '/^fn step(seed: u64) u64 {/a\    print_str(".");' \
+    -e 's/1000000/4096/g' \
+    -e '/if (state != /d' -e '/if (sum != /d' "$work/xor.zag" >"$work/xor-effect.zag"
+compile "$work/xor-effect.zag" -o "$work/xor-effect"
+"$work/xor-effect" >"$work/effect-output"
+test "$(wc -c <"$work/effect-output")" -eq 4096
+"$ZNC" view "$work/xor-effect.zag" --level native --no-zagd --no-analyze >"$work/xor-effect-view.log"
+grep -qx '// affine-loops=0' "$work/xor-effect-view.log"
+
 # Machine safety modes require edition 2027. Use a source valid in those
 # modes so the affine gate, rather than the edition preflight, refuses it.
 printf 'name = "affine-safety-control"\nedition = "2027"\n' > "$work/zag.mod"
