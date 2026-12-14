@@ -1,0 +1,174 @@
+// Recognize a pure u64 xorshift step and a fixed-trip loop that XORs its
+// updated states. The caller restricts this to the existing affine policy.
+@import("affine_loop.zag")
+@import("ncodegen_types.zag")
+
+fn xor_u64_slot(env: Env, name: []u8) i32 {
+    if (name.len > 0 && @strEq(cg_slot_type(env, name), "u64") &&
+        cg_slot_byref(env, name) == 0) { return cg_slot_find(env, name); }
+    return cg_not_found();
+}
+
+fn xor_prefix_let(n: *Node, env: Env) i32 {
+    if (affine_prefix_let(n, env) == 1) { return 1; }
+    switch (n.*) {
+        .let_ => |l| {
+            if (l.has_dty != 1 || l.has_init != 1 || l.is_global != 0 ||
+                l.calign != 0 || !@strEq(l.dty, "u64") ||
+                cg_slot_find(env, l.name) != cg_not_found()) { return 0; }
+            switch (l.expr.*) {
+                .ilit => |lit| { return cg_is_int_text(lit.text); }
+                .id => |id| { return (xor_u64_slot(env, id.name) != cg_not_found()) as i32; }
+                else => {}
+            }
+        }
+        else => {}
+    }
+    return 0;
+}
+
+// Positive counts shift left and negative counts shift right. Limit each
+// statement to an alias of the previous value or previous XOR shifted previous.
+fn xor_read_step(n: *Node, previous: []u8) i32 {
+    if (@strEq(affine_identifier(n), previous)) { return 0; }
+    switch (n.*) {
+        .bin => |b| {
+            if (!@strEq(b.op, "^") || !@strEq(affine_identifier(b.l), previous)) { return 64; }
+            switch (b.r.*) {
+                .bin => |shift| {
+                    if (!@strEq(affine_identifier(shift.l), previous)) { return 64; }
+                    let k: i64 = affine_magnitude(shift.r, 63);
+                    if (k <= 0) { return 64; }
+                    if (@strEq(shift.op, "<<")) { return k as i32; }
+                    if (@strEq(shift.op, ">>")) { return 0 - (k as i32); }
+                }
+                else => {}
+            }
+        }
+        else => {}
+    }
+    return 64;
+}
+
+fn xor_read_steps(f: FnDecl, steps: *ArrayList[i32]) i32 {
+    if (f.is_extern != 0 || f.caps != 0 || f.tparams.len != 0 || f.annots.len != 0 ||
+        f.params.len != 1 || !@strEq(f.params.data[0].pty, "u64") ||
+        f.params.data[0].contract.len != 0 || !@strEq(f.ret, "u64") ||
+        f.body.len < 2 || f.body.len > 17) { return 0; }
+    let name: []u8 = f.params.data[0].name;
+    let i: i32 = 0;
+    while (i < f.body.len - 1) {
+        switch (f.body.data[i].*) {
+            .let_ => |l| {
+                if (l.has_init != 1 || l.has_dty != 1 || l.is_global != 0 ||
+                    !@strEq(l.dty, "u64") || l.calign != 0) { return 0; }
+                let step: i32 = xor_read_step(l.expr, name);
+                if (step == 64) { return 0; }
+                if (step != 0) { push[i32](steps, step); }
+                name = l.name;
+            }
+            else => { return 0; }
+        }
+        i = i + 1;
+    }
+    switch (f.body.data[i].*) {
+        .ret => |ret| { return (ret.has_expr == 1 && steps.*.len > 0 &&
+            @strEq(affine_identifier(ret.expr), name)) as i32; }
+        else => {}
+    }
+    return 0;
+}
+
+fn xor_apply(columns: ArrayList[u64], value: u64) u64 {
+    let result: u64 = 0;
+    let i: i32 = 0;
+    while (i < 64) {
+        if (((value >> i) & 1) == 1) { result = result ^ columns.data[i]; }
+        i = i + 1;
+    }
+    return result;
+}
+
+struct XorMaps { state: ArrayList[u64], checksum: ArrayList[u64] }
+
+fn xor_power(steps: ArrayList[i32], trips: i64) XorMaps {
+    let state: ArrayList[u64] = make[u64](64);
+    let checksum: ArrayList[u64] = make[u64](64);
+    let jump: ArrayList[u64] = make[u64](64);
+    let sum: ArrayList[u64] = make[u64](64);
+    let next_jump: ArrayList[u64] = make[u64](64);
+    let next_sum: ArrayList[u64] = make[u64](64);
+    let i: i32 = 0;
+    while (i < 64) {
+        let unit: u64 = (1 as u64) << i;
+        let word: u64 = unit;
+        let j: i32 = 0;
+        while (j < steps.len) {
+            let count: i32 = steps.data[j];
+            if (count > 0) { word = word ^ (word << count); }
+            else { word = word ^ (word >> (0 - count)); }
+            j = j + 1;
+        }
+        push[u64](&state, unit);
+        push[u64](&checksum, 0);
+        push[u64](&jump, word);
+        push[u64](&sum, word);
+        push[u64](&next_jump, 0);
+        push[u64](&next_sum, 0);
+        i = i + 1;
+    }
+    let remaining: i64 = trips;
+    while (remaining > 0) {
+        let bit: i32 = (remaining & 1) as i32;
+        i = 0;
+        while (i < 64) {
+            if (bit == 1) {
+                let v: u64 = state.data[i];
+                checksum.data[i] = checksum.data[i] ^ xor_apply(sum, v);
+                state.data[i] = xor_apply(jump, v);
+            }
+            next_jump.data[i] = xor_apply(jump, jump.data[i]);
+            next_sum.data[i] = sum.data[i] ^ xor_apply(sum, jump.data[i]);
+            i = i + 1;
+        }
+        let old_jump: ArrayList[u64] = jump;
+        let old_sum: ArrayList[u64] = sum;
+        jump = next_jump;
+        sum = next_sum;
+        next_jump = old_jump;
+        next_sum = old_sum;
+        remaining = remaining >> 1;
+    }
+    free[u64](&jump);
+    free[u64](&sum);
+    free[u64](&next_jump);
+    free[u64](&next_sum);
+    return XorMaps{ .state = state, .checksum = checksum };
+}
+
+// RDX holds the original state. For each input bit, expand it to a word
+// mask and accumulate that column into both outputs. No helper call needed.
+fn xor_emit(out: *ArrayList[Instr], maps: XorMaps, state: i32, checksum: i32,
+    counter: i32, end: i64) void {
+    push[Instr](out, i_load(R_RDX(), R_RBP(), state));
+    push[Instr](out, i_mov_imm(R_R8(), 0));
+    push[Instr](out, i_load(R_R9(), R_RBP(), checksum));
+    let i: i32 = 0;
+    while (i < 64) {
+        push[Instr](out, i_mov_rr(R_RAX(), R_RDX()));
+        if (i > 0) { push[Instr](out, i_shr_imm(R_RAX(), i)); }
+        push[Instr](out, i_and_imm(R_RAX(), 1));
+        push[Instr](out, i_neg(R_RAX()));
+        push[Instr](out, i_mov_imm(R_RCX(), maps.state.data[i] as i64));
+        push[Instr](out, i_and(R_RCX(), R_RAX()));
+        push[Instr](out, i_xor(R_R8(), R_RCX()));
+        push[Instr](out, i_mov_imm(R_RCX(), maps.checksum.data[i] as i64));
+        push[Instr](out, i_and(R_RCX(), R_RAX()));
+        push[Instr](out, i_xor(R_R9(), R_RCX()));
+        i = i + 1;
+    }
+    push[Instr](out, i_store(R_RBP(), state, R_R8()));
+    push[Instr](out, i_store(R_RBP(), checksum, R_R9()));
+    push[Instr](out, i_mov_imm(R_RAX(), end));
+    push[Instr](out, i_store(R_RBP(), counter, R_RAX()));
+}
