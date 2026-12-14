@@ -40,6 +40,7 @@
 @import("ncodegen_env.zag")       // FnSym, Env, scope, slots, break/continue
 @import("affine_loop.zag")        // opt-in bounded i32 recurrence lowering
 @import("recurrence_cycle.zag")
+@import("xor_recurrence.zag")
 @import("ncodegen_scan.zag")      // frame pre-scan, type inference, runtime classification
 @import("../zir_contract.zag")    // shared typed IR contract; producer stays out of backend
 @import("../vector_contract.zag") // vector type/op/width vocabulary shared with the vector passes
@@ -7889,22 +7890,122 @@ fn cg_lower_cycle(out: *ArrayList[Instr], stmt: *Node, steps: ArrayList[*Node],
     cg_lower_stmt(out, stmt, env, syms, cg);
 }
 
+// Direct calls can be replaced only if the native dispatcher resolves the
+// same declared function. Builtins and locals keep their existing route.
+fn cg_xor_user_callee(name: []u8, env: Env) i32 {
+    if (name.len == 0 || name[0] == '@' || name[0] == '_' ||
+        cg_slot_find(env, name) != cg_not_found()) { return 0; }
+    if (cg_is_print_int(name) == 1 || cg_is_print_int_nl(name) == 1 ||
+        cg_is_print_str(name) == 1 || cg_is_println_str(name) == 1 ||
+        cg_is_print_float(name) == 1) { return 0; }
+    return (!@strEq(name, "new") && !@strEq(name, "delete") && !@strEq(name, "close") &&
+        !@strEq(name, "zalloc") && !@strEq(name, "zalloc_i") &&
+        !@strEq(name, "zfree") && !@strEq(name, "zfree_i") &&
+        !@strEq(name, "sinf") && !@strEq(name, "cosf") && !@strEq(name, "sqrtf") &&
+        !@strEq(name, "sin") && !@strEq(name, "cos") && !@strEq(name, "sqrt") &&
+        !@strEq(name, "sinl") && !@strEq(name, "cosl") && !@strEq(name, "sqrtl") &&
+        !@strEq(name, "popcount") && !@strEq(name, "andn") && !@strEq(name, "byte_swap64") &&
+        !@strEq(name, "leading_zeros") && !@strEq(name, "trailing_zeros")) as i32;
+}
+
+fn cg_xor_fold(out: *ArrayList[Instr], w: While, body: ArrayList[*Node],
+    prefix: i32, env: Env, decls: ArrayList[*Node]) i32 {
+    if (w.has_cap != 0 || w.body.len != 3) { return 0; }
+    let counter: []u8 = "";
+    let bound: i64 = affine_unknown_bound();
+    switch (w.cond.*) {
+        .bin => |b| {
+            if (!@strEq(b.op, "<")) { return 0; }
+            counter = affine_identifier(b.l);
+            bound = affine_literal_i32(b.r);
+        }
+        else => { return 0; }
+    }
+    let counter_slot: i32 = affine_i32_slot(env, counter);
+    let start: i64 = affine_known_initial(body, prefix, counter);
+    // This budget amortizes the word transform and keeps small loops compact.
+    if (counter_slot == cg_not_found() || start == affine_unknown_bound() ||
+        bound == affine_unknown_bound() || bound - start < 4096) { return 0; }
+    if (!@strEq(affine_assign_target(w.body.data[2]), counter) ||
+        affine_counter_step(affine_assign_expr(w.body.data[2]), counter) != 1) { return 0; }
+
+    let state: []u8 = affine_assign_target(w.body.data[0]);
+    let checksum: []u8 = affine_assign_target(w.body.data[1]);
+    let state_slot: i32 = xor_u64_slot(env, state);
+    let checksum_slot: i32 = xor_u64_slot(env, checksum);
+    if (state_slot == cg_not_found() || checksum_slot == cg_not_found() ||
+        state_slot == checksum_slot || state_slot == counter_slot ||
+        checksum_slot == counter_slot) { return 0; }
+    switch (affine_assign_expr(w.body.data[1]).*) {
+        .bin => |sum| {
+            if (!@strEq(sum.op, "^") || !@strEq(affine_identifier(sum.l), checksum) ||
+                !@strEq(affine_identifier(sum.r), state)) { return 0; }
+        }
+        else => { return 0; }
+    }
+
+    let callee: []u8 = "";
+    switch (affine_assign_expr(w.body.data[0]).*) {
+        .call => |call| {
+            if (call.targs.len != 0 || call.args.len != 1 ||
+                !@strEq(affine_identifier(call.args.data[0]), state)) { return 0; }
+            callee = affine_identifier(call.callee);
+        }
+        else => { return 0; }
+    }
+    if (cg_xor_user_callee(callee, env) != 1) { return 0; }
+    let found: i32 = 0;
+    let matched: i32 = 0;
+    let steps: ArrayList[i32] = make[i32](16);
+    let i: i32 = 0;
+    while (i < decls.len) {
+        switch (decls.data[i].*) {
+            .fn_decl => |f| {
+                if (@strEq(f.name, callee)) {
+                    found = found + 1;
+                    if (found == 1) { matched = xor_read_steps(f, &steps); }
+                }
+            }
+            else => {}
+        }
+        i = i + 1;
+    }
+    if (found != 1 || matched != 1) { free[i32](&steps); return 0; }
+    let maps: XorMaps = xor_power(steps, bound - start);
+    xor_emit(out, maps, state_slot, checksum_slot, counter_slot, bound);
+    free[i32](&steps);
+    free[u64](&maps.state);
+    free[u64](&maps.checksum);
+    return 1;
+}
+
 // The root block has the whole prefix needed to rule out earlier exposure of
 // the two frame slots. After a non-initializer, don't admit any more loops.
 fn cg_lower_affine_root(out: *ArrayList[Instr], body: ArrayList[*Node],
     env: *Env, syms: ArrayList[FnSym], cg: *Cg) void {
     let prefix_pure: i32 = 1;
     let cycle_prefix: i32 = 1;
+    let xor_prefix: i32 = 1;
     let i: i32 = 0;
     while (i < body.len) {
         let stmt: *Node = body.data[i];
         let optimized: i32 = 0;
+        if (xor_prefix == 1 && xor_prefix_let(stmt, env.*) != 1) {
+            xor_prefix = 0;
+            switch (stmt.*) {
+                .while_ => |w| {
+                    optimized = cg_xor_fold(out, w, body, i, env.*, cg.*.decls);
+                    cg.*.affine_count = cg.*.affine_count + optimized;
+                }
+                else => {}
+            }
+        }
         if (prefix_pure == 1 && affine_prefix_let(stmt, env.*) != 1) {
             prefix_pure = 0;
             switch (stmt.*) {
                 .while_ => |w| {
                     let plan: AffineLoop = affine_plan(w, body, i, env.*);
-                    if (plan.form.valid == 1) {
+                    if (optimized == 0 && plan.form.valid == 1) {
                         optimized = 1;
                         cg.*.affine_count = cg.*.affine_count + 1;
                         if (plan.start != affine_unknown_bound() && plan.bound != affine_unknown_bound()) {
