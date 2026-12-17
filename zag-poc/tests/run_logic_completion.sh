@@ -42,7 +42,7 @@ awk 'BEGIN {
     }
     print "fn main() i32 {"
     for(t=0;t<256;t++){
-        print " if(rule" t "(170,204,240)!=" t "){return 1;}"
+        print " if(rule" t "(170,204,240)!=" (t%2?t-256:t) "){return 1;}"
         print " if(rule" t "(-86,-52,-16)!=" (t>=128?t-256:t) "){return 2;}"
     }
     print "return 0;}"
