@@ -38,6 +38,18 @@ let data = read_file("input.txt");
 show(data);
 ZAG
 (cd "$tmp" && "$ZNC" check helper.zag --no-zagd --no-analyze >/dev/null)
+# Run the output helpers and leave a same-named function parameter alone.
+cat >"$tmp/helper_calls.zag" <<'ZAG'
+script;
+fn show(value: []u8) void { print(value); println(value); say(value); }
+fn inc(x: i32) i32 { return x+1; }
+fn route(println: fn(i32) i32) i32 { return println(41); }
+show("hi");
+if (route(inc) != 42) { return 1; }
+return 0;
+ZAG
+(cd "$tmp" && "$ZNC" helper_calls.zag --no-zagd --no-foreground-cache -o helpers >/dev/null && ./helpers >actual)
+printf 'hihi\nhi\n' | cmp - "$tmp/actual"
 cat >"$tmp/shadowed_println.zag" <<'ZAG'
 script;
 extern fn retain(value: []u8) void
@@ -258,4 +270,4 @@ if (cd "$tmp" && "$ZNC" check root_helper_strdup.zag --no-zagd --no-analyze >roo
     echo "reachable root helper _zag_strdup unexpectedly accepted" >&2; exit 1
 fi
 grep -q 'reachable Script helper `duplicate` uses a raw runtime allocator outside ScriptContext' "$tmp/root_helper_strdup.log"
-echo 'script lifetime: pass=25 fail=0'
+echo 'script lifetime: pass=26 fail=0'
