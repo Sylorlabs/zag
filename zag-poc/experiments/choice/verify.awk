@@ -15,7 +15,7 @@ function extend(state,    n,w,i,j,k,v,op,a,b,key,p) {
                 if (!p && w[k]+0>v) {key=key v " "; p=1}
                 key=key w[k] " "
             }
-            if(k>n) nextSet[key]=1
+            if(k>n) { if (!p) key=key v " "; nextSet[key]=1 }
         }
     }
 }
@@ -28,9 +28,9 @@ BEGIN {
         gate[1,a,b]=a+b-both
         gate[2,a,b]=a+b-2*both
     }
-    seed="0 170 204 240 255"
-    split(seed,init," ")
-    for(i=1;i<=5;i++) cost[init[i]+0]=0
+    seed=source?"0 170 204 240":"0 170 204 240 255"
+    leaves=split(seed,init," ")
+    for(i=1;i<=leaves;i++) cost[init[i]+0]=0
     states[seed]=1
     for(depth=1;depth<=4;depth++) {
         for(state in states) extend(state)
@@ -42,6 +42,7 @@ BEGIN {
     for(i=1;i<=NF;i++) if ($i !~ /^(0|[1-9][0-9]*)$/) fail("invalid integer")
     target=$1+0; size=$2+0
     if (NF!=2+size || target>255 || size>5 || seen[target]++) fail("invalid row " NR)
+    if (source && (target%2 || size>4)) fail("outside source grammar")
     minimum=(target in cost)?cost[target]:5
     if (size!=minimum || size<prev) fail("invalid minimum for " target)
     prev=size
@@ -49,14 +50,18 @@ BEGIN {
     for (j=0;j<size;j++) {
         code=$(3+j)+0; op=int(code/100); l=int(code/10)%10; r=code%10
         if (op>2 || l>=r || r>=5+j) fail("invalid wire")
+        if (source && (l==1 || r==1)) fail("illegal all-ones input")
+        if (source && l>=5 && used[NR,l]++) fail("duplicated expression")
+        if (source && r>=5 && used[NR,r]++) fail("duplicated expression")
         x=value[l]; y=value[r]
         if(x==y) fail("redundant wire")
         value[5+j]=(x<y)?gate[op,x,y]:gate[op,y,x]
     }
+    if (!size && (!(target in cost) || cost[target]!=0)) fail("invalid leaf")
     if(size && value[4+size]!=target) fail("incorrect witness for " target)
     hist[size]++
 }
 END {
-    if(NR!=256) fail("incomplete catalog")
+    if(NR!=(source?128:256)) fail("incomplete catalog")
     for(i=0;i<=5;i++) printf "%d gates: %d functions\n",i,hist[i]
 }
