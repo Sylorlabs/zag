@@ -3397,6 +3397,7 @@ fn cg_lower_print(out: *ArrayList[Instr], fname: []u8, c: Call, env: *Env, syms:
             cg_lower_expr(out, script_arg, env, syms, cg);
             push[Instr](out, i_pop(R_RDI()));
             cg.*.use_pi = 1;
+            push[Instr](out, i_mov_imm(R_RSI(), 0));
             push[Instr](out, i_call(cg.*.pi_lbl));
             let nloff: i32 = cg_intern_str(cg, "", 1);
             push[Instr](out, i_mov_imm(R_RSI(), DATA_VBASE() + (nloff as i64)));
@@ -3419,6 +3420,7 @@ fn cg_lower_print(out: *ArrayList[Instr], fname: []u8, c: Call, env: *Env, syms:
         cg_lower_expr(out, get[*Node](c.args, 0), env, syms, cg);  // pushes value
         push[Instr](out, i_pop(R_RDI()));                          // rdi = value
         cg.*.use_pi = 1;                                           // __print_int referenced
+        push[Instr](out, i_mov_imm(R_RSI(), 0));
         push[Instr](out, i_call(cg.*.pi_lbl));
         push[Instr](out, i_mov_imm(R_RAX(), 0));                   // no value
         push[Instr](out, i_push(R_RAX()));
@@ -3448,6 +3450,7 @@ fn cg_lower_print(out: *ArrayList[Instr], fname: []u8, c: Call, env: *Env, syms:
             push[Instr](out, i_and(R_RDI(), R_RCX()));
         }
         cg.*.use_pi = 1;
+        push[Instr](out, i_mov_imm(R_RSI(), (@strEq(fname, "print_u64") || @strEq(fname, "_zag_print_u64")) as i64));
         push[Instr](out, i_call(cg.*.pi_lbl));                     // decimal digits
         // trailing '\n' (matches the C backend's "%llu\n") via __print_str.
         let nloff: i32 = cg_intern_str(cg, "", 1);                 // interns just '\n'
@@ -8537,8 +8540,28 @@ fn cg_emit_print_str(out: *ArrayList[Instr], lbl: i32) void {
     push[Instr](out, i_ret());
 }
 
+// For a high-bit unsigned value, divide the nonnegative half by five.
+// If v = 2*h + b, then v/10 = h/5 and v%10 = 2*(h%5) + b.
+// Entry: rax=v, r10=0. The first digit is pushed and r9 becomes 1.
+fn cg_emit_unsigned_first(out: *ArrayList[Instr], normal: i32, loop: i32) void {
+    push[Instr](out, i_cmp_imm(R_RAX(), 0));
+    push[Instr](out, i_jge(normal));
+    push[Instr](out, i_mov_rr(R_R8(), R_RAX()));
+    push[Instr](out, i_mov_imm(R_RCX(), 1));
+    push[Instr](out, i_and(R_R8(), R_RCX()));
+    push[Instr](out, i_shr_imm(R_RAX(), 1));
+    push[Instr](out, i_mov_imm(R_RCX(), 5));
+    push[Instr](out, i_idiv(R_RCX()));
+    push[Instr](out, i_add(R_RDX(), R_RDX()));
+    push[Instr](out, i_add(R_RDX(), R_R8()));
+    push[Instr](out, i_add_imm(R_RDX(), 48));
+    push[Instr](out, i_push(R_RDX()));
+    push[Instr](out, i_mov_imm(R_R9(), 1));
+    push[Instr](out, i_jmp(loop));
+}
+
 // ── OUTPUT support routine: __print_int(rdi=n) ───────────────────────────────
-// Convert the SIGNED 64-bit n to decimal ASCII and write(1, buf, len).
+// Convert a 64-bit n to decimal ASCII. RSI selects unsigned (1) or signed (0).
 //
 // APPROACH (handles 0, negatives, and INT64_MIN with no overflow):
 //   • Record sign (r10 = 1 if n<0).
@@ -8558,6 +8581,7 @@ fn cg_emit_print_str(out: *ArrayList[Instr], lbl: i32) void {
 // INT64_MIN prints correctly. Uses callee-clobberable regs only; restores rsp
 // via mov rsp,rbp so the pushed-digit scratch is reclaimed.
 fn cg_emit_print_int(out: *ArrayList[Instr], lbl: i32, cg: *Cg) void {
+    let l_normal: i32 = cg_fresh(cg);
     let l_pos:   i32 = cg_fresh(cg);   // skip neg-flag set when n >= 0
     let l_loop:  i32 = cg_fresh(cg);   // digit-peel loop top
     let l_zero:  i32 = cg_fresh(cg);   // n == 0 special case
@@ -8573,6 +8597,10 @@ fn cg_emit_print_int(out: *ArrayList[Instr], lbl: i32, cg: *Cg) void {
 
     push[Instr](out, i_mov_rr(R_RAX(), R_RDI()));    // rax = working value n
     push[Instr](out, i_mov_imm(R_R10(), 0));         // r10 = sign flag (0)
+    push[Instr](out, i_cmp_imm(R_RSI(), 0));
+    push[Instr](out, i_je(l_normal));
+    cg_emit_unsigned_first(out, l_normal, l_loop);
+    push[Instr](out, i_label(l_normal));
     push[Instr](out, i_cmp_imm(R_RAX(), 0));
     push[Instr](out, i_jge(l_pos));
     push[Instr](out, i_mov_imm(R_R10(), 1));         // n < 0 → sign = 1
@@ -10371,12 +10399,10 @@ fn cg_rt_emit_store_byte(out: *ArrayList[Instr], cg: *Cg) void {
 }
 
 // ── _zag_i64_to_str(rdi=v) / _zag_u64_to_str(rdi=v) -> rax = &{ptr,len} ───────
-// Convert to decimal in a malloc'd buffer, return {buf,len}. `is_signed`=1 emits
-// a leading '-' for negatives (i64); =0 treats v as unsigned magnitude (u64) —
-// but since we lack unsigned division here, u64 reuses the signed peel which is
-// correct for non-negative values (the common case); negative-as-u64 is rare and
-// would need unsigned idiv — documented limitation, still byte-correct decimal.
-fn cg_emit_rt_int_to_str(out: *ArrayList[Instr], cg: *Cg, lbl: i32) void {
+// Unsigned high-bit inputs peel one digit using the nonnegative half.
+// The remaining quotient fits the existing signed digit loop.
+fn cg_emit_rt_int_to_str(out: *ArrayList[Instr], cg: *Cg, lbl: i32, unsigned: i32) void {
+    let l_normal: i32 = cg_fresh(cg);
     let l_pos:   i32 = cg_fresh(cg);
     let l_loop:  i32 = cg_fresh(cg);
     let l_zero:  i32 = cg_fresh(cg);
@@ -10392,6 +10418,10 @@ fn cg_emit_rt_int_to_str(out: *ArrayList[Instr], cg: *Cg, lbl: i32) void {
     push[Instr](out, i_sub_imm(R_RSP(), 64));         // digit stack buffer @ rbp-64
     push[Instr](out, i_mov_rr(R_RAX(), R_RDI()));     // rax = v
     push[Instr](out, i_mov_imm(R_R10(), 0));          // r10 = sign flag
+    if (unsigned == 1) {
+        cg_emit_unsigned_first(out, l_normal, l_loop);
+        push[Instr](out, i_label(l_normal));
+    }
     push[Instr](out, i_cmp_imm(R_RAX(), 0));
     push[Instr](out, i_jge(l_pos));
     push[Instr](out, i_mov_imm(R_R10(), 1));          // negative
@@ -11324,8 +11354,8 @@ fn cg_rt_close_deps(cg: *Cg) void {
 fn cg_emit_native_rt(out: *ArrayList[Instr], cg: *Cg) void {
     if (cg_rt_is_used(cg, RT_WRITELN()) == 1) { cg_emit_rt_writeln(out, cg); }
     if (cg_rt_is_used(cg, RT_CONCAT()) == 1)  { cg_emit_rt_concat(out, cg); }
-    if (cg_rt_is_used(cg, RT_I2S()) == 1)     { cg_emit_rt_int_to_str(out, cg, cg_rt_lbl(cg, RT_I2S())); }
-    if (cg_rt_is_used(cg, RT_U2S()) == 1)     { cg_emit_rt_int_to_str(out, cg, cg_rt_lbl(cg, RT_U2S())); }
+    if (cg_rt_is_used(cg, RT_I2S()) == 1)     { cg_emit_rt_int_to_str(out, cg, cg_rt_lbl(cg, RT_I2S()), 0); }
+    if (cg_rt_is_used(cg, RT_U2S()) == 1)     { cg_emit_rt_int_to_str(out, cg, cg_rt_lbl(cg, RT_U2S()), 1); }
     if (cg_rt_is_used(cg, RT_PATHBUF()) == 1) { cg_emit_rt_pathbuf(out, cg); }
     if (cg_rt_is_used(cg, RT_READF()) == 1)   { cg_emit_rt_read_file(out, cg); }
     if (cg_rt_is_used(cg, RT_WRITEF()) == 1)  { cg_emit_rt_write_file(out, cg, cg_rt_lbl(cg, RT_WRITEF()), 0); }
