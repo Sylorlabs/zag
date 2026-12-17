@@ -186,6 +186,14 @@ test -L "$tmp/dangling-sidecar.zag.zsledger"
 test "$(readlink "$tmp/dangling-sidecar.zag.zsledger")" = "$sidecar_link_target"
 test ! -e "$sidecar_link_target"
 
+# When syscall tracing is available, lengthen the fsync window without
+# altering its result. Both fixtures must still win an actual collision.
+race_prefix=()
+if [ "$(uname -s)" = Linux ] && command -v strace >/dev/null 2>&1 &&
+   strace -qq -o "$tmp/probe.trace" -e trace=fsync -e inject=fsync:delay_enter=100ms /bin/true 2>/dev/null; then
+    race_prefix=(strace -qq -o "$tmp/publish.trace" -e trace=fsync -e inject=fsync:delay_enter=100ms)
+fi
+
 # Before parity starts, the only promotion-owned object is its private staging
 # inode, so a final-path race must remove that staging file but preserve the
 # foreign final entry. This is distinct from post-parity uncertain-output rules.
@@ -193,8 +201,11 @@ cat >"$tmp/race-output.sh" <<'SH'
 #!/usr/bin/env sh
 final=$1
 set -C
+while [ ! -s "$final.pid" ]; do :; done
+read -r pid <"$final.pid"
+: >"$final.armed"
 while :; do
-    for staged in "$final".tmp.*; do
+    for staged in "$final.tmp.$pid"; do
         if [ -e "$staged" ]; then
             printf foreign-pre-parity >"$final" || exit 1
             exit 0
@@ -211,12 +222,29 @@ chmod +x "$tmp/race-output.sh"
 zag_run_bounded 15 "$tmp/race-output.sh" "$tmp/pre-parity-race.zag" \
     >/dev/null 2>&1 &
 pre_parity_racer=$!
-if "$compiler" promote "$tmp/race-app.zag" --to explicit \
+# The compiler names its temporary file after its own PID. Convey that
+# name before exec so the watcher can poll one path without directory scans.
+cat >"$tmp/launch.sh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+dest=$1
+shift
+printf '%s\n' "$$" >"$dest.pid.new"
+mv "$dest.pid.new" "$dest.pid"
+for ((spin=0; spin<500; spin++)); do
+    [[ ! -e "$dest.armed" ]] || break
+    sleep 0.01
+done
+test -e "$dest.armed"
+exec "$@"
+SH
+if "${race_prefix[@]}" bash "$tmp/launch.sh" "$tmp/pre-parity-race.zag" \
+    "$compiler" promote "$tmp/race-app.zag" --to explicit \
     --output "$tmp/pre-parity-race.zag" --test-command true --no-zagd \
     >"$tmp/pre-parity-race.log" 2>&1; then
     zag_terminate_process_tree "$pre_parity_racer"
     wait "$pre_parity_racer" 2>/dev/null || true
-    echo "promote rename-overwrote an output created before parity" >&2
+    echo "pre-parity collision was not confirmed, publication unexpectedly succeeded" >&2
     exit 1
 fi
 wait "$pre_parity_racer"
@@ -224,6 +252,7 @@ grep -q 'failed to publish explicit candidate without replacing an existing entr
     "$tmp/pre-parity-race.log"
 printf 'foreign-pre-parity' | cmp -s - "$tmp/pre-parity-race.zag"
 test ! -e "$tmp/pre-parity-race.zag.zsledger"
+test ! -e "$tmp/pre-parity-race.zag.tmp.$(cat "$tmp/pre-parity-race.zag.pid")"
 
 # Once a parity command has run, it may have replaced the output inode. Failure
 # therefore leaves the uncertain output in place but never publishes provenance;
@@ -275,6 +304,7 @@ cat >"$tmp/race-sidecar.sh" <<'SH'
 #!/usr/bin/env sh
 final=$1
 set -C
+: >"$final.armed"
 while :; do
     for staged in "$final".tmp.*; do
         if [ -e "$staged" ]; then
@@ -307,7 +337,7 @@ printf -v bounded_race_command '%q >/dev/null 2>&1 &' \
     head -c 524288 /dev/zero | tr '\0' x
     printf '\nreturn 0;\n'
 } >"$tmp/ledger-race-app.zag"
-if "$compiler" promote "$tmp/ledger-race-app.zag" --to explicit \
+if "${race_prefix[@]}" "$compiler" promote "$tmp/ledger-race-app.zag" --to explicit \
     --output "$tmp/atomic-race.zag" \
     --test-command "$bounded_race_command" \
     --no-zagd >"$tmp/atomic-race.log" 2>&1; then
