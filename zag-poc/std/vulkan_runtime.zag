@@ -18,6 +18,7 @@ extern fn munmap(addr:*u8, len:i64) i32 @cabi @borrows_mut;
 extern fn vkCreateInstance(info:i64, allocator:i64, instance:i64) i32 @cabi;
 extern fn vkDestroyInstance(instance:i64, allocator:i64) void @cabi;
 extern fn vkEnumeratePhysicalDevices(instance:i64, count:i64, devices:i64) i32 @cabi;
+extern fn vkGetPhysicalDeviceProperties(physical:i64, props:i64) void @cabi;
 extern fn vkGetPhysicalDeviceQueueFamilyProperties(physical:i64, count:i64, props:i64) void @cabi;
 extern fn vkCreateDevice(physical:i64, info:i64, allocator:i64, device:i64) i32 @cabi;
 extern fn vkDestroyDevice(device:i64, allocator:i64) void @cabi;
@@ -68,6 +69,13 @@ struct ZagVulkanCompatContext {
     command_pool:i64,
     available:bool,
     error_code:i32,
+    max_groups_x:u32,
+    max_groups_y:u32,
+    max_groups_z:u32,
+    max_storage_bytes:u32,
+    vendor_id:u32,
+    device_id:u32,
+    driver_version:u32,
 }
 
 // A record whose slots are exactly the x86-64 Vulkan ABI slots.  The low and
@@ -86,55 +94,115 @@ struct VkSubmitInfo { s_type:i64, p_next:i64, wait_count:i64, wait_sems:i64, wai
 fn vk_pack2(low:i64, high:i64) i64 { return low + high * 4294967296; }
 fn vk_ok(rc:i32) bool { return rc == 0; }
 
+// The Vulkan 1.0 64-bit little-endian ABI (not Zag native u32 stride).
+// VkPhysicalDeviceProperties.limits starts at 296 (8-byte aligned).
+// VkPhysicalDeviceLimits.maxStorageBufferRange is at +28; the workgroup
+// counts at +220, +224, +228. A page holds the entire Vulkan 1.0 record.
+// https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceProperties.html
+// https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceLimits.html
+fn vk_read_u32(p:*u8, off:i32) u32 {
+    return (p[off] as u32) | ((p[off+1] as u32)<<8) | ((p[off+2] as u32)<<16) | ((p[off+3] as u32)<<24);
+}
+
+fn vk_load_caps(ctx:*ZagVulkanCompatContext, physical:i64) bool {
+    unsafe {
+        let props:*u8=mmap(null as *u8,4096,3,34,-1,0);
+        if ((props as i64)==-1) { return false; }
+        vkGetPhysicalDeviceProperties(physical,props as i64);
+        ctx.driver_version=vk_read_u32(props,4);
+        ctx.vendor_id=vk_read_u32(props,8);
+        ctx.device_id=vk_read_u32(props,12);
+        ctx.max_storage_bytes=vk_read_u32(props,324);
+        ctx.max_groups_x=vk_read_u32(props,516);
+        ctx.max_groups_y=vk_read_u32(props,520);
+        ctx.max_groups_z=vk_read_u32(props,524);
+        munmap(props,4096);
+        return ctx.max_groups_x>=65535 && ctx.max_groups_y>=65535 && ctx.max_groups_z>=65535 && ctx.max_storage_bytes>=134217728;
+    }
+}
+
+fn vk_compute_queue(physical:i64) i32 {
+    unsafe {
+        let count:u32=0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physical,(&count) as i64,0);
+        if (count==0 || count>4096) { return -1; }
+        let bytes:i64=(count as i64)*24;
+        let mem:*u8=mmap(null as *u8,bytes,3,34,-1,0);
+        if ((mem as i64)==-1) { return -1; }
+        vkGetPhysicalDeviceQueueFamilyProperties(physical,(&count) as i64,mem as i64);
+        let result:i32=-1;
+        let i:u32=0;
+        while (i<count && (i as i64)*24<bytes) {
+            let off:i32=(i as i32)*24;
+            if ((vk_read_u32(mem,off)&2)!=0 && vk_read_u32(mem,off+4)!=0) { result=i as i32; break; }
+            i=i+1;
+        }
+        munmap(mem,bytes);
+        return result;
+    }
+}
+
+fn vk_try_device(ctx:*ZagVulkanCompatContext, physical:i64) bool {
+    if (!vk_load_caps(ctx,physical)) { return false; }
+    let qi:i32=vk_compute_queue(physical);
+    if (qi<0) { return false; }
+    let qf:u32=qi as u32;
+    unsafe {
+        let priority:i32=1065353216;
+        let qci:VkQueueInfo=VkQueueInfo{.s_type=2,.p_next=0,.flags_family=vk_pack2(0,qf as i64),.queue_count=1,.priorities=(&priority) as i64};
+        let dci:VkDeviceInfo=VkDeviceInfo{.s_type=3,.p_next=0,.flags_count=vk_pack2(0,1),.queues=(&qci) as i64,.layer_count=0,.layers=0,.ext_count=0,.exts=0,.features=0};
+        let device:i64=0;
+        let rc:i32=vkCreateDevice(physical,(&dci) as i64,0,(&device) as i64);
+        if (!vk_ok(rc)) { return false; }
+        let queue:i64=0;
+        vkGetDeviceQueue(device,qf,0,(&queue) as i64);
+        let cpci:VkCommandPoolInfo=VkCommandPoolInfo{.s_type=39,.p_next=0,.flags_family=vk_pack2(0,qf as i64)};
+        let pool:i64=0;
+        let rc_pool:i32=vkCreateCommandPool(device,(&cpci) as i64,0,(&pool) as i64);
+        if (!vk_ok(rc_pool)) { vkDestroyDevice(device,0); return false; }
+        ctx.physical=physical; ctx.device=device; ctx.queue=queue; ctx.queue_family=qf; ctx.command_pool=pool;
+        ctx.available=true;
+        return true;
+    }
+}
+
 fn zag_vulkan_compat_open() ZagVulkanCompatContext @compatLoad {
-    let ctx:ZagVulkanCompatContext=ZagVulkanCompatContext{.instance=0,.physical=0,.device=0,.queue=0,.queue_family=0,.command_pool=0,.available=false,.error_code=0};
+    let ctx:ZagVulkanCompatContext=ZagVulkanCompatContext{.instance=0,.physical=0,.device=0,.queue=0,.queue_family=0,.command_pool=0,.available=false,.error_code=0,.max_groups_x=0,.max_groups_y=0,.max_groups_z=0,.max_storage_bytes=0,.vendor_id=0,.device_id=0,.driver_version=0};
     unsafe {
         let ici:VkInstanceInfo=VkInstanceInfo{.s_type=1,.p_next=0,.flags=0,.app=0,.layer_count=0,.layers=0,.ext_count=0,.exts=0};
         let rc:i32=vkCreateInstance((&ici) as i64,0,(&ctx.instance) as i64);
         if (!vk_ok(rc)) { ctx.error_code=rc; return ctx; }
         let count:u32=0;
         let rc_count:i32=vkEnumeratePhysicalDevices(ctx.instance,(&count) as i64,0);
-        if (!vk_ok(rc_count)||count==0) { vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=-100; return ctx; }
-        // The output below has room for exactly one handle. A multi-device
-        // driver may return VK_INCOMPLETE and the first available device.
-        count=1;
-        let physical:i64=0;
-        let rc_devices:i32=vkEnumeratePhysicalDevices(ctx.instance,(&count) as i64,(&physical) as i64);
-        if ((!vk_ok(rc_devices) && rc_devices!=5) || count!=1 || physical==0) { vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=-101; return ctx; }
-        ctx.physical=physical;
-        let qcount:u32=0;
-        vkGetPhysicalDeviceQueueFamilyProperties(physical,(&qcount) as i64,0);
-        if (qcount==0) { vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=-102; return ctx; }
-        let qmem:*u8=mmap(null as *u8,(qcount as i64)*24,3,34,-1,0);
-        if ((qmem as i64)==-1) { vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=-103; return ctx; }
-        let qbytes:i64=(qcount as i64)*24;
-        vkGetPhysicalDeviceQueueFamilyProperties(physical,(&qcount) as i64,qmem as i64);
-        let qwords:*i64=qmem as *i64;
-        let qf:u32=qcount;
-        let qi:u32=0;
-        while (qi<qcount) {
-            if ((qwords[(qi as i32)*3] & 2)!=0 && (qwords[(qi as i32)*3] >> 32)!=0) { qf=qi; break; }
-            qi=qi+1;
+        if (!vk_ok(rc_count)||count==0||count>4096) { vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=-100; return ctx; }
+        let bytes:i64=(count as i64)*8;
+        let mem:*u8=mmap(null as *u8,bytes,3,34,-1,0);
+        if ((mem as i64)==-1) { vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=-103; return ctx; }
+        let rc_devices:i32=vkEnumeratePhysicalDevices(ctx.instance,(&count) as i64,mem as i64);
+        if (vk_ok(rc_devices) || rc_devices==5) {
+            let devices:*i64=mem as *i64;
+            let i:u32=0;
+            while (i<count && (i as i64)*8<bytes) {
+                if (devices[i as i32]!=0 && vk_try_device(&ctx,devices[i as i32])) { break; }
+                i=i+1;
+            }
         }
-        ctx.queue_family=qf;
-        munmap(qmem,qbytes);
-        if (qf==qcount) { vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=-102; return ctx; }
-        let priority:i32=1065353216;
-        let qci:VkQueueInfo=VkQueueInfo{.s_type=2,.p_next=0,.flags_family=vk_pack2(0,qf as i64),.queue_count=1,.priorities=(&priority) as i64};
-        let dci:VkDeviceInfo=VkDeviceInfo{.s_type=3,.p_next=0,.flags_count=vk_pack2(0,1),.queues=(&qci) as i64,.layer_count=0,.layers=0,.ext_count=0,.exts=0,.features=0};
-        let device:i64=0;
-        let rc_device:i32=vkCreateDevice(physical,(&dci) as i64,0,(&device) as i64);
-        if (!vk_ok(rc_device)) { vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=rc_device; return ctx; }
-        ctx.device=device;
-        vkGetDeviceQueue(device,qf,0,(&ctx.queue) as i64);
-        let cpci:VkCommandPoolInfo=VkCommandPoolInfo{.s_type=39,.p_next=0,.flags_family=vk_pack2(0,qf as i64)};
-        let pool:i64=0;
-        let rc_pool:i32=vkCreateCommandPool(device,(&cpci) as i64,0,(&pool) as i64);
-        if (!vk_ok(rc_pool)) { vkDestroyDevice(device,0); ctx.device=0; vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=rc_pool; return ctx; }
-        ctx.command_pool=pool;
-        ctx.available=true;
+        munmap(mem,bytes);
+        if (!ctx.available) { vkDestroyInstance(ctx.instance,0); ctx.instance=0; ctx.error_code=-102; }
         return ctx;
     }
+}
+
+fn zag_vulkan_compat_max_elements(ctx:*ZagVulkanCompatContext) u32 {
+    if (!ctx.available) { return 0; }
+    let cap:u32=ctx.max_storage_bytes/4;
+    if (cap>ctx.max_groups_x) { cap=ctx.max_groups_x; }
+    if (cap>1048576) { cap=1048576; }
+    return cap;
+}
+
+fn zag_vulkan_compat_fits(ctx:*ZagVulkanCompatContext, count:u32, x:u32, y:u32, z:u32) bool {
+    return ctx.available && x<=ctx.max_groups_x && y<=ctx.max_groups_y && z<=ctx.max_groups_z && (count as i64)*4<=ctx.max_storage_bytes as i64;
 }
 
 fn zag_vulkan_compat_close(ctx:*ZagVulkanCompatContext) void @compatLoad {
@@ -162,8 +230,8 @@ fn vk_dispatch_cleanup(ctx:*ZagVulkanCompatContext, r:*VkDispatchResources) void
         if (r.pipeline!=0) { vkDestroyPipeline(ctx.device,r.pipeline,0); r.pipeline=0; }
         if (r.pipeline_layout!=0) { vkDestroyPipelineLayout(ctx.device,r.pipeline_layout,0); r.pipeline_layout=0; }
         if (r.set_layout!=0) { vkDestroyDescriptorSetLayout(ctx.device,r.set_layout,0); r.set_layout=0; }
-        if (r.memory!=0) { vkFreeMemory(ctx.device,r.memory,0); r.memory=0; }
         if (r.buffer!=0) { vkDestroyBuffer(ctx.device,r.buffer,0); r.buffer=0; }
+        if (r.memory!=0) { vkFreeMemory(ctx.device,r.memory,0); r.memory=0; }
         if (r.shader!=0) { vkDestroyShaderModule(ctx.device,r.shader,0); r.shader=0; }
     }
 }
@@ -178,7 +246,8 @@ fn zag_vulkan_compat_dispatch(ctx:*ZagVulkanCompatContext, spirv_code:*u8, spirv
         ZagGpuCompatReadback{.output_buffer=output_buffer,.output_count=output_count},
         ZagGpuCompatLaunch{.group_count_x=group_count_x,.group_count_y=group_count_y,.group_count_z=group_count_z,.local_work_size=0,.timeout_ns=timeout_ns});
     if (contract_rc!=0) { return contract_rc; }
-    if (push_constant_size>128 || (push_constant_size>0 && push_constants==null as *u8)) { return -203; }
+    if (push_constant_size!=8 || push_constants==null as *u8) { return -203; }
+    if (!zag_vulkan_compat_fits(ctx,output_count,group_count_x,group_count_y,group_count_z)) { return -206; }
     let r:VkDispatchResources=VkDispatchResources{.shader=0,.buffer=0,.memory=0,.set_layout=0,.pipeline_layout=0,.pipeline=0,.descriptor_pool=0,.descriptor_set=0,.command=0,.fence=0};
     defer vk_dispatch_cleanup(ctx,&r);
     unsafe {

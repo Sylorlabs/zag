@@ -92,3 +92,23 @@ exits 0. Failures print their zero-based check index and exit 1.
 `REQUIRE_VULKAN=1 bash run_dispatch.sh` additionally requires two successful dispatches through the installed Vulkan implementation, with exact readback for 17 and 1,024 elements. Failure to open a device, a dispatch error, timeout, wrong result or overwritten guard fails that gate. The runner imposes a 15-second process deadline on each invocation. The CI driver is Mesa lavapipe, which runs on the CPU and exercises the Vulkan API. Physical GPU speed and reliability remain unmeasured.
 
 Each process owns one adapter session and embeds one reviewed shader. The three identity values are meaningful only inside that session. Nothing is persisted. This is a forced eligibility test with test costs, so it cannot predict which device would win a real benchmark. The counted cap covers shader payload only. The host uses an additional 840 bytes plus eight bytes per result and guard for staging. Driver and pipeline allocations are separate.
+
+### Runtime capability qualification
+
+The Vulkan adapter enumerates up to 4096 exposed physical devices and queue
+families, tries each suitable compute device until creation succeeds, and
+reads the selected driver's Vulkan 1.0 launch and storage limits. The
+one-dimensional fill offer uses the smaller of the reported X workgroup limit,
+storage capacity in words, and the profile cap. The runtime rejects dispatches
+above the selected device's per-axis and buffer limits before touching a
+pipeline. The two-word push-constant ABI requires exactly eight bytes.
+The qualification binary tries the same embedded portable shader with and
+without an ICD, checks readback and its canary, and has CPU fallback on a
+dispatch error. It requires successful Vulkan execution on the driver-present
+test rather than counting a CPU fallback as a GPU pass.
+
+This is still a bounded compatibility adapter. Device selection means the
+first suitable device; it does not establish which GPU is fastest. The test
+costs are synthetic, the identity token is scoped to one open session, and
+there is no hardware-specific JIT, daemon, per-vendor executable or persistent
+profile file. A portable shader is specialized by the installed driver.
