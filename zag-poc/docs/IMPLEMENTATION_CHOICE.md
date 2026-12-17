@@ -27,3 +27,37 @@ A person or an agent should be able to give Zag a short, precise description of 
 If concise code obscures a resource or failure, expose the choice before promotion. If verification or specialization costs more than the useful work it saves, retain the baseline. If a smaller package cannot preserve required behavior, report the unsupported capability explicitly. If experts consistently win a fair comparison, collect the missing facts and search rules rather than weakening the test.
 
 See [Script boundaries](ZAG_ZAGSCRIPT_BOUNDARY.md), [optimizer scope](ZAGSCRIPT_1_0_SCOPE.md), [planner](ZAGD_ARCHITECTURE.md), [GPU boundary](GPU_COMPILER_DRIVER_BOUNDARY.md) and [support](SUPPORT.md). This proposal changes no release claims.
+
+## Research decisions after the first run
+
+[Run the experiments](../experiments/choice/README.md) for the implementation, minimum-cost argument and observed limitations. The Boolean example supports a concrete compiler design. A function body alone does not describe its optimization opportunities. The consumers carry information about which answers can affect the program.
+
+### What to implement next in the compiler
+
+Start in an explicitly requested advice mode. Lower one pure, total, single-result bitwise region with at most three independent Boolean inputs per bit lane. Treat unknown calls, exported results, escapes, aliasing, volatile access, exceptions, cross-lane operations and unmodeled effects as observation boundaries. A flag promising purity alone cannot rule out a trap. Require a checked argument for every relaxed row. Accept full preservation when there is no such argument.
+
+1. Evaluate the existing region on all eight rows. Propagate its forced-zero and forced-one alternatives through the supported uses in lockstep. Use only proven reachability constraints. Union the differences seen at the boundary.
+2. Query the offline catalog with the required output bits and observation mask. Charge the original graph only for nodes actually removed. A shared node that survives elsewhere saves nothing. Rebuild the selected graph in typed IR and independently replay the observation certificate before offering it.
+3. Give the agent the original source span, assumption dependencies, procedure version, full reference table, observed rows, chosen recipe, required target features, objective, baseline cost and residual uncertainties. Changing a caller invalidates its mask. A change to driver cost does not invalidate the Boolean identity.
+4. When the region has multiple outputs, search them together or freeze all other outputs while proving one substitution at a time. Two changes independently invisible in the original context can become visible together. If the observer is a AND b and both originally equal zero, either alone may become one. Changing both is wrong. Recompute after each accepted change.
+5. Compare end-to-end code from the ordinary CLI on unseen workloads. Gate-count optimality is an explanation. Actual backend choice needs a target model, register pressure, emitted-code validation and timing. Lowering must remain optional until its behavior is checked through native execution.
+
+### Fast path and resource policy
+
+Precompute the small table when building the toolchain. Cache semantics independently from rankings. For a three-input contract the complete result table needs only eight bits and so does the mask. Canonicalize required bits by clearing unobserved rows. There are only 6,561 distinct queries. A direct array with one byte per answer would take 6,561 bytes plus recipes. Benchmark this against scanning 256 recipes before adding complexity to the compiler. Embed only selected code in the application.
+
+For larger regions, use a lower bound L and a feasible cost U in the same units. Equality proves optimality only for the search domain and cost model. For positive L, (U−L)/L bounds the relative gap. With L=0 report an absolute gap. If a solver stops early, report the incumbent and bound separately. Prune a branch only with an admissible bound, never a noisy hardware estimate. Keep latency and byte-size alternatives when neither dominates. A cost estimate may order the search. It cannot authorize an incorrect implementation.
+
+A program with repeated work can afford specialization if the time saved exceeds the full setup cost. For baseline cost b, specialized cost s including per-use transfers, and additional setup K ≥ 0, a strict win needs N(b−s)>K. With b>s the earliest winning integer count is floor(K/(b−s))+1. If b≤s it cannot win on time for nonnegative K. Use conservative estimates when frequency is uncertain. Respect a storage cap across the entire application, including metadata, temporary files and replacements. The two-candidate experiment covers a single choice only. A production cache must reserve space transactionally and allow a zero-byte persistent policy.
+
+Ship portable semantics and required capability declarations once. Build a legal baseline on each supported host. Keep a small adapter for process startup, memory, I/O, windowing and device submission. A portable computation cannot create a missing OS service. Treat driver caches as local and disposable. Revalidate compatibility and rebuild after identity changes. Keep native ISA paths optional. Test on real hardware before making claims about superiority to a vendor stack.
+
+### Measurements that decide whether this ships
+
+The ordinary CLI edit test found slower cache hits. Profile the full path before adding another cache. Check the same valid and invalid edits with and without reuse, including caller-only edits that revoke permissions. Check byte-identical clean builds where required. Keep a foreground budget, explicit deep mode, full diagnostics and a reproducible pinned build. A release must work with an empty cache.
+
+Use the unmodified CAD workload alongside streaming aggregation, branch-heavy search, UTF-8 parsing, real-time audio blocks and an independent research workflow that learns a rule from examples and validates it on withheld data. Record outputs and refusal cases first. Separate equal algorithms, idiomatic implementations and best tuned versions. Publish the exact tools, options, source hashes, memory peaks and build costs. Randomize paired execution order and reserve holdouts before tuning. Report losses, confidence intervals and the fastest correct external control. For agent trials, hold model, context, attempts and task fixed. Measure time to the first independently correct patch, token use, regressions and unnecessary code.
+
+### Release responsibility
+
+Before merging a release, identify a versioned scope and freeze the candidate. Reconcile stacked, duplicated, unrelated and conflicting changes by content. Test the candidate on the exact merge result with a reproducible bootstrap, negative tests, Script gates, native platform evidence and real applications. Preserve a rollback point. Verify every branch against the final remote tip and check dependencies, open work, protection and automation references before pruning. A clean branch list is not a release criterion.
