@@ -174,10 +174,7 @@ done
 touch "$tmp/project/.zagd.stop"
 wait "$daemon_pid"
 daemon_pid=
-grep -q '^state=stopped
-
-echo "Zag Script/zagd deterministic fuzz smoke: pass"
- "$tmp/project/.zagd.status"
+grep -q '^state=stopped$' "$tmp/project/.zagd.status"
 grep -Fxq "root_source=$expected" "$snapshot"
 
 echo "Zag Script/zagd deterministic fuzz smoke: pass"
