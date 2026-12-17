@@ -112,3 +112,23 @@ first suitable device; it does not establish which GPU is fastest. The test
 costs are synthetic, the identity token is scoped to one open session, and
 there is no hardware-specific JIT, daemon, per-vendor executable or persistent
 profile file. A portable shader is specialized by the installed driver.
+
+### No mandatory Vulkan library
+
+The Linux adapter now loads the optional Vulkan loader by name at session
+open, resolves the complete bounded symbol set and releases it at close.
+It retains 704 logical bytes of function carriers while a session is open
+(one page of virtual mapping), plus the driver's own session resources.
+The binary links to the system dynamic loader and libc, not Vulkan.
+Missing library or missing symbols fail closed and leave the CPU route.
+The runner checks the ELF dependency list and deliberately requests a
+nonexistent Vulkan library even on a host with an installed driver.
+The same SPIR-V image and CPU implementation are retained. No persistent
+daemon, per-vendor binary or profiling file is introduced.
+
+The pointer calls use the native scalar zero-environment function-carrier ABI.
+Vulkan C i32 results are explicitly sign-normalized from the low return word.
+Local external ABI mock tests checked the multi-device route, the eight-argument
+descriptor binding call, a negative C return value and missing-symbol cleanup.
+They are not evidence of GPU execution; the hosted Mesa dispatch test is
+still required.

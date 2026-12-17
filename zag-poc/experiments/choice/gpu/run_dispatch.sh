@@ -13,8 +13,10 @@ flags=(--no-zagd --no-zagd-profile --no-foreground-cache)
 "$compiler" fill.zag --target vulkan-compat "${flags[@]}" -o vulkan.spv
 grep '  vulkan.spv$' "$here/fixtures.sha256" | sha256sum -c -
 printf 'name = "dispatch"\nversion = "0.1.0"\nedition = "2027"\n' > zag.mod
-"$compiler" dispatch.zag --analyze-strict --dynamic --needed libvulkan.so.1 --needed libc.so.6 "${flags[@]}" -o dispatch
+"$compiler" dispatch.zag --analyze-strict --dynamic --needed libdl.so.2 --needed libc.so.6 "${flags[@]}" -o dispatch
 rm vulkan.spv
+# CPU fallback must remain loadable if Vulkan is not installed.
+if readelf -d dispatch | grep -q "NEEDED.*libvulkan"; then echo "Unexpected mandatory GPU dependency" >&2; exit 1; fi
 # Deliberately disable all ICDs before checking the same binary with a driver.
 VK_DRIVER_FILES="$tmp/missing.json" VK_ICD_FILENAMES="$tmp/missing.json" timeout 15 ./dispatch > absent
 cat absent
