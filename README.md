@@ -1,57 +1,23 @@
 # Zag
 
-**Zag is a systems language in the lineage of Zig, except the Zen of Zig stops being a convention you promise and becomes a property the compiler proves.**
+Zag is a self-hosted systems language with native code generation and compiler-checked restrictions on what a function can do. The primary experimental target is Linux x86-64. See the [support contract](zag-poc/docs/SUPPORT.md) for precise limits.
 
-In Zig, when someone annotates a function `// no allocations`, you trust them. In Zag, `@realtime` is a *compiler-verified capability*. The compiler walks the call graph and either proves that no allocation, lock, or IO can reach your audio thread, or rejects the affected annotated functions with source diagnostics. Every rejected effect is accompanied by its complete rendered path from the constrained function to the source operation, including higher-order callback and closure bindings and imported source identity.
+## What the compiler checks
 
-That's the single idea that justifies this language's existence. Everything else (the heterogeneous numeric types, GPU frontend emission, the bignum overflow safety) is the same idea applied further.
+Mark an audio callback `@realtime` and the compiler checks reachable code for tracked allocation, locking and I/O effects. A failure comes with a path to the offending operation, including supported callbacks and closures. The check does not establish a worst-case execution time.
 
----
-
-## What makes it Zag, not Zig
-
-Zig's philosophy is "no hidden allocations, no hidden control flow." It enforces this by convention and code review. Zag enforces it by proof.
-
-| | Zig | Zag |
-|---|---|---|
-| "No allocations here" | A comment you write | `@realtime`, compiler proven |
-| "This can't panic" | `catch unreachable`, crashes in release | `@total`, compiler proves it |
-| "This is pure math" | Convention | `@pure`, effect system enforced |
-| Integer overflow | Wraps (undefined) or traps | `sat_i16` never wraps, `u_any` never overflows |
-| 11-bit ADC value | `u16` + manual `& 0x7FF` everywhere | `u11`, compiler inserts the mask |
-| Audio DSP sample | `i16` that silently wraps on spike | `sat_i16`, clamps to ±32767, proven |
-| GPU kernel correctness | No guarantee | Bounded Vulkan/OpenGL/OpenCL compat fill dispatch/readback is verified locally; arbitrary-kernel/general GPU certification is not established |
-| Integer types | `u8`, `u16`, `u32`, `u64`, `i8`… | All of those **plus** any width from `u1` to `u127` |
-
-### The three tiers Zig never touches
-
-**Tier 1: proven capabilities.** The compiler is not a linter. It does not warn. It either proves the claim or the program does not compile. The proof is a call-graph reachability analysis over an effect lattice (`Alloc`, `Lock`, `IO`, `Panic`). On the supported `./znc` path this covers call-graph effects today. Deeper `@total` arithmetic proofs are gated separately and must be checked with the native total gate; they are not a blanket claim that every arithmetic precondition is solved.
-
-```
+```text
 ✗ VIOLATION  renderBad @realtime
   renderBad → processBlock → fancyOp → zalloc()   [introduces Alloc]
 ```
 
-Not a warning: a failed capability proof stops the build. The diagnostic prints
-one complete call-path witness for every forbidden effect that was reached.
+Restrictions such as `@noalloc` and `@pure` use the same call graph. Arithmetic preconditions for `@total` have separate verification gates. For examples of numerical representations, see [the numeric type system](#the-numeric-type-system).
 
-**Tier 2: the full numeric spectrum.** Zig has the standard integer widths and IEEE floats. The physical world has 11-bit ADCs, saturating 16-bit DSP, Q8.8 fixed-point filters, 128-bit residue arithmetic, and 8-bit microscaling floats. Zag makes all of these first-class on the native backend:
+For GPU execution, consult the [compiler and driver boundary](zag-poc/docs/GPU_COMPILER_DRIVER_BOUNDARY.md). It distinguishes emitted code, virtual-machine checks and physical readback on specific devices.
 
-```zag
-let adc:    u11       = readSensor();    // 0..2047; mask emitted by compiler, 1 ANDI on RISC-V
-let sample: sat_i16   = audioIn();      // clamps to ±32767; never wraps; no Panic effect
-let coeff:  fixed_8_8 = 32;            // Q8.8 (0.125); mul does (a*b)>>8 in int32; exact
-let budget: u_any     = items * price; // can't overflow; grows as needed; Alloc effect tracked
-let poly:   rns_3     = coefficient;   // parallel mod-arithmetic over 3 coprime channels
-```
+## Research in progress
 
-**Tier 3: GPU compat execution.** Vulkan, OpenGL, and OpenCL compatibility
-targets now have bounded C and pure-Zag runtime gates with checked readback on
-the local AMD RX 5700 XT. MLIR remains a development frontend and is not the
-runtime path; CUDA and Metal remain explicit artifact-only, fail-closed
-targets here.
-GPU MLIR output is not a GPU executable or dispatch runtime; GPU MLIR is not
-physical GPU execution.
+[Implementation choices](zag-poc/docs/IMPLEMENTATION_CHOICE.md) describes how a programmer could delegate individual decisions while retaining control of behavior and resource limits. The [standalone experiments](zag-poc/experiments/choice/README.md) include exact synthesis of three-input logic, a sliding-sum substitution, device selection and ordinary CLI edit measurements. They do not change compiler defaults.
 
 ---
 
@@ -225,7 +191,7 @@ fn processBlock(buf: []f32, op: fn(f32) f32 @realtime) void @realtime {
 
 ### The numeric type system
 
-Zag starts where Zig ends and keeps going across the full spectrum of real silicon.
+Zag includes integer, fixed-point and specialized numerical representations.
 
 #### Standard integers
 `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `usize`, same idea as Zig.
