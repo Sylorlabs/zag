@@ -135,6 +135,17 @@ sleep 0.20
 printf 'script;\nsay("final-stable-authority")\n' > "$tmp/project/.app.zag.authority"
 mv "$tmp/project/.app.zag.authority" "$tmp/project/app.zag"
 
+# Check the final source identity, not whichever event last published status.
+# A semantic-ready notification may legitimately follow the root-source event.
+# Independently compute both scalar rolling hashes and the exact byte count.
+# The scalar products stay below 2^53, so POSIX awk arithmetic is exact.
+expected=$(LC_ALL=C od -An -v -tu1 "$tmp/project/app.zag" |
+    awk 'BEGIN { a=216613626; b=131542391; n=0 }
+         { for (i=1;i<=NF;i++) { a=(a*257+$i+1)%1000000007;
+           b=(b*263+$i+1)%1000000009; n++ } }
+         END { printf "%d\t%d\t%d", a,b,n }')
+expected_first=$(printf '%s\n' "$expected" | cut -f1)
+snapshot="$tmp/project/.zag-cache/zagd/snapshot.record"
 deadline=$((SECONDS + 15))
 while :; do
     kill -0 "$daemon_pid" 2>/dev/null || {
@@ -144,7 +155,12 @@ while :; do
     }
     if [ -f "$tmp/project/.zagd.status" ] &&
        grep -q '^state=idle$' "$tmp/project/.zagd.status" &&
-       grep -q 'last_file=.*/app.zag$' "$tmp/project/.zagd.status"; then
+       grep -Fxq "snapshot_root_source_first=$expected_first" "$tmp/project/.zagd.status" &&
+       grep -Fxq 'semantic_validation=validated' "$tmp/project/.zagd.status" &&
+       grep -Fxq 'snapshot_semantic_graph_complete=1' "$tmp/project/.zagd.status" &&
+       [ -f "$snapshot" ] &&
+       grep -Fxq 'root_module=app.zag' "$snapshot" &&
+       grep -Fxq "root_source=$expected" "$snapshot"; then
         break
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
@@ -158,6 +174,10 @@ done
 touch "$tmp/project/.zagd.stop"
 wait "$daemon_pid"
 daemon_pid=
-grep -q '^state=stopped$' "$tmp/project/.zagd.status"
+grep -q '^state=stopped
+
+echo "Zag Script/zagd deterministic fuzz smoke: pass"
+ "$tmp/project/.zagd.status"
+grep -Fxq "root_source=$expected" "$snapshot"
 
 echo "Zag Script/zagd deterministic fuzz smoke: pass"
