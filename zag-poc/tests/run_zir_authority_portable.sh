@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
     --no-zagd --no-analyze --no-foreground-cache >/dev/null
 "$tmp/zir-authority"
 
-grep -q 'lower_zir_program_mode_cpu(zir_authority' selfhost/native/znc.zag
+test "$(grep -Fc 'lower_zir_program_mode_cpu_affine(zir_authority,' selfhost/native/znc.zag)" -eq 2
 grep -q 'lower_zir_program_mode_cpu(hot_zir_authority' selfhost/native/znc.zag
 direct_lower_calls=$(sed 's,//.*,,' selfhost/native/znc.zag | \
     grep -En '(^|[^[:alnum:]_])lower_program([_[:alnum:]]*)?[[:space:]]*\(' || true)
