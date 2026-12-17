@@ -231,14 +231,25 @@ else
     grep -q 'v2 @cabi imports require --dynamic' "$WORK/v2-cabi/nodynamic.log" && ok "v2 @cabi rejects without dynamic mode" || bad "missing dynamic-mode diagnostic"
 fi
 
-# `--emit-obj` has a real i686 ET_REL path, but it is not evidence for the
-# native x86-64 v2 C ABI.  A v2 @cabi declaration must fail before that target
-# can emit an apparently-C-compatible object.
-printf 'extern fn getpid() i64 @cabi; fn main() i32 { return 0; }\n' >"$WORK/v2-cabi/main.zag"
-if (cd "$WORK/v2-cabi" && "$ZNC_BIN" main.zag --target i686 --emit-obj --no-zagd --no-analyze -o foreign.o) >"$WORK/v2-cabi/i686.log" 2>&1 || [ -e "$WORK/v2-cabi/foreign.o" ]; then
-    bad "v2 @cabi emitted non-native object"
+# An i686 object is a separate ELF32 contract. Require an actual external
+# call, a relocation to the right symbol and rejection of a call outside an unsafe block.
+printf 'extern fn getpid() i32 @cabi; fn main() i32 { unsafe { return getpid(); } }\n' >"$WORK/v2-cabi/main.zag"
+if (cd "$WORK/v2-cabi" && "$ZNC_BIN" main.zag --target i686 --emit-obj --no-zagd --no-analyze -o foreign.o &&
+    readelf -h -r foreign.o >foreign.txt &&
+    grep -q 'Class:.*ELF32' foreign.txt &&
+    grep -q 'Type:.*REL ' foreign.txt &&
+    grep -q 'Machine:.*Intel 80386' foreign.txt &&
+    grep -q 'R_386_PC32.*getpid' foreign.txt) >"$WORK/v2-cabi/i686.log" 2>&1; then
+    ok "v2 i686 emits ELF32 getpid call relocation"
 else
-    grep -q 'supported only for native x86-64 --dynamic' "$WORK/v2-cabi/i686.log" && ok "v2 @cabi rejects non-native object target" || bad "missing non-native ABI diagnostic"
+    cat "$WORK/v2-cabi/i686.log"
+    bad "v2 i686 object lacks the expected ABI relocation"
+fi
+printf 'extern fn getpid() i32 @cabi; fn main() i32 { return getpid(); }\n' >"$WORK/v2-cabi/main.zag"
+if (cd "$WORK/v2-cabi" && "$ZNC_BIN" main.zag --target i686 --emit-obj --no-zagd --no-analyze -o rejected.o) >"$WORK/v2-cabi/unsafe.log" 2>&1 || [ -e "$WORK/v2-cabi/rejected.o" ]; then
+    bad "i686 emitted an unchecked @cabi call"
+else
+    grep -q 'call to @cabi function requires unsafe' "$WORK/v2-cabi/unsafe.log" && ok "i686 rejects unchecked @cabi call" || bad "missing unsafe-call diagnostic"
 fi
 
 # x86-64 `--emit-obj` is deliberately narrower than the general executable

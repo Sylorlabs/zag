@@ -34,11 +34,11 @@ grep -q '^module {' "$tmp/native"
 grep -q 'func.func' "$tmp/native"
 grep -q '^// schema=zag-ir-v1 transform=zag-transform-v1' "$tmp/native"
 grep -q '^// native-target=linux-x86_64 cpu=' "$tmp/native"
-grep -q ' lowering=\(zir-direct\|verified-ast-bridge\) ir-verifier=def-before-use-v1 artifact_ir_consumed=[01]$' \
+grep -Eq ' lowering=(zir-direct|verified-ast-bridge refusal=[^ ]+) ir-verifier=def-before-use-v1 artifact_ir_consumed=[01]$' \
     "$tmp/native"
 grep -Eq '^// semantic-transform-status=(verified_no_transform|verified_raw_ast_bridge_incomplete) rule=none checker=not-run transform_count=0 artifact_transform_consumed=0$' \
     "$tmp/native"
-native_route=$(sed -n 's/^\/\/ native-target=.* lowering=\([^ ]*\) ir-verifier=.*/\1/p' "$tmp/native")
+native_route=$(sed -n 's/^\/\/ native-target=.* lowering=\([^ ]*\) .*ir-verifier=.*/\1/p' "$tmp/native")
 native_status=$(sed -n 's/^\/\/ semantic-transform-status=\([^ ]*\).*/\1/p' "$tmp/native")
 native_ir_consumed=$(sed -n 's/^\/\/ native-target=.* artifact_ir_consumed=\([01]\)$/\1/p' "$tmp/native")
 case "$native_route:$native_status" in
@@ -192,10 +192,11 @@ test ! -e "$sidecar_link_target"
 cat >"$tmp/race-output.sh" <<'SH'
 #!/usr/bin/env sh
 final=$1
+set -C
 while :; do
     for staged in "$final".tmp.*; do
         if [ -e "$staged" ]; then
-            (set -C; printf foreign-pre-parity >"$final") 2>/dev/null || true
+            printf foreign-pre-parity >"$final" || exit 1
             exit 0
         fi
     done
@@ -273,10 +274,11 @@ printf 'foreign-sidecar' | cmp -s - "$tmp/foreign.zag.zsledger"
 cat >"$tmp/race-sidecar.sh" <<'SH'
 #!/usr/bin/env sh
 final=$1
+set -C
 while :; do
     for staged in "$final".tmp.*; do
         if [ -e "$staged" ]; then
-            (set -C; printf atomic-race >"$final") 2>/dev/null || true
+            printf atomic-race >"$final" || exit 1
             exit 0
         fi
     done

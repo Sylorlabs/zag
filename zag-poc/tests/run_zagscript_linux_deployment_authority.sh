@@ -70,7 +70,7 @@ if [[ -f "$validated" && -x "$fixed" && -x "$fixed_prev" ]] &&
 else
   linux_cmd=$(cat <<'EOS'
 set -euo pipefail
-cache="/work/__CACHE__"
+cache="$PWD/__CACHE__"
 seed="$cache/znc-input"
 mkdir -p "$cache/empty-path" "$cache/poison"
 for tool in cc gcc clang as ld; do printf '#!/bin/sh\nexit 97\n' >"$cache/poison/$tool"; chmod +x "$cache/poison/$tool"; done
@@ -115,7 +115,7 @@ fi
 # Re-run cheap executable/static/no-child checks even when reusing cached proof.
 linux_check=$(cat <<'EOS'
 set -euo pipefail
-cache="/work/__CACHE__"
+cache="$PWD/__CACHE__"
 fixed="$cache/znc-fixed"
 prev="$cache/znc-fixed-prev"
 cmp -s "$prev" "$fixed"

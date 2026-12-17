@@ -48,8 +48,14 @@ printf 'script;\nlet first:[]u8=read_file("sparse-over-limit.bin");\nlet second:
 printf 'script;\nlet data:[]u8=read_file("does-not-exist");\nif(data.len>=0){return 1;}\nif(script_alloc_used()!=0){return 2;}\nreturn 0;\n' >"$tmp_dir/read_missing.zag"
 (cd "$tmp_dir" && "$znc_bin" read_missing.zag -o read_missing --no-zagd >/dev/null && ./read_missing)
 
-printf 'script;\nlet result=process_run_timeout("printf bounded",1000,1048400);\nif(process_result_state(result)!=process_state_exited()){return 1;}\nif(!@strEq(process_result_output(result),"bounded")){return 2;}\nif(script_alloc_used()!=1048520){return 3;}\nreturn 0;\n' >"$tmp_dir/process_ok.zag"
+# Arena charges: pipe pair 8, NUL-terminated command 15, argv 32, envp 8,
+# output limit + terminator, wait status 8, and result payload 32.
+# Verify the exact sum and its slope up to the 1 MiB limit.
+for cap in 1048400 1048416 1048472; do
+expected=$((8 + 15 + 32 + 8 + cap + 1 + 8 + 32))
+printf 'script;\nlet result=process_run_timeout("printf bounded",1000,%s);\nif(process_result_state(result)!=process_state_exited()){return 1;}\nif(!@strEq(process_result_output(result),"bounded")){return 2;}\nif(script_alloc_used()!=%s){return 3;}\nreturn 0;\n' "$cap" "$expected" >"$tmp_dir/process_ok.zag"
 (cd "$tmp_dir" && "$znc_bin" process_ok.zag -o process_ok --no-zagd >/dev/null && ./process_ok)
+done
 
 printf 'script;\nlet result=process_run_timeout("printf blocked",1000,1048576);\nreturn 0;\n' >"$tmp_dir/process_over.zag"
 (cd "$tmp_dir" && "$znc_bin" process_over.zag -o process_over --no-zagd >/dev/null && ./process_over 2>process_over.err && grep -q 'memory limit exceeded by process capture' process_over.err)

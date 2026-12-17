@@ -39,7 +39,7 @@ if [ "$(uname -s):$(uname -m)" = "Linux:x86_64" ] ||
     test "$alloc_status" -eq 0
     test "$explicit_status" -eq 19
     test "$custom_limit_status" -eq 0
-    grep -q 'uncaught Zag Script error code 1' "$tmp_dir/uncaught.err"
+    awk '/^uncaught Zag Script error code:$/ { if (getline > 0 && $0 == "1") found=1 } END { exit !found }' "$tmp_dir/uncaught.err"
     grep -q 'uncaught Zag Script error name: Failure' "$tmp_dir/uncaught.err"
     grep -q 'operation: root script top-level try call `fail`' "$tmp_dir/uncaught.err"
 else
