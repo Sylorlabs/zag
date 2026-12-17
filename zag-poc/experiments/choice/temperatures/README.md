@@ -10,7 +10,7 @@ The program reads the entire file into memory, with a 64,000,000-byte input limi
 
 This is a bounded 1BRC-style exercise. It does not process a billion rows, stream input, use parallel workers or claim benchmark comparability with the original challenge. The hash table uses linear probing and a maximum 50% load. Sorting merges runs in at most 12 passes. One 122-byte scratch buffer accommodates the longest output row without per-field heap allocations. Because the hash operands are nonnegative and the table has 8192 slots, masking with 8191 is equivalent to taking the remainder. Timings include program startup, file reading, aggregation and output, and exclude compilation, data generation and oracle work. Results depend on the host and filesystem.
 
-The native read-file runtime reports open failures but its read loop treats a read error like EOF. Use regular local files for this benchmark. Only Linux x86-64 execution was checked.
+The native read-file runtime reports open and read errors instead of interpreting a partial read as EOF. This benchmark remains intended for regular local files. The comparison was executed on Linux x86-64.
 
 ## Independent language comparison
 
