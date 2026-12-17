@@ -31,3 +31,12 @@ printf 'Negative;-999.9;-999.9;-999.9\nPositive;999.9;999.9;999.9\n' > "$tmp/ove
 "$tmp/temperatures" "$tmp/overflow" > "$tmp/actual"
 cmp "$tmp/overflow_expected" "$tmp/actual"
 printf 'Verified 250,000 rows, 500,002 overflow regression rows, edge cases and malformed inputs.\n'
+# Exercise the maximum name length, table capacity and decimal output width.
+awk 'BEGIN { for(i=4095;i>=0;i--) printf "%0100d;-999.9\n", i }' > "$tmp/capacity"
+awk 'BEGIN { for(i=0;i<4096;i++) printf "%0100d;-999.9;-999.9;-999.9\n", i }' > "$tmp/sorted"
+"$tmp/temperatures" "$tmp/capacity" > "$tmp/actual"
+cmp "$tmp/sorted" "$tmp/actual"
+printf 'extra;0.0\n' >> "$tmp/capacity"
+if "$tmp/temperatures" "$tmp/capacity" > "$tmp/actual" 2>/dev/null; then exit 1; else [[ $? == 2 ]]; fi
+[[ ! -s "$tmp/actual" ]]
+echo 'Verified maximum-width output, 4096 stations and over-capacity rejection.'
