@@ -17,7 +17,7 @@ For GPU execution, consult the [compiler and driver boundary](zag-poc/docs/GPU_C
 
 ## Research in progress
 
-[Implementation choices](zag-poc/docs/IMPLEMENTATION_CHOICE.md) describes how a programmer could delegate individual decisions while retaining control of behavior and resource limits. The [standalone experiments](zag-poc/experiments/choice/README.md) include exact synthesis of three-input logic, a sliding-sum substitution, device selection and ordinary CLI edit measurements. They do not change compiler defaults.
+[Implementation choices](zag-poc/docs/IMPLEMENTATION_CHOICE.md) describes how a programmer could delegate individual decisions while retaining control of behavior and resource limits. The [compiler guide](zag-poc/README.md#foreground-builds-for-agents) shows how to build several snapshots in one foreground process and how to request a verified three-input or four-input bitwise circuit. The [standalone experiments](zag-poc/experiments/choice/README.md) include exact synthesis of three-input logic, a sliding-sum substitution, device selection and ordinary CLI edit measurements. They do not change compiler defaults.
 
 ---
 
