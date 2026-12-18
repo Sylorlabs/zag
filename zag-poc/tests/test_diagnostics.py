@@ -44,4 +44,26 @@ with tempfile.TemporaryDirectory() as tmp:
         if code == "E0002":
             assert record["file"].endswith(name), record
         assert f"error[{code}]" not in machine.stdout + machine.stderr
+    # Exercise the renderer with arbitrary bytes, including all JSON controls,
+    # quotes, backslashes, multibyte UTF-8 and a long message.
+    diag = Path(__file__).resolve().parent.parent / "selfhost" / "diag.zag"
+    fixture = root / "fixture.zag"
+    fixture.write_text(
+        "@import(" + json.dumps(str(diag)) + ")\n"
+        'fn main() i32 { let msg: []u8 = _zag_read_file(_zag_arg(1)); '
+        'diag_emit("ETEST", msg, "file", 1, 2, 3, "", "", ""); return 0; }\n'
+    )
+    subprocess.run(
+        [compiler, str(fixture), "--no-zagd", "--no-analyze", "--no-foreground-cache",
+         "-o", str(root / "fixture")],
+        cwd=root, check=True, capture_output=True, timeout=60,
+    )
+    message = '東京 "quoted" \\ path' + "".join(map(chr, range(32))) + "a" * 8192
+    (root / "message").write_bytes(message.encode())
+    result = subprocess.run(
+        [str(root / "fixture"), str(root / "message")],
+        cwd=root, env=dict(os.environ, ZAG_DIAGNOSTICS="jsonl"),
+        check=True, capture_output=True, timeout=60,
+    )
+    assert json.loads(result.stderr)["message"] == message
     print("PASS structured parser and effect diagnostics, default text and failure status")
