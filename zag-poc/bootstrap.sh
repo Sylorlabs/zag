@@ -172,7 +172,7 @@ fi
 bootstrap_compile() {
     echo "   compiler stage: $* (timeout=${bootstrap_stage_timeout}s)"
     if [ "$bootstrap_cgroup" -eq 1 ]; then
-        zag_start_isolated systemd-run --user --quiet --wait --collect --pipe \
+        zag_start_isolated systemd-run --user --wait --collect --pipe \
             -p Type=exec -p "WorkingDirectory=$PWD" \
             -p "MemoryMax=$bootstrap_memory_limit" \
             -p "MemorySwapMax=$bootstrap_swap_limit" \
@@ -221,6 +221,7 @@ bootstrap_compile() {
         if [ "$timed_out" -eq 1 ]; then
             return 124
         fi
+        echo "bootstrap: compiler stage failed with status $stage_rc" >&2
         return "$stage_rc"
     fi
 }
