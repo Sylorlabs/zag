@@ -1,0 +1,205 @@
+// A short-lived CPU compilation session. The producer keeps the current and
+// previous verified modules immutable and alive through the next call. No AST,
+// instruction or machine-code bytes are deserialized from a project directory.
+@import("ncodegen.zag")
+@import("../zir.zag")
+
+struct CachedRegion {
+    function: ZFunc,
+    start_label: i32,
+    end_label: i32,
+    begin: i32,
+    end: i32,
+}
+
+struct EditSession {
+    regions: ArrayList[CachedRegion],
+    stream: ArrayList[Instr],
+    schema: []u8,
+    transform: []u8,
+    div_label: i32,
+    reused: i32,
+    lowered: i32,
+}
+
+fn session_new() EditSession {
+    return EditSession{ .regions=make[CachedRegion](1), .stream=make[Instr](1),
+        .schema="", .transform="", .div_label=-1, .reused=0, .lowered=0 };
+}
+
+fn session_free(s: *EditSession) void {
+    free[CachedRegion](&s.*.regions);
+    free[Instr](&s.*.stream);
+}
+
+// The direct scalar emitter uses no source locations. Retain the current
+// module's origins. Never use this predicate for proof, diagnostics, source
+// maps, debug output or transformed code.
+fn edit_origin_equal(a:ZOrigin,b:ZOrigin)i32 {
+    return (@strEq(a.module,b.module) && a.complete==b.complete && a.exact==b.exact) as i32;
+}
+
+// The producer allocates %v1, %v2, ... across the whole module. Check one
+// injective translation at every definition and use, including nested blocks.
+fn edit_temp(name:[]u8)i64 {
+    if (name.len<3 || name.len>12 || name[0]!='%' || name[1]!='v' || name[2]=='0') { return 0; }
+    let i:i32=2;
+    let n:i64=0;
+    while (i<name.len) {
+        if (name[i]<'0' || name[i]>'9') { return 0; }
+        n=n*10+(name[i] as i64)-48;
+        i=i+1;
+    }
+    if (n>2147483647) { return 0; }
+    return n;
+}
+
+fn edit_name_equal(a:[]u8,b:[]u8,delta:*i64)bool {
+    let x:i64=edit_temp(a);
+    let y:i64=edit_temp(b);
+    if (x==0 || y==0) { return @strEq(a,b); }
+    if (delta.*==2147483648) { delta.*=y-x; }
+    return delta.*==y-x;
+}
+
+fn edit_value_equal(a:ZVal,b:ZVal,delta:*i64)i32{
+    return (edit_name_equal(a.name,b.name,delta)&&@strEq(a.ty,b.ty)&&@strEq(a.ownership,b.ownership)&&
+        @strEq(a.alias_region,b.alias_region)&&@strEq(a.lifetime,b.lifetime)&&
+        @strEq(a.layout,b.layout)&&edit_origin_equal(a.origin,b.origin)==1) as i32;
+}
+fn edit_op_equal(a:ZOp,b:ZOp,delta:*i64)i32;
+fn edit_block_equal(a:ZBlock,b:ZBlock,delta:*i64)i32{
+    if(a.ops.len!=b.ops.len){return 0;}let i:i32=0;
+    while(i<a.ops.len){if(edit_op_equal(a.ops.data[i],b.ops.data[i],delta)==0){return 0;}i=i+1;}
+    return 1;
+}
+fn edit_region_equal(a:ZRegion,b:ZRegion,delta:*i64)i32{
+    if(a.blocks.len!=b.blocks.len){return 0;}let i:i32=0;
+    while(i<a.blocks.len){if(edit_block_equal(a.blocks.data[i],b.blocks.data[i],delta)==0){return 0;}i=i+1;}
+    return 1;
+}
+fn edit_op_equal(a:ZOp,b:ZOp,delta:*i64)i32{
+    if(!@strEq(a.name,b.name)||a.effects!=b.effects||!@strEq(a.reads,b.reads)||
+       !@strEq(a.writes,b.writes)||edit_origin_equal(a.origin,b.origin)==0||
+       a.results.len!=b.results.len||a.operands.len!=b.operands.len||
+       a.attrs.len!=b.attrs.len||a.regions.len!=b.regions.len){return 0;}
+    let i:i32=0;while(i<a.results.len){if(edit_value_equal(a.results.data[i],b.results.data[i],delta)==0){return 0;}i=i+1;}
+    i=0;while(i<a.operands.len){if(edit_value_equal(a.operands.data[i],b.operands.data[i],delta)==0){return 0;}i=i+1;}
+    i=0;while(i<a.attrs.len){if(zir_attr_equal(a.attrs.data[i],b.attrs.data[i])==0){return 0;}i=i+1;}
+    i=0;while(i<a.regions.len){if(edit_region_equal(a.regions.data[i],b.regions.data[i],delta)==0){return 0;}i=i+1;}
+    return 1;
+}
+fn edit_function_meta_equal(a:ZFunc,b:ZFunc,delta:*i64)i32{
+    if(!@strEq(a.name,b.name)||!@strEq(a.ret,b.ret)||a.effects!=b.effects||
+       edit_origin_equal(a.origin,b.origin)==0||a.coverage_complete!=b.coverage_complete||
+       a.coverage_errors!=b.coverage_errors||a.params.len!=b.params.len){return 0;}
+    let i:i32=0;while(i<a.params.len){if(edit_value_equal(a.params.data[i],b.params.data[i],delta)==0){return 0;}i=i+1;}
+    return 1;
+}
+fn edit_function_equal(a:ZFunc,b:ZFunc)i32{
+    if (zir_function_equal(a,b)==1) { return 1; }
+    // A parameter can share the spelling of a generated temporary.
+    let i:i32=0;
+    while (i<a.params.len) {
+        if (edit_temp(a.params.data[i].name)>0) { return 0; }
+        i=i+1;
+    }
+    let offset:i64=2147483648;
+    let delta:*i64=&offset;
+    return (edit_function_meta_equal(a,b,delta)==1&&edit_block_equal(a.body,b.body,delta)==1) as i32;
+}
+
+// This backend resolves a call using only the ordered name/label, return
+// type and parameter table. A signature edit invalidates the entire table.
+// A callee implementation edit does not change its callers' CALL operands.
+fn session_compatible(s: EditSession, m: ZModule, div_label: i32) bool {
+    if (s.regions.len != m.funcs.len || s.div_label != div_label ||
+        !@strEq(s.schema,m.schema_version) || !@strEq(s.transform,m.transform_version)) { return false; }
+    let i: i32 = 0;
+    while (i < m.funcs.len) {
+        let a: ZFunc = s.regions.data[i].function;
+        let b: ZFunc = m.funcs.data[i];
+        if (!@strEq(a.name,b.name) || !@strEq(a.ret,b.ret) || a.effects != b.effects ||
+            a.params.len != b.params.len) { return false; }
+        let p: i32 = 0;
+        while (p < a.params.len) {
+            let shift:i64=0;
+            if (edit_value_equal(a.params.data[p],b.params.data[p],&shift) != 1) { return false; }
+            p = p + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Returns one for a complete direct scalar program. On rejection the session
+// is cleared, so a caller cannot publish its previous stream as the new build.
+// data must be a fresh empty buffer. The caller borrows stream until next edit.
+fn session_lower(s: *EditSession, ir: ZirAuthority, data: *ArrayList[u8]) i32 {
+    if (data.*.len != 0 || ir.valid != 1 || ir.transform_count != 0 ||
+        zir_native_subset_supported(ir) != 1) {
+        session_free(s);
+        s.* = session_new();
+        return 0;
+    }
+    let m: ZModule = ir.module;
+    let fs: ArrayList[ZirNativeFn] = make[ZirNativeFn](m.funcs.len + 1);
+    let need_div: i32 = 0;
+    let i: i32 = 0;
+    while (i < m.funcs.len) {
+        let f: ZFunc = m.funcs.data[i];
+        push[ZirNativeFn](&fs,ZirNativeFn{ .name=f.name, .lbl=i+1, .ret=f.ret, .params=f.params });
+        if (zir_native_block_has_div(f.body) == 1) { need_div = 1; }
+        i = i + 1;
+    }
+    let out: ArrayList[Instr] = make[Instr](128);
+    push[Instr](&out,i_mov_rr(15,R_RSP()));
+    push[Instr](&out,i_call(zir_native_fn_label(fs,"main")));
+    push[Instr](&out,i_mov_rr(R_RDI(),R_RAX()));
+    push[Instr](&out,i_mov_imm(R_RAX(),60));
+    push[Instr](&out,i_syscall());
+    let next: i32 = m.funcs.len + 1;
+    let div_label: i32 = -1;
+    let div_off: i32 = 0;
+    if (need_div == 1) {
+        div_label = next;
+        next = next + 1;
+        div_off = zir_native_intern_div0(data);
+    }
+    let compatible: bool = session_compatible(s.*,m,div_label);
+    let regions: ArrayList[CachedRegion] = make[CachedRegion](m.funcs.len + 1);
+    let hits: i32 = 0;
+    i = 0;
+    while (i < m.funcs.len) {
+        let f: ZFunc = m.funcs.data[i];
+        let start: i32 = next;
+        let begin: i32 = out.len;
+        if (compatible &&
+            edit_function_equal(s.*.regions.data[i].function,f) == 1) {
+            let old: CachedRegion = s.*.regions.data[i];
+            let j: i32 = old.begin;
+            while (j < old.end) {
+                // Function and division trap labels precede all local labels.
+                let inst: Instr = s.*.stream.data[j];
+                if (inst.lbl >= old.start_label && inst.lbl < old.end_label) {
+                    inst.lbl = start + (inst.lbl - old.start_label);
+                }
+                push[Instr](&out,inst);
+                j = j + 1;
+            }
+            next = start + (old.end_label - old.start_label);
+            hits = hits + 1;
+        } else {
+            zir_native_emit_fn(&out,f,i+1,fs,div_label,&next);
+        }
+        push[CachedRegion](&regions,CachedRegion{ .function=f, .start_label=start,
+            .end_label=next, .begin=begin, .end=out.len });
+        i = i + 1;
+    }
+    if (need_div == 1) { zir_native_emit_div0(&out,div_label,div_off); }
+    free[ZirNativeFn](&fs);
+    session_free(s);
+    s.* = EditSession{ .regions=regions, .stream=out, .schema=m.schema_version,
+        .transform=m.transform_version, .div_label=div_label, .reused=hits, .lowered=m.funcs.len-hits };
+    return 1;
+}

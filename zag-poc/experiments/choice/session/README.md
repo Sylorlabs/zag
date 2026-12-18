@@ -1,39 +1,42 @@
-# Foreground reuse across edits
+# Foreground builds across edits
 
-Run `ZNC=/absolute/path/to/znc bash experiments/choice/session/run.sh` from
-zag-poc on Linux x86-64. This experiment compiles a Zag program that hosts
-the direct scalar backend. It runs a finite sequence of source snapshots in
-one process. There is no daemon, on-disk instruction cache or CLI default
-change. Ordinary separate invocations of znc still use the whole-blob cache.
+Run `znc batch before.zag after.zag` on Linux x86-64. Pass 1 to 32 regular
+.zag root files, each at most 64 KiB. Use trusted projects, since imports and
+frontend allocations are additional and live until the process exits. The
+command accepts no extra flags or external libraries. It writes a new executable
+beside each input with the suffix `.batch`. Existing files and symlinks are
+refused. A failed build stops the sequence. Earlier successes remain on disk.
+
+Each input gets fresh parsing, type and effect checks, analysis and verified IR.
+The command skips daemon startup, advisory publishing and the on-disk machine
+cache. Eligible edition 2026 scalar programs reuse function instructions in
+memory. Other supported inputs take ordinary fresh lowering and clear the
+session. Single-file commands retain their existing behavior.
 
 ## Reuse rule
 
-The unit is one function's unassembled x86 instruction sequence. A fresh
-verified ZIR module is required on every edit. All of the following must match.
+The ordered function names, signatures, effects, schema, transform version
+and division trap allocation must agree. The direct x86 scalar emitter has no
+source maps. It can reuse instructions when source offsets move, retaining the
+current verified module and origins for the next edit. Module identity and
+origin completeness and exactness must still agree. All operations, attributes,
+types, bindings, operands, effects and nested blocks are compared. Generated
+temporary numbers may shift by one constant across the entire function,
+including every definition and every use. Ambiguous parameter spellings
+require exact identity. Proof and diagnostic comparisons remain unchanged.
 
-* The module schema and transform version, ordered declaration list, names,
-  effects, returns and complete parameter records must agree. This binds the
-  numeric labels and signatures used for calls.
-* The division trap label and the next local label at function entry must agree.
-  A change in branch structure can shift the numbering for later functions.
-* The entire function must compare equal under the compiler's structural
-  comparison, including all nested operations, operands, origins and attributes.
-  No hash can approve reuse.
+On a hit the emitter translates only labels in the old function's local range
+to the current range. Entry, call and shared trap targets stay fixed.
+Register assignment, optimization, encoding and ELF layout run again.
+No instruction stream is loaded from disk.
 
-On a hit the emitter copies the prior instruction range and advances the label
-counter to its recorded end. No machine address survives the edit. Startup,
-trap data, register assignment, optimization, encoding and ELF layout run
-again. An unsupported module clears the session. Only the untransformed
-direct scalar path is eligible.
+## Verification
 
-The hosting compiler must keep the previous verified module immutable and
-alive until the next lowering completes, and borrow the resulting instruction
-stream read-only. The session discards the previous instruction and region
-arrays at each transition. The replay harness keeps front-end allocations
-alive for the bounded run (at most 32 inputs, 64 KiB per input). It is a
-differential test for trusted fixtures and does not expose a project compiler.
-
-## Evidence
+Run `ZNC=/absolute/path/to/znc bash tests/run_batch.sh` and
+`ZNC=/absolute/path/to/znc bash experiments/choice/session/run.sh` from zag-poc.
+The first exercises the CLI and the second compares the emitter with fresh
+lowering. Both check final executables. The driver reports reused and lowered
+function counts. These measure work in one phase, not elapsed time.
 
 The script checks every input with the normal compiler, including the wide
 integer case that must decline session reuse. For each accepted input the
