@@ -2122,6 +2122,32 @@ fn ac_lower_addr(out: *ArrayList[AInstr], n: *Node, env: *AEnv, syms: ArrayList[
 
 // ── expressions ──────────────────────────────────────────────────────────────
 
+// Return a literal positive power of two that fits signed i64, or zero.
+// Restrict the fast path to at most 18 decimal digits: ac_parse_i64 wraps
+// oversized literals, and a wrapped magnitude must never justify a rewrite.
+// The right operand must be a bare literal, so skipping its zero guard cannot
+// hide side effects or a dynamically zero divisor.
+fn ac_literal_unsigned_pow2(n: *Node) i64 {
+    switch (n.*) {
+        .ilit => |lit| {
+            let s: []u8 = lit.text;
+            if (s.len == 0) { return 0; }
+            let digits: i32 = 0;
+            let i: i32 = 0;
+            while (i < s.len) {
+                if (s[i] >= '0' && s[i] <= '9') { digits = digits + 1; }
+                else { return 0; }
+                i = i + 1;
+            }
+            if (digits == 0 || digits > 18) { return 0; }
+            let v: i64 = ac_parse_i64(s);
+            if (v > 0 && (v & (v - 1)) == 0) { return v; }
+        }
+        else => { }
+    }
+    return 0;
+}
+
 fn ac_lower_expr(out: *ArrayList[AInstr], n: *Node, env: *AEnv, syms: ArrayList[AFnSym], cg: *ACg) void {
     switch (n.*) {
         .ilit => |x| {
@@ -2509,14 +2535,55 @@ fn ac_lower_expr(out: *ArrayList[AInstr], n: *Node, env: *AEnv, syms: ArrayList[
             } else if (@strEq(b.op, "*")) {
                 push[AInstr](out, ai_mul(A_X0(), A_X0(), A_X1()));
             } else if (@strEq(b.op, "/")) {
+                if (cg.*.v2_edition == 1 && cg_static_zero_divisor(b.r) == 1) {
+                    ac_err(cg, "v2: integer division by zero");
+                }
                 // DEFINED division: /0 panics (SDIV alone would silently give 0)
                 ac_emit_div0_guard(out, cg);
-                push[AInstr](out, ai_sdiv(A_X0(), A_X0(), A_X1()));
+                if (cg_bin_unsigned_pair(b.l,ac_expr_type(b.l,env,syms,cg),ac_expr_type(b.r,env,syms,cg)) == 1) {
+                    push[AInstr](out, ai_udiv(A_X0(), A_X0(), A_X1()));
+                } else {
+                    if (cg.*.v2_edition == 1) {
+                        // AArch64 SDIV silently wraps min_i64 / -1. Enforce the
+                        // edition-2027 overflow trap before lowering SDIV.
+                        let l_safe: i32 = ac_fresh(cg);
+                        push[AInstr](out, ai_cmp_imm(A_X1(), 0 - 1));
+                        push[AInstr](out, ai_jne(l_safe));
+                        push[AInstr](out, ai_mov_imm(A_X9(), (0 - 9223372036854775807) - 1));
+                        push[AInstr](out, ai_cmp(A_X0(), A_X9()));
+                        push[AInstr](out, ai_jne(l_safe));
+                        ac_emit_panic(out, "zag safety: signed integer division overflow", l_safe, cg);
+                    }
+                    push[AInstr](out, ai_sdiv(A_X0(), A_X0(), A_X1()));
+                }
             } else if (@strEq(b.op, "%")) {
-                ac_emit_div0_guard(out, cg);
-                push[AInstr](out, ai_sdiv(A_X9(), A_X0(), A_X1()));
-                push[AInstr](out, ai_mul(A_X9(), A_X9(), A_X1()));
-                push[AInstr](out, ai_sub(A_X0(), A_X9()));
+                if (cg.*.v2_edition == 1 && cg_static_zero_divisor(b.r) == 1) {
+                    ac_err(cg, "v2: integer division by zero");
+                }
+                // For unsigned x and constant 2^k, x % 2^k == x & (2^k-1)
+                // for every 64-bit x (including the high bit).  x1 already
+                // holds the evaluated literal: subtract 1 and use a single
+                // AND instruction.  This eliminates the division and its
+                // unreachable zero guard without changing expression order.
+                let pow2: i64 = 0;
+                if (cg_is_unsigned_int_type(ac_expr_type(b.l, env, syms, cg)) == 1) {
+                    pow2 = ac_literal_unsigned_pow2(b.r);
+                }
+                if (pow2 == 1) {
+                    push[AInstr](out, ai_mov_imm(A_X0(), 0));
+                } else if (pow2 > 1) {
+                    push[AInstr](out, ai_sub_imm(A_X1(), 1));
+                    push[AInstr](out, ai_andr(A_X0(), A_X1()));
+                } else {
+                    ac_emit_div0_guard(out, cg);
+                    if (cg_bin_unsigned_pair(b.l,ac_expr_type(b.l,env,syms,cg),ac_expr_type(b.r,env,syms,cg)) == 1) {
+                        push[AInstr](out, ai_udiv(A_X9(), A_X0(), A_X1()));
+                    } else {
+                        push[AInstr](out, ai_sdiv(A_X9(), A_X0(), A_X1()));
+                    }
+                    push[AInstr](out, ai_mul(A_X9(), A_X9(), A_X1()));
+                    push[AInstr](out, ai_sub(A_X0(), A_X9()));
+                }
             } else if (@strEq(b.op, "&")) {
                 push[AInstr](out, ai_andr(A_X0(), A_X1()));
             } else if (@strEq(b.op, "^")) {
@@ -2524,8 +2591,28 @@ fn ac_lower_expr(out: *ArrayList[AInstr], n: *Node, env: *AEnv, syms: ArrayList[
             } else if (@strEq(b.op, "|")) {
                 push[AInstr](out, ai_or(A_X0(), A_X1()));
             } else if (@strEq(b.op, "<<")) {
+                if (cg.*.v2_edition == 1) {
+                    let bits: i64 = cg_shift_bit_width(ac_expr_type(b.l, env, syms, cg));
+                    if (cg_static_invalid_shift_count(b.r, bits) == 1) {
+                        ac_err(cg, "v2: integer shift count out of range");
+                    }
+                    let valid: i32 = ac_fresh(cg);
+                    push[AInstr](out, ai_cmp_imm(A_X1(), bits));
+                    push[AInstr](out, ai_jlo(valid)); // unsigned < rejects negatives
+                    ac_emit_panic(out, "zag safety: integer shift count out of range", valid, cg);
+                }
                 push[AInstr](out, ai_shl(A_X0(), A_X1()));
             } else if (@strEq(b.op, ">>")) {
+                if (cg.*.v2_edition == 1) {
+                    let bits: i64 = cg_shift_bit_width(ac_expr_type(b.l, env, syms, cg));
+                    if (cg_static_invalid_shift_count(b.r, bits) == 1) {
+                        ac_err(cg, "v2: integer shift count out of range");
+                    }
+                    let valid: i32 = ac_fresh(cg);
+                    push[AInstr](out, ai_cmp_imm(A_X1(), bits));
+                    push[AInstr](out, ai_jlo(valid));
+                    ac_emit_panic(out, "zag safety: integer shift count out of range", valid, cg);
+                }
                 if (cg_is_unsigned_int_type(ac_expr_type(b.l, env, syms, cg)) == 1) {
                     push[AInstr](out, ai_lshr(A_X0(), A_X1()));
                 } else {
@@ -2535,7 +2622,13 @@ fn ac_lower_expr(out: *ArrayList[AInstr], n: *Node, env: *AEnv, syms: ArrayList[
                 push[AInstr](out, ai_cmp(A_X0(), A_X1()));
                 let l0: i32 = ac_fresh(cg);
                 let l1: i32 = ac_fresh(cg);
-                ac_push_jcc_false(out, b.op, l0);
+                if (cg_bin_unsigned_pair(b.l,ac_expr_type(b.l,env,syms,cg),ac_expr_type(b.r,env,syms,cg))==1) {
+                    if (@strEq(b.op,"<")) { push[AInstr](out,ai_jhs(l0)); }
+                    else if (@strEq(b.op,"<=")) { push[AInstr](out,ai_jhi(l0)); }
+                    else if (@strEq(b.op,">")) { push[AInstr](out,ai_jls(l0)); }
+                    else if (@strEq(b.op,">=")) { push[AInstr](out,ai_jlo(l0)); }
+                    else { ac_push_jcc_false(out,b.op,l0); }
+                } else { ac_push_jcc_false(out,b.op,l0); }
                 push[AInstr](out, ai_mov_imm(A_X0(), 1));
                 push[AInstr](out, ai_jmp(l1));
                 push[AInstr](out, ai_label(l0));
@@ -2837,15 +2930,56 @@ fn ac_lower_expr(out: *ArrayList[AInstr], n: *Node, env: *AEnv, syms: ArrayList[
             if (sfl == 1 && tfl == 1) { return; }   // f32↔f64: both held as f64 bits
             if (@strEq(cst.target, "u8") || @strEq(cst.target, "i8")) {
                 push[AInstr](out, ai_pop(A_X0()));
-                push[AInstr](out, ai_and_imm(A_X0(), 255));
+                let stn: []u8 = cg_norm_type(csrc);
+                let checked_byte: i32 = (cg.*.v2_edition == 1 && (@strEq(stn, "i32") || @strEq(stn, "u32") || @strEq(stn, "i64") || @strEq(stn, "u64"))) as i32;
+                if (checked_byte == 1) { push[AInstr](out, ai_mov_rr(A_X8(), A_X0())); }
+                if (@strEq(cst.target, "i8") && cg.*.v2_edition == 1) {
+                    push[AInstr](out, ai_sxtb(A_X0(), A_X0()));
+                } else {
+                    push[AInstr](out, ai_and_imm(A_X0(), 255));
+                }
+                if (checked_byte == 1) {
+                    let ok: i32 = ac_fresh(cg);
+                    let bad:i32=ac_fresh(cg);
+                    if (cg_is_unsigned_int_type(csrc)==1 && !@strEq(cst.target,"u8")) {
+                        push[AInstr](out,ai_cmp_imm(A_X0(),0));
+                        push[AInstr](out,ai_jl(bad));
+                    }
+                    push[AInstr](out, ai_cmp(A_X0(), A_X8()));
+                    push[AInstr](out, ai_je(ok));
+                    push[AInstr](out,ai_label(bad));
+                    ac_emit_panic(out, "zag safety: integer narrowing conversion out of range", ok, cg);
+                }
                 push[AInstr](out, ai_push(A_X0()));
             } else if (@strEq(cst.target, "i32")) {
                 push[AInstr](out, ai_pop(A_X0()));
+                let checked_narrow: i32 = (cg.*.v2_edition == 1 && (@strEq(cg_norm_type(csrc), "i64") || @strEq(cg_norm_type(csrc), "u64"))) as i32;
+                if (checked_narrow == 1) { push[AInstr](out, ai_mov_rr(A_X8(), A_X0())); }
                 push[AInstr](out, ai_sxtw(A_X0(), A_X0()));
+                if (checked_narrow == 1) {
+                    let ok: i32 = ac_fresh(cg);
+                    let bad:i32=ac_fresh(cg);
+                    if (cg_is_unsigned_int_type(csrc)==1 && !@strEq(cst.target,"u8")) {
+                        push[AInstr](out,ai_cmp_imm(A_X0(),0));
+                        push[AInstr](out,ai_jl(bad));
+                    }
+                    push[AInstr](out, ai_cmp(A_X0(), A_X8()));
+                    push[AInstr](out, ai_je(ok));
+                    push[AInstr](out,ai_label(bad));
+                    ac_emit_panic(out, "zag safety: integer narrowing conversion out of range", ok, cg);
+                }
                 push[AInstr](out, ai_push(A_X0()));
             } else if (@strEq(cst.target, "u32")) {
                 push[AInstr](out, ai_pop(A_X0()));
+                let checked_narrow: i32 = (cg.*.v2_edition == 1 && (@strEq(cg_norm_type(csrc), "i64") || @strEq(cg_norm_type(csrc), "u64"))) as i32;
+                if (checked_narrow == 1) { push[AInstr](out, ai_mov_rr(A_X8(), A_X0())); }
                 push[AInstr](out, ai_and_imm(A_X0(), 4294967295));
+                if (checked_narrow == 1) {
+                    let ok: i32 = ac_fresh(cg);
+                    push[AInstr](out, ai_cmp(A_X0(), A_X8()));
+                    push[AInstr](out, ai_je(ok));
+                    ac_emit_panic(out, "zag safety: integer narrowing conversion out of range", ok, cg);
+                }
                 push[AInstr](out, ai_push(A_X0()));
             } else if (@strEq(cst.target, "i64") || @strEq(cst.target, "u64") || @strEq(cst.target, "usize")) {
                 // i32 → i64 reads the LOW DWORD sign-extended (i32 wraps at 32
@@ -6500,6 +6634,28 @@ fn ac_lower_stmt(out: *ArrayList[AInstr], n: *Node, env: *AEnv, syms: ArrayList[
                     layout_width = ac_layout_field_width(cg, esn, ef.fname);
                 }
                 else => { }
+            }
+            // A scalar local lives at a fixed frame offset. Evaluating its
+            // address, stacking that pointer across the RHS, and then loading
+            // it back only to store the result creates unnecessary traffic in
+            // tight loops. The address of an ordinary local has no effects;
+            // a byref slot, global, field, index, aggregate, and the optional
+            // wrapping cases above continue through the general lvalue path.
+            let local_disp: i32 = 0;
+            switch (a.target.*) {
+                .id => |tid| {
+                    let disp: i32 = ac_slot_find(env, tid.name);
+                    if (disp != 0 && ac_slot_byref(env, tid.name) == 0) {
+                        local_disp = disp;
+                    }
+                }
+                else => { }
+            }
+            if (local_disp != 0 && ac_is_aggregate(cg, tty) == 0) {
+                ac_lower_expr(out, a.expr, env, syms, cg);
+                push[AInstr](out, ai_pop(A_X0()));
+                push[AInstr](out, ai_store(A_X29(), local_disp, A_X0()));
+                return;
             }
             ac_lower_addr(out, a.target, env, syms, cg);
             ac_lower_expr(out, a.expr, env, syms, cg);
