@@ -7,7 +7,7 @@ names = re.findall(r'vk_api_symbol\(ctx,"(vk\w+)"', runtime.read_text())
 implemented = set()
 for mock in mocks:
     implemented.update(re.findall(r'\b(vk\w+)\s*\(', mock.read_text()))
-assert len(names) == 44 and len(set(names)) == 44
+assert len(names) == 45 and len(set(names)) == 45
 print("#include <stdlib.h>")
 for name in names:
     if name not in implemented:

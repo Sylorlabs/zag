@@ -59,7 +59,14 @@ void vkUpdateDescriptorSets(H d,H n,H w,H c,H i) {
 int vkAllocateCommandBuffers(H d,H i,H *o) { *o=107; return 0; }
 void vkFreeCommandBuffers(H d,H p,U n,H o) { if(*(H *)(uintptr_t)o!=107) abort(); }
 int vkBeginCommandBuffer(H c,H i) { return 0; }
-int vkEndCommandBuffer(H c) { return 0; }
+static int barrier_seen;
+void vkCmdPipelineBarrier(H c,U src,U dst,U flags,U n,H barriers,U bn,H buffers,U in,H images) {
+    H *b=(H *)(uintptr_t)barriers;
+    if(src!=2048 || dst!=16384 || flags || n!=1 || bn || buffers || in || images
+       || b[0]!=46 || b[1]!=0 || b[2]!=((H)8192<<32 | 64)) abort();
+    barrier_seen=1;
+}
+int vkEndCommandBuffer(H c) { if(!barrier_seen) abort(); barrier_seen=0; return 0; }
 void vkCmdBindPipeline(H c,U p,H h) { if(h!=104) abort(); }
 void vkCmdBindDescriptorSets(H c,U p,H l,U f,U n,H sets,U dn,H ds) {}
 void vkCmdPushConstants(H c,H l,U s,U o,U n,H data) {
