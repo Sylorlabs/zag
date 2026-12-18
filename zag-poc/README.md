@@ -89,6 +89,69 @@ current bounded DWARF metadata.  `-g`, parameterized/alternate debug spellings,
 strip controls, and assembly/IR-output requests are rejected rather than
 silently writing an ordinary executable.
 
+## Foreground builds for agents
+
+Use a current compiler built from this branch on Linux x86-64. Older seed
+binaries may lack these commands. For a sequence of edits, keep each version
+in a separate source file and run
+
+```sh
+./znc batch first.zag second.zag
+./first.zag.batch
+./second.zag.batch
+```
+
+Each input gets fresh semantic checks. Eligible scalar functions reuse
+instructions in memory across adjacent inputs. A `fresh` line indicates a
+full lowering. The compiler exits after the batch. It neither starts a daemon
+nor saves the instruction stream for the next invocation. Supply up to 32
+regular root files of at most 64 KiB each. Choose new output paths on each
+run. If input three fails, outputs one and two may already exist.
+[Batch details and checks](experiments/choice/session/README.md) cover the
+limits and the effect of a change to the call graph.
+
+## Let the compiler choose a bitwise circuit
+
+Use `?` only where either output is acceptable. A pattern lists one result
+per input combination, starting at row zero. The row number is
+`x + 2*y + 4*z + 8*w` for input bits x, y, z and w. The same rule runs
+independently at each of the 32 bit positions. For three inputs, omit w.
+
+```sh
+./znc synthesize-logic '01??01??'
+./znc synthesize-logic4 '0110100110010110'
+```
+
+These commands print a pure function for inspection. To integrate the
+four-input parity rule directly, save the following as `parity.zag`.
+
+```zag
+fn main() i32 {
+    let bits:i32=logic_complete4_i32("0110100110010110",1,2,4,8);
+    if(bits!=15){return 1;}
+    return 0;
+}
+```
+
+```sh
+./znc parity.zag --complete-logic -o parity
+./parity
+```
+
+Both regular Zag and Script accept the marker with the explicit flag.
+Use `logic_complete_i32(pattern,x,y,z)` for three inputs. Arguments keep
+ordinary evaluation semantics even if the completed circuit ignores an input.
+Keep the pattern literal. A question mark grants freedom only on that row.
+An all-question-mark pattern permits a constant.
+
+The cost is the number of two-input AND, OR and XOR gates. Inputs, zero and
+all-ones are free. Reusing a prior gate is free. Three-input synthesis covers
+all tables exactly. Four-input synthesis proves gate minima through four gates.
+For larger solutions, it tries splitting on each input, solves both halves
+and selects between them with `lo ^ (selector & (lo ^ hi))`. It checks the
+required rows and retains the smallest of those candidates. This cost model
+does not predict CPU latency. See [implementation choices](docs/IMPLEMENTATION_CHOICE.md).
+
 ## Pure-Zag driver foundation
 
 New driver work starts from the single typed [`std:driver` contract](docs/DRIVER_CONTRACT.md): affine opaque handles, target-aware layouts, typed MMIO, atomics and effects, DMA ownership, interrupts, the generic emulator, and thin Linux adapters. The initial boundary is Linux 6.1/6.6 LTS on x86-64, ARM64, and i686. Run the claim-producing gate with:
