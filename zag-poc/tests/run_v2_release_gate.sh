@@ -31,6 +31,7 @@ echo "── Zag v2 release gate ──"
 # bootstrap's protective workstation reserve can reject a healthy build merely
 # because unrelated desktop processes consume available RAM.
 run_gate "bootstrap/rebuild" env ZAG_BOOTSTRAP_MEMORY_MAX_BYTES=1073741824 ./bootstrap.sh
+run_gate "foreground session policy" bash tests/run_foreground_session.sh
 run_gate "v1 semantic compatibility" bash tests/run_semantics.sh
 run_gate "v1 native execution" bash tests/run_native.sh
 run_gate "shared declared-type authority" bash tests/run_typed_authority.sh

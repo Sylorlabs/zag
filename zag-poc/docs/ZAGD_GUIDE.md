@@ -1,5 +1,15 @@
 # `zagd` guide
 
+## Foreground sessions
+
+Run `export ZAG_NO_ZAGD=1` once in your shell or set it in an agent's
+environment. Ordinary compiler invocations in that environment skip daemon
+startup across projects, including those with adaptive planning enabled.
+The compiler still validates project configuration. Existing services keep
+running until explicitly stopped with `znc shutdown` in their project.
+Use `unset ZAG_NO_ZAGD` to restore project behavior. Only the exact value
+`1` requests foreground operation. For a single invocation use `--no-zagd`.
+
 ## Persistent user service
 
 Ordinary `znc` source commands automatically start the project daemon and it
