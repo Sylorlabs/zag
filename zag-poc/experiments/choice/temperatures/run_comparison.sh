@@ -13,6 +13,9 @@ trap 'rm -rf "$tmp"' EXIT
 cp "$here"/{reference.cpp,reference.py,reference.js,compare_languages.py} "$tmp/"
 cd "$tmp"
 "$compiler" "$here/temperatures.zag" --no-zagd --no-zagd-profile --no-foreground-cache -o zag-temperatures
+if [[ -n ${ZAG_TEMPERATURE_BASE:-} ]]; then
+    "$compiler" "$ZAG_TEMPERATURE_BASE" --no-zagd --no-zagd-profile --no-foreground-cache -o zag-before
+fi
 g++ -O3 -std=c++17 reference.cpp -o cpp-temperatures
 awk -f "$here/generate.awk" >input
 cat input input input input >input-million
