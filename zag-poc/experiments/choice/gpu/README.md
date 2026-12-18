@@ -159,3 +159,8 @@ physical GPU to require physical execution and checked readback.
 
 The bounded Vulkan profile does not certify the full typed GPU runtime or
 native DRM submission. Those release requirements remain outstanding.
+
+The v2 release gate requires physical evidence. Set
+`ZAG_REQUIRE_PHYSICAL_VULKAN=1` when running it on a physical GPU host.
+Without that setting the physical check reports unsupported and the release
+gate fails without opening a Vulkan driver.

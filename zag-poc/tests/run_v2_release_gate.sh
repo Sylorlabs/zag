@@ -67,7 +67,7 @@ run_gate "generated support matrix" bash tests/run_v2_support_matrix.sh
 run_gate "WASM emission regression (no runtime)" bash tests/run_native_wasm.sh
 run_gate "GPU frontend validation" bash tests/run_native_gpu.sh
 run_gate "Vulkan capability discovery" bash tests/run_gpu_capabilities.sh
-run_gate "physical Vulkan dispatch and readback" env REQUIRE_PHYSICAL_VULKAN=1 bash experiments/choice/gpu/run_dispatch.sh
+run_gate "physical Vulkan dispatch and readback" bash tests/run_gpu_physical.sh
 run_gate "dynamic ELF ABI boundary" bash tests/run_dynamic_abi.sh
 run_gate "x86-64 C ABI object export boundary" bash tests/run_x86_64_cabi_object.sh
 run_gate "ARM64 C ABI object export boundary" bash tests/run_arm64_cabi_object.sh
