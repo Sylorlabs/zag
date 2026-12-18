@@ -18,7 +18,7 @@ run_gate() {
     pass_case "$name"
   else
     fail_case "$name"
-    sed -n '1,10p' /tmp/zag-v2-gate.log
+    cat /tmp/zag-v2-gate.log
   fi
 }
 unsupported() {
