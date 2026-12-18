@@ -21,10 +21,10 @@ record list means a successful build.
 
 ## Edit and test workload
 
-From `zag-poc`, run
+From the repository root, run
 
 ```sh
-python3 experiments/choice/temperatures/edit_workload.py --compiler ./znc
+python3 tools/agent-experience/edit_workload.py --compiler ./znc
 ```
 
 Requires Python 3, a Linux x86-64 Zag compiler with batch support and g++.
