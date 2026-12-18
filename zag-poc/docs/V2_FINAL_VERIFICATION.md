@@ -12,20 +12,22 @@ surface rather than granting a premature green release.
 `docs/V2_SUPPORT_MATRIX.generated.md` is separately generated from that gate's
 inventory; it cannot turn an unsupported category into a release pass.
 
-Latest authoritative post-bootstrap working-copy run (2026-07-29): **37 passing categories, 10
-failing required categories, exit 1**. Passing categories include bootstrap,
-v1 semantic/native compatibility, shared declared-type authority, the v2
-edition/option gates, mutation-aware aggregate provenance, hard-error handling, malformed-input and deterministic
-fuzz smoke, documentation/matrix checks, WASM emission regression, GPU frontend
-validation, dynamic ELF ABI loading (including fail-closed shared-object
-requests), and validated x86 intrinsic regressions.
-Every failure below is intentional fail-closed release evidence,
-not a skipped test.
+The [PR #72 release audit](https://github.com/Sylorlabs/zag/actions/runs/50376190964/job/155415647936)
+at `ebd93e1` recorded **49 passes and 10 failures**, exit 1. The pinned seed
+hit the strict 1 GiB no-swap bootstrap cap. The remaining nine required
+categories are unsupported. The other checks ran with a freshly built
+diagnostic compiler. [PR #73](https://github.com/Sylorlabs/zag/pull/73) records
+a passing focused foreground-session check at `819411b`. That check does
+not establish a passing full release gate for the revision.
+
+The table below describes implementation and evidence boundaries. Use the
+generated inventory for the current list of required commands and unsupported
+categories.
 
 | Capability | Specification | Implementation evidence | Positive evidence | Negative evidence | Runtime evidence | Status |
 |---|---|---|---|---|---|---|
 | Edition boundary | `V2_LANGUAGE_SPEC.md` §1 | `selfhost/v2_edition.zag`; `native/znc.zag` | `tests/run_v2_edition.sh`: v1 sources continue to compile; `check` also applies the gate | same test rejects v2 words in edition 2026 and edition 2027 words fail closed | native compiler exits nonzero and does not compile/check the rejected source | IMPLEMENTED (gate only) |
-| Unimplemented v2 driver options | `V2_LANGUAGE_SPEC.md` §6 | `selfhost/v2_edition.zag`; `native/znc.zag` | `tests/run_v2_option_rejection.sh` | rejects safety, sanitizer (including compiler-style `-fsanitize` controls), unimplemented compiler-style CPU `-m`, LLVM target/feature, and Rust `-C` controls, target-feature, GPU-runtime, CLI edition, parameterized/alternate-debug, strip, and assembly/IR-output options rather than ignoring them | asserts nonzero status and no artifact | IMPLEMENTED (fail-closed gate only) |
+| Unimplemented v2 driver options | `V2_LANGUAGE_SPEC.md` §6 | `selfhost/v2_edition.zag`; `native/znc.zag` | `tests/run_v2_option_rejection.sh` | rejects unimplemented safety and sanitizer modes, compiler-style `-fsanitize` controls, compiler-style CPU `-m`, LLVM target/feature, and Rust `-C` controls, target-feature, GPU-runtime, CLI edition, parameterized/alternate-debug, strip, and assembly/IR-output options. Native `--safety=checked` and `--sanitize=memory` have separate bounded support | asserts nonzero status and no artifact | IMPLEMENTED (fail-closed gate only) |
 | Hard-error artifact suppression | `V2_LANGUAGE_SPEC.md` §4 | native driver error returns | `tests/run_no_artifact_errors.sh` | same test covers arity, duplicate definition, missing main, unknown identifier, and a caller-owned output sentinel | asserts nonzero status, no fresh artifact, and no overwrite/delete of an existing output | PARTIAL / representative errors only |
 | Shared typed authority | `V2_LANGUAGE_SPEC.md` §2 | `selfhost/typed.zag`; invoked by `native/znc.zag` before every target | `tests/run_typed_authority.sh` accepts named/generic types and runs the native result | rejects unknown signature/local types on every target with E0202 and representation-category return/call/assignment/operator mismatches with E0203, all without artifacts | native positive executes; rejection runs through every target driver | PARTIAL / declarations and conservative expressions; complete numeric/generic expression types and backend IR remain duplicated |
 | Unsafe lexical boundary | `V2_UNSAFE_MODEL.md` | dedicated `UnsafeBlock` AST in `selfhost/ast.zag`; `selfhost/v2_edition.zag`, `parse.zag`, `typed.zag`, and `sema.zag` preserve lexical scope, unsafe functions, direct-call safety, distinct transitive effects, and verified function-value/aggregate rows | `tests/run_v2_edition.sh` executes native unsafe blocks/functions and checks formatting plus AArch64, WASM, and GPU lowering; effect adversarial suites cover indirect/generic/FFI propagation | rejects safe calls to unsafe functions, unsafe function-value conversion, safe-scope raw dereference, const-pointer mutation, ordinary type errors inside unsafe, and `Unsafe` reaching constrained functions, without artifacts | native x86-64 execution; AArch64/WASM/GPU compile evidence only | PARTIAL / source-span audit records and the complete unsafe-operation inventory remain |
@@ -65,3 +67,4 @@ Do not release Zag v2.  A release requires every row marked `UNSUPPORTED`,
 `PARTIAL`, or `FRONTEND ONLY` to gain a specification-conformant implementation
 plus positive and negative tests, and runtime validation where the row calls
 for execution.  The release gate intentionally returns nonzero until then.
+
