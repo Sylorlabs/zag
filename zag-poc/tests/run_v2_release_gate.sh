@@ -18,7 +18,7 @@ run_gate() {
     pass_case "$name"
   else
     fail_case "$name"
-    sed -n '1,10p' /tmp/zag-v2-gate.log
+    cat /tmp/zag-v2-gate.log
   fi
 }
 unsupported() {
@@ -35,6 +35,14 @@ run_gate "v1 semantic compatibility" bash tests/run_semantics.sh
 run_gate "v1 native execution" bash tests/run_native.sh
 run_gate "shared declared-type authority" bash tests/run_typed_authority.sh
 run_gate "v2 edition boundary" bash tests/run_v2_edition.sh
+run_gate "defer and errdefer activation" bash tests/run_defer_activation.sh
+run_gate "ARM64 defer and errdefer activation" env ZAG_DEFER_TARGET=arm64 bash tests/run_defer_activation.sh
+run_gate "SysV indirect alignment" bash tests/run_indirect_alignment.sh
+run_gate "native unsigned arithmetic" bash tests/run_unsigned_native_edges.sh
+run_gate "checked narrowing" bash tests/run_v2_checked_narrowing.sh
+run_gate "shift counts" bash tests/run_v2_shift_counts.sh
+run_gate "division by zero" bash tests/run_v2_division_zero.sh
+run_gate "signed division overflow" bash tests/run_v2_signed_division_overflow.sh
 run_gate "unsafe lexical and raw-pointer boundary" bash tests/run_v2_edition.sh
 run_gate "try-wrapped borrow identity" bash tests/run_v2_try_borrow.sh
 run_gate "mutation-aware aggregate provenance" bash tests/run_v2_aggregate_provenance.sh

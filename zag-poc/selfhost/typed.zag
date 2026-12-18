@@ -3919,6 +3919,9 @@ fn zt_check_embedded_terminal_call(n:*Node,decls:ArrayList[*Node],root_statement
 // and every other `_zag_*` bridge remain uncontracted unless they declare a
 // normal ownership/borrow annotation.
 fn zt_compiler_nonretaining_call(name:[]u8)i32{
+    // These reserved intrinsics perform one immediate byte transaction.
+    // Neither one stores the address or returns a pointer.
+    if(@strEq(name,"@volatileLoad8")||@strEq(name,"@volatileStore8")){return 1;}
     return (@strEq(name,"@strEq")||@strEq(name,"_zag_strcmp")||@strEq(name,"_zag_strcmp_ord")||
         @strEq(name,"_zag_strlen")||@strEq(name,"_zag_str_to_i64")||
         @strEq(name,"_zag_print")||@strEq(name,"_zag_println")||@strEq(name,"_zag_eprintln")||
@@ -4038,7 +4041,70 @@ fn zt_fn_return_info(f:FnDecl,decls:ArrayList[*Node],sums:ArrayList[ZTOwnSummary
     free[[]u8](&must);free[[]u8](&may);free[ZTOwnAlias](&aliases);
     return info;
 }
-fn zt_build_owner_summaries(decls:ArrayList[*Node])ArrayList[ZTOwnSummary]{let sums:ArrayList[ZTOwnSummary]=make[ZTOwnSummary](decls.len+1);let i:i32=0;while(i<decls.len){switch(decls.data[i].*){.fn_decl=>|f|{if(f.is_extern==0){push[ZTOwnSummary](&sums,ZTOwnSummary{.name=f.name,.returns_owned=0,.return_param=-1});}}else=>{}}i=i+1;}let pass:i32=0;while(pass<=sums.len){i=0;while(i<decls.len){switch(decls.data[i].*){.fn_decl=>|f|{if(f.is_extern==0){let info:ZTOwnReturnInfo=zt_fn_return_info(f,decls,sums);let explicit:[]u8=zt_fn_acquires_release(f);let explicit_owned:i32=(explicit.len>0&&!@strEq(explicit,"@conflict")&&zt_resource_capability_type(f.ret,decls)==1) as i32;let si:i32=0;while(si<sums.len){if(@strEq(sums.data[si].name,f.name)){if((info.owned==1&&info.plain==0)||explicit_owned==1){sums.data[si].returns_owned=1;}if(zt_fn_has_annot(decls,f.name,"@returns_owner")==1&&info.owned==1&&info.plain==0&&info.return_conflict==0&&info.return_root.len>0){let pi:i32=0;while(pi<f.params.len){if(@strEq(f.params.data[pi].name,info.return_root)&&zt_consumes_param(decls,f.name,pi)==1){sums.data[si].return_param=pi;}pi=pi+1;}}}si=si+1;}}}else=>{}}i=i+1;}pass=pass+1;}return sums;}
+// The transfer reads declarations and the current table. Once a full
+// pass changes neither field, every later pass has identical inputs.
+fn zt_build_owner_summaries(decls:ArrayList[*Node])ArrayList[ZTOwnSummary]{
+    let sums:ArrayList[ZTOwnSummary]=make[ZTOwnSummary](decls.len+1);
+    let i:i32=0;
+    while(i<decls.len){
+        switch(decls.data[i].*){
+            .fn_decl=>|f|{
+                if(f.is_extern==0){
+                    push[ZTOwnSummary](&sums,ZTOwnSummary{.name=f.name,.returns_owned=0,.return_param=-1});
+                }
+            }
+            else=>{}
+        }
+        i=i+1;
+    }
+    let pass:i32=0;
+    let changed:i32=1;
+    while(pass<=sums.len&&changed==1){
+        changed=0;
+        i=0;
+        while(i<decls.len){
+            switch(decls.data[i].*){
+                .fn_decl=>|f|{
+                    if(f.is_extern==0){
+                        let info:ZTOwnReturnInfo=zt_fn_return_info(f,decls,sums);
+                        let explicit:[]u8=zt_fn_acquires_release(f);
+                        let owned:i32=((info.owned==1&&info.plain==0)||
+                            (explicit.len>0&&!@strEq(explicit,"@conflict")&&zt_resource_capability_type(f.ret,decls)==1)) as i32;
+                        let param:i32=0-1;
+                        if(info.owned==1&&info.plain==0&&info.return_conflict==0&&info.return_root.len>0&&
+                            zt_fn_has_annot(decls,f.name,"@returns_owner")==1){
+                            let pi:i32=0;
+                            while(pi<f.params.len){
+                                if(@strEq(f.params.data[pi].name,info.return_root)&&zt_consumes_param(decls,f.name,pi)==1){param=pi;}
+                                pi=pi+1;
+                            }
+                        }
+                        if(owned==1||param>=0){
+                            let si:i32=0;
+                            while(si<sums.len){
+                                if(@strEq(sums.data[si].name,f.name)){
+                                    if(owned==1&&sums.data[si].returns_owned==0){
+                                        sums.data[si].returns_owned=1;
+                                        changed=1;
+                                    }
+                                    if(param>=0&&sums.data[si].return_param!=param){
+                                        sums.data[si].return_param=param;
+                                        changed=1;
+                                    }
+                                }
+                                si=si+1;
+                            }
+                        }
+                    }
+                }
+                else=>{}
+            }
+            i=i+1;
+        }
+        pass=pass+1;
+    }
+    return sums;
+}
 fn zt_compiler_owned_mixed_return_exception(f:FnDecl)i32{
     // std:process uses one private selector to choose ScriptContext-owned
     // storage or ordinary native storage. The selector never exposes that
@@ -4061,6 +4127,23 @@ fn zt_collect_owned_body(body:ArrayList[*Node],owned:*ArrayList[[]u8],returned:*
     else=>{}
 }i=i+1;}}
 
+// A terminal arm cannot contribute released storage to the continuation.
+// Limit the proof to straight-line arms. A break/continue before an
+// unreachable return must not hide a release from the enclosing loop.
+fn zt_straight_return(body:ArrayList[*Node])i32{
+    let i:i32=0;
+    while(i<body.len){
+        switch(body.data[i].*){
+            .ret=>|_|{return 1;}
+            .estmt=>|_|{}
+            .let_=>|_|{}
+            .assign=>|_|{}
+            else=>{return 0;}
+        }
+        i=i+1;
+    }
+    return 0;
+}
 fn zt_check_direct_free_body(body:ArrayList[*Node],freed:*ArrayList[[]u8],aliases:*ArrayList[ZTOwnAlias],decls:ArrayList[*Node],sums:ArrayList[ZTOwnSummary],context:[]u8)i32{
     let errors:i32=0;let i:i32=0;
     while(i<body.len){switch(body.data[i].*){
@@ -4077,8 +4160,18 @@ fn zt_check_direct_free_body(body:ArrayList[*Node],freed:*ArrayList[[]u8],aliase
             errors=errors+zt_check_direct_free_body(x.then_body,&tf,&ta,decls,sums,context);
             let ef:ArrayList[[]u8]=zt_names_clone(base);let ea:ArrayList[ZTOwnAlias]=zt_alias_clone(basea);
             if(x.has_els==1){errors=errors+zt_check_direct_free_body(x.els_body,&ef,&ea,decls,sums,context);}
+            // Both arms have already been checked, including their exits.
+            let then_done:i32=zt_straight_return(x.then_body);
+            let else_done:i32=0;
+            if(x.has_els==1){else_done=zt_straight_return(x.els_body);}
             let next_aliases:ArrayList[ZTOwnAlias]=zt_alias_agree(ta,ea);
-            zt_names_merge(freed,tf);zt_names_merge(freed,ef);
+            if(then_done==0){zt_names_merge(freed,tf);}
+            if(else_done==0){zt_names_merge(freed,ef);}
+            if(then_done!=else_done){
+                free[ZTOwnAlias](&next_aliases);
+                if(then_done==1){next_aliases=zt_alias_clone(ea);}
+                else{next_aliases=zt_alias_clone(ta);}
+            }
             free[[]u8](&base);free[ZTOwnAlias](&basea);free[[]u8](&tf);free[ZTOwnAlias](&ta);free[[]u8](&ef);free[ZTOwnAlias](&ea);
             zt_alias_replace(aliases,next_aliases);
         }
@@ -4372,9 +4465,8 @@ fn zt_async_owner_bad_use(body:ArrayList[*Node],name:[]u8)i32{let i:i32=0;while(
     else=>{}
 }i=i+1;}return 0;}
 
-fn zt_check_v2_direct_frees(decls:ArrayList[*Node],file:[]u8)i32{
-    if(@strEq(v2_project_edition(file),"2027")==0){return 0;}
-    let sums:ArrayList[ZTOwnSummary]=zt_build_owner_summaries(decls);
+fn zt_check_v2_direct_frees(decls:ArrayList[*Node],sums:ArrayList[ZTOwnSummary])i32{
+
     let errors:i32=zt_check_owner_summary_errors(decls,sums);let i:i32=0;
     while(i<decls.len){switch(decls.data[i].*){
         .fn_decl=>|f|{
@@ -4428,7 +4520,7 @@ fn zt_check_v2_direct_frees(decls:ArrayList[*Node],file:[]u8)i32{
         }
         else=>{}
     }i=i+1;}
-    free[ZTOwnSummary](&sums);
+
     return errors;
 }
 
@@ -5182,6 +5274,11 @@ fn zt_agg_check_body(body:ArrayList[*Node],flow:*ZTAggFlow,decls:ArrayList[*Node
             errors=errors+zt_agg_check_freed_expr(x.cond,flow.*,context,arena)+zt_agg_check_calls(x.cond,flow,decls,context,arena);
             let base:ZTAggFlow=zt_agg_flow_clone(flow.*);let then_flow:ZTAggFlow=zt_agg_flow_clone(base);errors=errors+zt_agg_check_body(x.then_body,&then_flow,decls,sums,context,arena);
             let else_flow:ZTAggFlow=zt_agg_flow_clone(base);if(x.has_els==1){errors=errors+zt_agg_check_body(x.els_body,&else_flow,decls,sums,context,arena);}
+            let then_done:i32=zt_straight_return(x.then_body);
+            let else_done:i32=0;
+            if(x.has_els==1){else_done=zt_straight_return(x.els_body);}
+            if(then_done==1&&else_done==0){zt_agg_flow_free(&then_flow);then_flow=zt_agg_flow_clone(else_flow);}
+            if(else_done==1&&then_done==0){zt_agg_flow_free(&else_flow);else_flow=zt_agg_flow_clone(then_flow);}
             let joined:ZTAggFlow=zt_agg_flow_join(base,then_flow,else_flow,arena.*);
             zt_agg_flow_free(&base);zt_agg_flow_free(&then_flow);zt_agg_flow_free(&else_flow);zt_agg_flow_replace(flow,joined);
         }
@@ -5202,9 +5299,8 @@ fn zt_agg_check_body(body:ArrayList[*Node],flow:*ZTAggFlow,decls:ArrayList[*Node
     }i=i+1;}
     return errors;
 }
-fn zt_check_v2_aggregate_provenance(decls:ArrayList[*Node],file:[]u8)i32{
-    if(@strEq(v2_project_edition(file),"2027")==0){return 0;}
-    let sums:ArrayList[ZTOwnSummary]=zt_build_owner_summaries(decls);let errors:i32=0;let i:i32=0;
+fn zt_check_v2_aggregate_provenance(decls:ArrayList[*Node],sums:ArrayList[ZTOwnSummary])i32{
+let errors:i32=0;let i:i32=0;
     while(i<decls.len){switch(decls.data[i].*){.fn_decl=>|f|{if(f.is_extern==0){
         let flow:ZTAggFlow=zt_agg_flow_new(f.params.len+8);flow.return_ty=f.ret;let arena:ArrayList[ZTAggPathNode]=make[ZTAggPathNode](16);let pi:i32=0;while(pi<f.params.len){let p:Param=f.params.data[pi];push[ZTBind](&flow.env,ZTBind{.name=p.name,.ty=p.pty});let borrow_mode:i32=zt_param_borrow_mode(decls,f.name,pi);if(borrow_mode>0){zt_agg_add_entry(&flow.prov,zt_agg_root_path(p.name),p.name,3,0,arena);}if((@strEq(p.contract,"@retained_by_return")||zt_fn_inferred_retained_param(decls,f.name,pi)==1||(pi==0&&zt_fn_has_legacy_borrow(decls,f.name)==1&&zt_type_carries_borrow(f.ret,decls,0)==1))&&zt_in_names(flow.retained_roots,p.name)==0){push[[]u8](&flow.retained_roots,p.name);}if(borrow_mode==2&&zt_in_names(flow.mutable_roots,p.name)==0){push[[]u8](&flow.mutable_roots,p.name);}pi=pi+1;}
         if(zt_fn_has_consumes_contract(decls,f.name)==1){let pi:i32=0;while(pi<f.params.len){let p:Param=f.params.data[pi];if(zt_legacy_allocation_consumes_param(decls,f.name,pi)==1){push[[]u8](&flow.owners,p.name);zt_alias_set(&flow.owner_aliases,p.name,p.name);}pi=pi+1;}}
@@ -5215,7 +5311,7 @@ fn zt_check_v2_aggregate_provenance(decls:ArrayList[*Node],file:[]u8)i32{
         let oi:i32=0;while(oi<flow.owners.len){let root:[]u8=flow.owners.data[oi];let aliases:ArrayList[ZTOwnAlias]=make[ZTOwnAlias](4);let aggregate_owned:i32=zt_body_stores_owner_in_aggregate(f.body,root,&aliases);free[ZTOwnAlias](&aliases);if(aggregate_owned==1){if(zt_fn_has_consumes_contract(decls,f.name)==1&&zt_consumes_owner_named(decls,f.name,root)==1){errors=errors+zt_machine_error(_zag_str_concat("@consumes parameter `",_zag_str_concat(root,"` is not released or transferred on every control-flow path")),_zag_str_concat("function ",f.name));}else{errors=errors+zt_machine_error(_zag_str_concat("owned allocation `",_zag_str_concat(root,"` is neither released nor returned through aggregate provenance")),_zag_str_concat("function ",f.name));}}oi=oi+1;}
         zt_agg_flow_free(&flow);free[ZTAggPathNode](&arena);
     }}else=>{}}i=i+1;}
-    free[ZTOwnSummary](&sums);
+
     return errors;
 }
 
@@ -6290,6 +6386,21 @@ fn zt_check_borrow_body(body:ArrayList[*Node],parent_env:ArrayList[ZTBind],alias
 }
 fn zt_check_v2_borrow_contracts(decls:ArrayList[*Node],file:[]u8)i32{
     let v2:i32=@strEq(v2_project_edition(file),"2027") as i32;
+    // A caller can create a loan entirely inside its body even when its
+    // own signature has no pointer parameters. Discover producer contracts
+    // once per module, including declarations after the caller.
+    let producers:i32=0;
+    let scan:i32=0;
+    while(v2==1&&scan<decls.len&&producers==0){
+        switch(decls.data[scan].*){
+            .fn_decl=>|candidate|{
+                if(zt_borrow_mode(decls,candidate.name)>0||
+                   zt_fn_has_retained_param(decls,candidate.name)==1){producers=1;}
+            }
+            else=>{}
+        }
+        scan=scan+1;
+    }
     let errors:i32=0;let i:i32=0;
     while(i<decls.len){switch(decls.data[i].*){
         .fn_decl=>|f|{
@@ -6345,14 +6456,7 @@ fn zt_check_v2_borrow_contracts(decls:ArrayList[*Node],file:[]u8)i32{
                 ci=ci+1;
             }
             let return_mode:i32=mode;if(zt_fn_has_retained_param(decls,f.name)==1){return_mode=1;}
-            // The borrow body walk is only authoritative for functions whose
-            // signature can carry a lifetime/resource relation.  Running the
-            // full recursive provenance pass over every ordinary function in
-            // a large module graph was both redundant and a self-hosting
-            // compile-time cliff; the separate resource/typed passes still
-            // validate ordinary functions and all explicit/resource-bearing
-            // signatures remain covered here.
-            let needs_body:i32=((mode>0||explicit==1||return_mode!=0) as i32);
+            let needs_body:i32=((producers==1||mode>0||explicit==1||return_mode!=0) as i32);
             if(needs_body==0&&v2==1){let ri:i32=0;while(ri<f.params.len){if(zt_resource_type(f.params.data[ri].pty,decls)==1){needs_body=1;}ri=ri+1;}}
             if(v2==1&&needs_body==1){errors=errors+zt_check_borrow_body(f.body,env,&aliases,&borrows,decls,return_mode,context);}
             free[ZTBind](&env);free[ZTOwnAlias](&aliases);free[ZTBorrowAlias](&borrows);
@@ -6493,10 +6597,19 @@ fn typed_check_program(decls0: ArrayList[*Node], file: []u8) i32 {
     errors = errors + zt_check_names(decls0);
     errors = errors + zt_check_expressions(decls0);
     errors = errors + zt_check_machine_control(decls0);
-    errors = errors + zt_check_v2_direct_frees(decls0, file);
+    // Both analyses read the same table and keep separate flow states.
+    let edition2:bool=@strEq(v2_project_edition(file),"2027");
+    let summaries:ArrayList[ZTOwnSummary]=ArrayList[ZTOwnSummary]{.data=null as *ZTOwnSummary,.len=0,.cap=0};
+    if(edition2){
+        summaries=zt_build_owner_summaries(decls0);
+        errors=errors+zt_check_v2_direct_frees(decls0,summaries);
+    }
     errors = errors + zt_check_v2_retained_regions(decls0, file);
     errors = errors + zt_check_v2_stack_address_escapes(decls0, file);
-    errors = errors + zt_check_v2_aggregate_provenance(decls0, file);
+    if(edition2){
+        errors=errors+zt_check_v2_aggregate_provenance(decls0,summaries);
+        free[ZTOwnSummary](&summaries);
+    }
     errors = errors + zt_check_v2_resources(decls0, file);
     errors = errors + zt_check_v2_borrow_contracts(decls0, file);
     errors = errors + zt_check_v2_closure_lifetimes(decls0, file);
