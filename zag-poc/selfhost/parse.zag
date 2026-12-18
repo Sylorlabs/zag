@@ -32,6 +32,7 @@ struct Parser {
     origin_projection:ArrayList[ZsOriginSegment], // normalized bytes -> compact source
     compact_source:[]u8,
     compact_cst:ZsCst,
+    compact_strict:i32, // strict tokens provide the same source spans without a Script CST
 }
 
 // ── cursor helpers ──────────────────────────────────────────────────────────
@@ -170,6 +171,19 @@ fn node_origin_stable_id(module:[]u8,start:i32,end:i32,kind:i32)i64{
 struct ParserOriginSpan{start:i32,end:i32,line:i32,col:i32,exact:i32}
 
 fn parser_source_line_col(p:*Parser,pos:i32)ParserOriginSpan{
+    if(p.*.compact_strict==1){
+        let lo:i32=0;let hi:i32=p.*.toks.len-1;
+        while(lo<hi){let mid:i32=lo+(hi-lo)/2;
+            if(p.*.toks.data[mid].byte_end<=pos){lo=mid+1;}else{hi=mid;}}
+        if(lo<p.*.toks.len-1){let tok:Token=p.*.toks.data[lo];
+            if(tok.byte_start<=pos&&pos<tok.byte_end){
+                return ParserOriginSpan{.start=pos,.end=pos,.line=tok.line,
+                    .col=tok.col+(pos-tok.byte_start),.exact=0};}
+            return ParserOriginSpan{.start=pos,.end=pos,.line=tok.line,.col=tok.col,.exact=0};}
+        if(p.*.toks.len>1){let tok:Token=p.*.toks.data[p.*.toks.len-2];
+            return ParserOriginSpan{.start=pos,.end=pos,.line=tok.line,.col=tok.col,.exact=0};}
+        return ParserOriginSpan{.start=pos,.end=pos,.line=1,.col=1,.exact=0};
+    }
     // CST tokens are sorted by compact-source offset.  The former byte scan
     // made provenance marking quadratic in the source length because every
     // parsed expression walked from byte zero to its start position.
@@ -230,6 +244,14 @@ fn parser_project_span(p:*Parser,start:i32,end:i32)ParserOriginSpan{
 }
 
 fn parser_cst_overlaps(p:*Parser,start:i32,end:i32)i32{
+    if(p.*.compact_strict==1){
+        let lo:i32=0;let hi:i32=p.*.toks.len-1;
+        while(lo<hi){let mid:i32=lo+(hi-lo)/2;
+            if(p.*.toks.data[mid].byte_end<=start){lo=mid+1;}else{hi=mid;}}
+        if(lo<p.*.toks.len-1){let tok:Token=p.*.toks.data[lo];
+            if(tok.byte_start<end&&tok.byte_end>start){return 1;}}
+        return 0;
+    }
     let lo0:i32=0;let hi0:i32=p.*.compact_cst.tokens.len;let lo:i32=lo0;let hi:i32=hi0;
     while(lo<hi){
         let mid:i32=lo+(hi-lo)/2;let tok:ZsCstToken=p.*.compact_cst.tokens.data[mid];
@@ -3129,14 +3151,52 @@ fn script_body_ends_return(body:ArrayList[*Node])i32{if(body.len==0){return 0;}s
 // are accumulated GLOBALLY in `aliases`, so `alias.member` rewriting is
 // applied once over all declarations afterward.
 // `loading` is the current in-progress import stack for circular detection.
+// Strict files normally need token spans for provenance, while Script files
+// also need the lossless CST and indentation events. Keep the CST path for
+// interpolations and multiline literals, whose token projections differ.
+fn parser_strict_tokens_sufficient(src:[]u8)i32{
+    if(zs_script_marker(src)==1||zs_invalid_source_offset(src)>=0){return 0;}
+    let i:i32=0;
+    while(i<src.len){
+        if(src[i]=='/'&&i+1<src.len&&src[i+1]=='/'){
+            while(i<src.len&&src[i]!=10){i=i+1;}
+        }else if(src[i]=='/'&&i+1<src.len&&src[i+1]=='*'){return 0;}
+        else if(zs_fstring_at(src,i)){return 0;}
+        else if(src[i]==34||src[i]==39){
+            let end:i32=zs_literal_end(src,i);
+            let j:i32=i;
+            while(j<end){if(src[j]==10){return 0;}j=j+1;}
+            i=end;
+        }else{i=i+1;}
+    }
+    return 1;
+}
+
+fn parser_strict_normalized(src:[]u8)ZsNormalized{
+    let empty:ZsCst=ZsCst{.source=src,.lines=make[ZsCstLine](1),
+        .tokens=make[ZsCstToken](1),.layouts=make[ZsCstLayout](1),
+        .recoveries=make[ZsCstRecovery](1),.valid=1};
+    let origins:ArrayList[ZsOriginSegment]=make[ZsOriginSegment](1);
+    if(src.len>0){push[ZsOriginSegment](&origins,ZsOriginSegment{
+        .generated_start=0,.generated_end=src.len,.source_start=0,.source_end=src.len,
+        .origin_id=zs_origin_id(src,0,src.len,1),.exact=1});}
+    return ZsNormalized{.source=src,.cst=empty,.origins=origins};
+}
+
+fn parser_normalize_compilation(src:[]u8,compact_strict:i32)ZsNormalized{
+    if(compact_strict==1){return parser_strict_normalized(src);}
+    return script_syntax_normalize_with_origins(src);
+}
+
 fn resolve_src(src: []u8, base_dir: []u8, seen: *ArrayList[[]u8], out: *ArrayList[*Node], aliases: *ArrayList[[]u8], loading: *ArrayList[[]u8], is_root: i32, root_profile: *i32, current_path:[]u8, modules:*ArrayList[ResolvedModule], imports:*ArrayList[ResolvedImport], resources:*ArrayList[ResolvedResource],origins:*ArrayList[NodeOrigin]) void {
-    let normalized:ZsNormalized=script_syntax_normalize_with_origins(src);
-    if(script_syntax_cst_valid(normalized.cst)==0){
+    let compact_strict:i32=parser_strict_tokens_sufficient(src);
+    let normalized:ZsNormalized=parser_normalize_compilation(src,compact_strict);
+    if(compact_strict==0&&script_syntax_cst_valid(normalized.cst)==0){
         _zag_eprintln("E0018: invalid Script CST source-span projection");_zag_exit(1);
     }
     let parse_src:[]u8=normalized.source;
     let toks: ArrayList[Token] = parser_lex(parse_src);
-    let p: Parser = Parser{ .toks = toks, .i = 0, .closures = make[*Node](2), .cctr = 0, .fn_eff = "", .consts = make[[]u8](4), .unsafe_next = 0, .pipe_op = 1, .origin = current_path, .base_dir = base_dir, .source = parse_src, .resources = resources,.origins=origins,.origin_projection=normalized.origins,.compact_source=src,.compact_cst=normalized.cst };
+    let p: Parser = Parser{ .toks = toks, .i = 0, .closures = make[*Node](2), .cctr = 0, .fn_eff = "", .consts = make[[]u8](4), .unsafe_next = 0, .pipe_op = 1, .origin = current_path, .base_dir = base_dir, .source = parse_src, .resources = resources,.origins=origins,.origin_projection=normalized.origins,.compact_source=src,.compact_cst=normalized.cst,.compact_strict=compact_strict };
     let script_seen: i32 = 0;
     let executable_seen: i32 = 0;
     let script_body: ArrayList[*Node] = make[*Node](8);
