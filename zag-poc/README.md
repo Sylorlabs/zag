@@ -110,6 +110,19 @@ run. If input three fails, outputs one and two may already exist.
 [Batch details and checks](experiments/choice/session/README.md) cover the
 limits and the effect of a change to the call graph.
 
+For ordinary builds that must stay in the foreground, set `ZAG_NO_ZAGD=1`
+for the shell or pass `--no-zagd` to a single invocation.
+
+```sh
+ZAG_NO_ZAGD=1 ./znc source.zag -o program
+./znc source.zag --no-zagd -o program
+```
+
+The setting skips automatic daemon startup. Project policy is still validated.
+Unset it to restore normal automatic startup. The value `0` also leaves
+automatic startup enabled. Run `bash tests/run_foreground_session.sh` to check
+the behavior with a recording daemon. 
+
 ## Let the compiler choose a bitwise circuit
 
 Use `?` only where either output is acceptable. A pattern lists one result
@@ -262,9 +275,12 @@ release. Its matrix and executable gate are in
 that gate failing until their implementation and execution evidence exist. The
 release gate is intentionally fail-closed while required capability rows
 remain unsupported; it is not a C replacement or a production-v2 claim yet.
-The latest authoritative local run (2026-07-29) completed all 38 executable
-rows and then failed the 9 required unsupported rows. That is strong
-development evidence, not a production release result.
+The release audit recorded for [PR #72](https://github.com/Sylorlabs/zag/pull/72)
+reported 49 passes and 10 failures. The pinned seed exceeded the strict
+bootstrap memory cap, and nine required categories remain unsupported.
+[PR #73](https://github.com/Sylorlabs/zag/pull/73) records a passing focused
+foreground-session test. A full release-gate run on that revision is still
+needed. See the generated matrix for the current gate inventory.
 The passing slices include
 checked native word and byte volatile transactions, fixed unsafe i64 atomic
 load/store/exchange/compare-exchange/fetch-add/sub/and/or/xor operations, bounded target-native raw wait/wake building blocks, guarded direct-worker spawn/join slices on Linux x86-64 and Apple Silicon, scalar plus bounded `f64` `@cabi` dynamic imports, five compiler-owned scalar CPU intrinsics on native x86-64 and Apple Silicon, bounded SSE2 four-lane integer
@@ -286,7 +302,7 @@ atomic slice has compiler-reserved `AtomicI64` storage with unsafe receiver-only
 operations, plus legacy raw i64 pointer transactions, a separate raw i32 futex
 word boundary, and a bounded unsafe join-only worker slice on Linux x86-64 and
 Apple Silicon; it is not a
-general memory-order or threading model. The passing count is refreshed only by
+general memory-order or threading model. The current passing count requires
 an authoritative post-bootstrap release-gate run.
 Its current checked native x86-64 allocator slice is
 [`SystemAllocator`](docs/V2_ALLOCATOR_GUIDE.md): fallible allocate, zeroed
@@ -342,3 +358,4 @@ is not physical GPU execution.
 Compiler speed, what was measured to improve it, and the measured
 *non*-improvements worth not re-attempting are in
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
+
