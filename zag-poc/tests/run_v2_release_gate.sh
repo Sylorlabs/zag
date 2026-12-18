@@ -10,18 +10,39 @@ cd "$(dirname "$0")/.."
 pass=0
 fail=0
 
+# Keep concurrent runs independent and preserve the actual exit status.
+work=$(mktemp -d "${TMPDIR:-/tmp}/zag-v2-gate.XXXXXXXX") || exit 2
+trap 'rm -rf "$work"' EXIT
+report=${ZAG_RELEASE_REPORT:-}
+if [[ -n "$report" ]]; then
+  # Exclusive creation prevents later runs from replacing evidence.
+  set -C
+  exec 3>"$report" || exit 2
+  set +C
+else
+  exec 3>/dev/null || exit 2
+fi
+record() {
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >&3 || exit 2
+}
+record format 1 zag-v2-release ''
 pass_case() { echo "  ok  $1"; pass=$((pass + 1)); }
 fail_case() { echo "  XX  $1"; fail=$((fail + 1)); }
 run_gate() {
-  local name=$1; shift
-  if "$@" >/tmp/zag-v2-gate.log 2>&1; then
+  local name=$1 rc
+  shift
+  if "$@" 3>&- >"$work/output" 2>&1; then
+    record pass 0 "$name" ''
     pass_case "$name"
   else
+    rc=$?
+    record fail "$rc" "$name" ''
     fail_case "$name"
-    cat /tmp/zag-v2-gate.log
+    cat "$work/output"
   fi
 }
 unsupported() {
+  record unsupported - "$1" "$2"
   fail_case "$1 — UNSUPPORTED: $2"
 }
 
@@ -93,4 +114,5 @@ unsupported "sanitizers" "bounded native --sanitize=memory has exact requested-l
 unsupported "documentation verification map" "verification matrix exists but records incomplete required capabilities"
 
 echo "════ v2-release pass=$pass fail=$fail ════"
+record complete "$pass" "$fail" ''
 [ "$fail" -eq 0 ]
