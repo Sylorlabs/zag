@@ -216,7 +216,9 @@ struct AEnv {
     byref: ArrayList[i32],
     break_lbls: ArrayList[i32],
     continue_lbls: ArrayList[i32],
+    defer_flags: ArrayList[i32],
     defer_exprs: ArrayList[*Node],
+    errdefer_flags: ArrayList[i32],
     errdefer_exprs: ArrayList[*Node],
     async_task_disps: ArrayList[i32],
     is_err_slot: i32,
@@ -424,7 +426,9 @@ fn ac_env_new() AEnv {
         .byref = make[i32](8),
         .break_lbls = make[i32](4),
         .continue_lbls = make[i32](4),
+        .defer_flags = make[i32](4),
         .defer_exprs = make[*Node](4),
+        .errdefer_flags = make[i32](4),
         .errdefer_exprs = make[*Node](4),
         .async_task_disps = make[i32](4),
         .is_err_slot = 0,
@@ -438,7 +442,9 @@ fn ac_env_dispose(env: *AEnv) void {
     free[i32](&env.*.byref);
     free[i32](&env.*.break_lbls);
     free[i32](&env.*.continue_lbls);
+    free[i32](&env.*.defer_flags);
     free[*Node](&env.*.defer_exprs);
+    free[i32](&env.*.errdefer_flags);
     free[*Node](&env.*.errdefer_exprs);
     free[i32](&env.*.async_task_disps);
 }
@@ -6828,10 +6834,15 @@ fn ac_lower_stmt(out: *ArrayList[AInstr], n: *Node, env: *AEnv, syms: ArrayList[
             push[AInstr](out, ai_pop(A_X0()));
         }
         .defer_ => |d| {
-            // Collect the deferred expression; it will be lowered at pre_epilogue.
+            // Only exits reached after this statement may run its cleanup.
+            let active: i32 = ac_slot_scratch(cg, 1);
+            push[AInstr](out, ai_mov_imm(A_X9(), 1));
+            push[AInstr](out, ai_store(A_X29(), active, A_X9()));
             if (d.is_err == 0) {
+                push[i32](&env.*.defer_flags, active);
                 push[*Node](&env.*.defer_exprs, d.expr);
             } else {
+                push[i32](&env.*.errdefer_flags, active);
                 push[*Node](&env.*.errdefer_exprs, d.expr);
             }
         }
@@ -6943,7 +6954,11 @@ fn ac_lower_arm_value(out: *ArrayList[AInstr], body: ArrayList[*Node], env: *AEn
     let last: *Node = get[*Node](body, len[*Node](body) - 1);
     switch (last.*) {
         .estmt => |e| { ac_lower_expr(out, e.expr, env, syms, cg); }
-        .defer_ => |d| { push[*Node](&env.*.defer_exprs, d.expr); }
+        .defer_ => |_| {
+            ac_lower_stmt(out, last, env, syms, cg);
+            push[AInstr](out, ai_mov_imm(A_X0(), 0));
+            push[AInstr](out, ai_push(A_X0()));
+        }
         .ret => |_r| {
             ac_lower_stmt(out, last, env, syms, cg);
             push[AInstr](out, ai_mov_imm(A_X0(), 0));
@@ -7233,18 +7248,28 @@ fn ac_lower_fn(out: *ArrayList[AInstr], f: FnDecl, lbl: i32, syms: ArrayList[AFn
     let deferins: ArrayList[AInstr] = make[AInstr](32);
     let di_pre: i32 = len[*Node](&env.defer_exprs) - 1;
     while (di_pre >= 0) {
+        let skip_site: i32 = ac_fresh(cg);
+        push[AInstr](&deferins, ai_load(A_X9(), A_X29(), get[i32](&env.defer_flags, di_pre)));
+        push[AInstr](&deferins, ai_cmp_imm(A_X9(), 0));
+        push[AInstr](&deferins, ai_je(skip_site));
         let dexpr: *Node = get[*Node](&env.defer_exprs, di_pre);
         ac_lower_expr(&deferins, dexpr, &env, syms, cg);
         push[AInstr](&deferins, ai_pop(A_X0()));
+        push[AInstr](&deferins, ai_label(skip_site));
         di_pre = di_pre - 1;
     }
     let errdeferins: ArrayList[AInstr] = make[AInstr](32);
     if (len[*Node](&env.errdefer_exprs) > 0) {
         let ei_pre: i32 = len[*Node](&env.errdefer_exprs) - 1;
         while (ei_pre >= 0) {
+            let skip_site: i32 = ac_fresh(cg);
+            push[AInstr](&errdeferins, ai_load(A_X9(), A_X29(), get[i32](&env.errdefer_flags, ei_pre)));
+            push[AInstr](&errdeferins, ai_cmp_imm(A_X9(), 0));
+            push[AInstr](&errdeferins, ai_je(skip_site));
             let eexpr: *Node = get[*Node](&env.errdefer_exprs, ei_pre);
             ac_lower_expr(&errdeferins, eexpr, &env, syms, cg);
             push[AInstr](&errdeferins, ai_pop(A_X0()));
+            push[AInstr](&errdeferins, ai_label(skip_site));
             ei_pre = ei_pre - 1;
         }
     }
@@ -7420,6 +7445,16 @@ fn ac_lower_fn(out: *ArrayList[AInstr], f: FnDecl, lbl: i32, syms: ArrayList[AFn
     // Initialize the error-return flag to 0 (success) for defer/errdefer.
     push[AInstr](out, ai_mov_imm(A_X9(), 0));
     push[AInstr](out, ai_store(A_X29(), env.is_err_slot, A_X9()));
+    let flag_i: i32 = 0;
+    while (flag_i < env.defer_flags.len) {
+        push[AInstr](out, ai_store(A_X29(), env.defer_flags.data[flag_i], A_X9()));
+        flag_i = flag_i + 1;
+    }
+    flag_i = 0;
+    while (flag_i < env.errdefer_flags.len) {
+        push[AInstr](out, ai_store(A_X29(), env.errdefer_flags.data[flag_i], A_X9()));
+        flag_i = flag_i + 1;
+    }
     // Async declarations are discovered while every control-flow arm is
     // lowered. Slots in arms that do not execute must remain null so function-
     // exit cleanup never interprets stale stack contents as task handles.
@@ -7450,7 +7485,7 @@ fn ac_lower_fn(out: *ArrayList[AInstr], f: FnDecl, lbl: i32, syms: ArrayList[AFn
     push[AInstr](out, ai_label(pre_epi));
     // Save return value on the expression stack.
     push[AInstr](out, ai_push(A_X0()));
-    // Run all defer expressions (unconditional), LIFO order.
+    // Run active defer expressions, LIFO order.
     let di_copy: i32 = 0;
     while (di_copy < len[AInstr](deferins)) {
         push[AInstr](out, get[AInstr](deferins, di_copy));

@@ -7933,11 +7933,15 @@ fn cg_lower_stmt(out: *ArrayList[Instr], n: *Node, env: *Env, syms: ArrayList[Fn
         }
         .unsafe_ => |u| { cg_lower_scoped_block(out, u.body, env, syms, cg); }
         .defer_ => |d| {
-            // Collect the deferred expression; it will be lowered at pre_epilogue.
-            // defer runs at all exits; errdefer runs only on error exits.
+            // Only exits reached after this statement may run its cleanup.
+            let active: i32 = cg_slot_scratch(env);
+            push[Instr](out, i_mov_imm(R_R11(), 1));
+            push[Instr](out, i_store(R_RBP(), active, R_R11()));
             if (d.is_err == 0) {
+                push[i32](&env.*.defer_flags, active);
                 push[*Node](&env.*.defer_exprs, d.expr);
             } else {
+                push[i32](&env.*.errdefer_flags, active);
                 push[*Node](&env.*.errdefer_exprs, d.expr);
             }
         }
@@ -8443,6 +8447,7 @@ fn cg_lower_fn(out: *ArrayList[Instr], f: FnDecl, lbl: i32, syms: ArrayList[FnSy
     }
 
     // ── body ──
+    let flags_start: i32 = out.*.len;
     // Exact async-local displacements are only known after lowering the body.
     // Route first entry through a small initialization block emitted after the
     // function body, then jump back here. This avoids zeroing unrelated frame
@@ -8475,10 +8480,31 @@ fn cg_lower_fn(out: *ArrayList[Instr], f: FnDecl, lbl: i32, syms: ArrayList[FnSy
         push[Instr](out, i_label(async_body_done_lbl));
     }
 
-    // The lowering pass owns the true frame high-water mark. Patch the already
-    // emitted prologue before optimization/encoding so scanner drift can never
-    // produce stack corruption or nondeterministic compiler behavior.
-    cg_patch_frame_size(out, frame_sub_idx, scanned_frame_size, env.frame_words);
+    // Flag locations become known during lowering. Open space once in
+    // the prologue, leaving functions without deferred cleanup unchanged.
+    let flag_count: i32 = env.defer_flags.len + env.errdefer_flags.len;
+    if (flag_count > 0) {
+        let last_body: i32 = out.*.len - 1;
+        let j: i32 = 0;
+        while (j <= flag_count) {
+            push[Instr](out, i_mov_imm(R_R11(), 0));
+            j = j + 1;
+        }
+        j = last_body;
+        while (j >= flags_start) {
+            set[Instr](out, j + flag_count + 1, get[Instr](out, j));
+            j = j - 1;
+        }
+        set[Instr](out, flags_start, i_mov_imm(R_R11(), 0));
+        j = 0;
+        while (j < flag_count) {
+            let disp: i32 = 0;
+            if (j < env.defer_flags.len) { disp = env.defer_flags.data[j]; }
+            else { disp = env.errdefer_flags.data[j - env.defer_flags.len]; }
+            set[Instr](out, flags_start + 1 + j, i_store(R_RBP(), disp, R_R11()));
+            j = j + 1;
+        }
+    }
 
     // ── fall-through: success return → pre_epilogue ──
     // A void/no-explicit-return function falls through here. Set is_err=0 (success)
@@ -8493,12 +8519,17 @@ fn cg_lower_fn(out: *ArrayList[Instr], f: FnDecl, lbl: i32, syms: ArrayList[FnSy
     // restore it, then fall through to the real epilogue.
     push[Instr](out, i_label(pre_epilogue));
     push[Instr](out, i_push(R_RAX()));   // save return value
-    // Run all defer expressions (unconditional), in reverse registration order (LIFO).
+    // Run active defer expressions, in reverse registration order (LIFO).
     let di: i32 = len[*Node](&env.defer_exprs) - 1;
     while (di >= 0) {
+        let skip_site: i32 = cg_fresh(cg);
+        push[Instr](out, i_load(R_R11(), R_RBP(), get[i32](&env.defer_flags, di)));
+        push[Instr](out, i_cmp_imm(R_R11(), 0));
+        push[Instr](out, i_je(skip_site));
         let dexpr: *Node = get[*Node](&env.defer_exprs, di);
         cg_lower_expr(out, dexpr, &env, syms, cg);
         push[Instr](out, i_pop(R_RAX()));   // discard expression result
+        push[Instr](out, i_label(skip_site));
         di = di - 1;
     }
     // Run errdefer expressions only if is_err_slot != 0.
@@ -8509,13 +8540,20 @@ fn cg_lower_fn(out: *ArrayList[Instr], f: FnDecl, lbl: i32, syms: ArrayList[FnSy
         push[Instr](out, i_je(skip_err));
         let ei: i32 = len[*Node](&env.errdefer_exprs) - 1;
         while (ei >= 0) {
+            let skip_site: i32 = cg_fresh(cg);
+            push[Instr](out, i_load(R_R11(), R_RBP(), get[i32](&env.errdefer_flags, ei)));
+            push[Instr](out, i_cmp_imm(R_R11(), 0));
+            push[Instr](out, i_je(skip_site));
             let eexpr: *Node = get[*Node](&env.errdefer_exprs, ei);
             cg_lower_expr(out, eexpr, &env, syms, cg);
             push[Instr](out, i_pop(R_RAX()));   // discard expression result
+            push[Instr](out, i_label(skip_site));
             ei = ei - 1;
         }
         push[Instr](out, i_label(skip_err));
     }
+    // Include scratch slots allocated while lowering cleanup calls.
+    cg_patch_frame_size(out, frame_sub_idx, scanned_frame_size, env.frame_words);
     // Structured ZagScript async locals are compiler-owned resources. Any
     // task that was not consumed by an explicit `await` still has a nonzero
     // handle in its original affine local. Request cooperative cancellation,
