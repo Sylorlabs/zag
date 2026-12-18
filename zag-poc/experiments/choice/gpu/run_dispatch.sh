@@ -21,8 +21,11 @@ if readelf -d dispatch | grep -q "NEEDED.*libvulkan"; then echo "Unexpected mand
 VK_DRIVER_FILES="$tmp/missing.json" VK_ICD_FILENAMES="$tmp/missing.json" timeout 15 ./dispatch > absent
 cat absent
 grep -qx 'PASS CPU fallback only' absent
-if [[ ${REQUIRE_VULKAN:-0} == 1 ]]; then
+if [[ ${REQUIRE_VULKAN:-0} == 1 || ${REQUIRE_PHYSICAL_VULKAN:-0} == 1 ]]; then
     timeout 15 ./dispatch > present
     cat present
-    grep -qx 'PASS Vulkan dispatch and CPU fallback' present
+    grep -Eq '^PASS (physical|nonphysical) Vulkan dispatch and CPU fallback$' present
+    if [[ ${REQUIRE_PHYSICAL_VULKAN:-0} == 1 ]]; then
+        grep -qx 'PASS physical Vulkan dispatch and CPU fallback' present
+    fi
 fi
