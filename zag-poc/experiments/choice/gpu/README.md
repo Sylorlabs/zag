@@ -132,3 +132,35 @@ Local external ABI mock tests checked the multi-device route, the eight-argument
 descriptor binding call, a negative C return value and missing-symbol cleanup.
 They are not evidence of GPU execution; the hosted Mesa dispatch test is
 still required.
+
+## Capability selection and recovery
+
+Vulkan discovery tries discrete GPUs, integrated GPUs, virtual devices, CPU
+implementations and unspecified devices in that order. A candidate must have
+a compute queue and usable limits and must successfully create its device
+and command pool. The adapter records the reported Vulkan device type.
+Only integrated and discrete device types qualify as physical GPU evidence.
+
+The executable embeds only the verified Vulkan shader. Its offer is bounded
+by the live storage-buffer and workgroup limits, with one extra device word
+reserved for a guard. The initialized dispatch copies the host words to the
+device before submission and reads them back after the fence. The fill
+witness checks every word and the guard, including negative values. Driver
+errors and incorrect results trigger a CPU recomputation. A changed guard
+fails the operation.
+
+Run `bash tests/run_gpu_capabilities.sh` from `zag-poc` for discovery,
+limit, ABI and recovery witnesses against a deterministic driver double.
+This test does not execute GPU work. Run
+`REQUIRE_VULKAN=1 bash experiments/choice/gpu/run_dispatch.sh` for a real
+Vulkan implementation. Mesa lavapipe is a CPU implementation and is reported
+as nonphysical. Run `REQUIRE_PHYSICAL_VULKAN=1` on a machine with a
+physical GPU to require physical execution and checked readback.
+
+The bounded Vulkan profile does not certify the full typed GPU runtime or
+native DRM submission. Those release requirements remain outstanding.
+
+The v2 release gate requires physical evidence. Set
+`ZAG_REQUIRE_PHYSICAL_VULKAN=1` when running it on a physical GPU host.
+Without that setting the physical check reports unsupported and the release
+gate fails without opening a Vulkan driver.

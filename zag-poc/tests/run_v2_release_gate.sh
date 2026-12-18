@@ -65,7 +65,9 @@ run_gate "hard errors leave no artifact" bash tests/run_no_artifact_errors.sh
 run_gate "documentation consistency" bash tests/run_docs_consistency.sh
 run_gate "generated support matrix" bash tests/run_v2_support_matrix.sh
 run_gate "WASM emission regression (no runtime)" bash tests/run_native_wasm.sh
-run_gate "GPU frontend validation (not execution)" bash tests/run_native_gpu.sh
+run_gate "GPU frontend validation" bash tests/run_native_gpu.sh
+run_gate "Vulkan capability discovery" bash tests/run_gpu_capabilities.sh
+run_gate "physical Vulkan dispatch and readback" bash tests/run_gpu_physical.sh
 run_gate "dynamic ELF ABI boundary" bash tests/run_dynamic_abi.sh
 run_gate "x86-64 C ABI object export boundary" bash tests/run_x86_64_cabi_object.sh
 run_gate "ARM64 C ABI object export boundary" bash tests/run_arm64_cabi_object.sh
@@ -88,7 +90,7 @@ unsupported "volatile/MMIO" "checked native 8/16/32-bit and word transactions pl
 unsupported "atomics and concurrency" "compiler-reserved unsafe AtomicI64 receiver operations, cross-target raw i32 wait/wake and direct captureless join-only thread slices on Linux x86-64 and Apple Silicon macOS, plus literal-validated load/store/RMW/CAS/fence orders exist, but language-wide fence semantics, general thread arguments/detach, litmus evidence, and a v2 concurrency model remain incomplete"
 unsupported "C ABI and dynamic linking" "checked v2 @cabi scalar plus bounded f64 dynamic imports, a direct captureless scalar/pointer callback, and scalar @cabi_export ET_REL objects with self-contained output or direct PLT32 import relocations exist, but general bidirectional ABI, relocation/static archive/shared-object conformance, and unload/lifetime contracts are incomplete"
 unsupported "CPU intrinsics/SIMD/inline assembly" "five compiler-owned scalar intrinsics execute on native x86-64 and Apple Silicon, alongside cross-target baseline prefetch and bounded unsafe i32x4 arithmetic/bitwise operations on x86-64 SSE2 and Apple-Silicon AArch64 Advanced SIMD, but vector types/ABI, broader SIMD, inline-assembly constraints/clobbers, and full target-feature/effect checking are incomplete"
-unsupported "physical GPU execution" "bounded loader-backed Vulkan/OpenGL/OpenCL execution and first-class Apple gpu-metal fill/depth/blend dispatch/readback exist, but the complete typed v2 GPU capability/runtime model and Linux native-DRM submission certification remain incomplete"
+unsupported "typed GPU runtime and native DRM certification" "bounded Vulkan/OpenGL/OpenCL and Apple Metal adapters exist, but the complete typed v2 GPU capability/runtime model and Linux native-DRM submission certification remain incomplete"
 unsupported "sanitizers" "bounded native --sanitize=memory has exact requested-length bounds plus 16-byte checked trailing red zones and deterministic quarantine poisoning for small allocations on x86-64/ARM64; dedicated large sanitizer allocations also use coarse trailing guard pages and pre-unmap payload poisoning, with a physically verified 16 KiB guard on Apple Silicon macOS, but allocation-site reports, stack/global instrumentation, and custom allocator coverage are incomplete"
 unsupported "documentation verification map" "verification matrix exists but records incomplete required capabilities"
 
