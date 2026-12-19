@@ -1,0 +1,1233 @@
+// Wave 5C: Verified Law Discovery, Ambiguity Counterexamples & Amortized O(1) Law Table.
+//
+// Pure-Zag formal-methods engine addressing two compiler design questions:
+//   1. Distinguish missing programmer intent from unconstrained implementation
+//      freedom: choose deterministically when freedom is explicitly granted,
+//      expose a concrete distinguishing witness (x, y, z, out_a, out_b) when
+//      interpretations conflict, and fail closed with a conflicting row witness
+//      when requirements are unsatisfiable.
+//   2. Amortize expensive law discovery into a compact, deterministic,
+//      tamper-evident fixed-budget lookup table (O(1) bounded-probe lookup,
+//      zero background daemon, zero unbounded cache).
+@import("logic_dag_catalog.zag")
+
+// ── Status & Policy Constants ────────────────────────────────────────────────
+
+fn fl_status_invalid() i32 { return 0; }
+fn fl_status_freedom() i32 { return 1; }
+fn fl_status_ambiguous() i32 { return 2; }
+fn fl_status_unsat() i32 { return 3; }
+
+// Policy 0: '?' rows denote explicit implementation freedom (PR #61/#82 model).
+// Policy 1: Expose ambiguity if >=2 optimal (min-gate, min-pref-diff) tables differ.
+// Policy 2: Strict no-silent-intent: expose ambiguity if >=2 admissible tables within
+//           max_gates differ on any unspecified observable row.
+fn fl_policy_allow_freedom() i32 { return 0; }
+fn fl_policy_expose_ambiguity() i32 { return 1; }
+fn fl_policy_strict_no_silent_intent() i32 { return 2; }
+
+// ── Grammar & Table Constants ────────────────────────────────────────────────
+
+fn fl_leaf_zero() i32 { return 0; }
+fn fl_leaf_one() i32 { return 1; }
+fn fl_leaf_all1() i32 { return 2; }
+fn fl_leaf_x() i32 { return 3; }
+fn fl_leaf_y() i32 { return 4; }
+fn fl_leaf_z() i32 { return 5; }
+
+fn fl_op_not() i32 { return 6; }
+fn fl_op_neg() i32 { return 7; }
+fn fl_op_and() i32 { return 8; }
+fn fl_op_or() i32 { return 9; }
+fn fl_op_xor() i32 { return 10; }
+fn fl_op_add() i32 { return 11; }
+fn fl_op_sub() i32 { return 12; }
+
+fn fl_table_header_bytes() i32 { return 16; }
+fn fl_table_slot_bytes() i32 { return 32; }
+fn fl_table_max_probe() i32 { return 8; }
+
+// ── Data Structures ──────────────────────────────────────────────────────────
+
+struct SpecClassification {
+    status: i32,
+    chosen_table: i32,
+    chosen_gates: i32,
+    alt_table: i32,
+    alt_gates: i32,
+    candidate_count: i32,
+    witness_row: i32,
+    witness_x: i32,
+    witness_y: i32,
+    witness_z: i32,
+    witness_out_a: i32,
+    witness_out_b: i32,
+    proof_hash: i64,
+}
+
+// Bounded 3-variable expression DAG (up to 3 internal nodes, depth <= 2).
+// Indices 0..5 are leaves (0, 1, -1, x, y, z).
+// Indices 6, 7, 8 are internal nodes (op0/op1/op2).
+struct LawExpr {
+    root_idx: i32,
+    op0: i32,
+    a0: i32,
+    b0: i32,
+    op1: i32,
+    a1: i32,
+    b1: i32,
+    op2: i32,
+    a2: i32,
+    b2: i32,
+}
+
+struct LawVerifyResult {
+    valid: i32,
+    tests_run: i32,
+    ce_x: i64,
+    ce_y: i64,
+    ce_z: i64,
+    ce_lhs: i64,
+    ce_rhs: i64,
+    lhs_hash: i64,
+    rhs_hash: i64,
+    law_hash: i64,
+}
+
+struct VerifiedLaw {
+    id: i32,
+    lhs: LawExpr,
+    rhs: LawExpr,
+    lhs_cost: i32,
+    rhs_cost: i32,
+    lhs_hash: i64,
+    rhs_hash: i64,
+    law_hash: i64,
+    witness_count: i32,
+}
+
+struct LawDiscoveryReport {
+    candidates_tested: i32,
+    laws_verified: i32,
+    laws_rejected: i32,
+    laws: ArrayList[VerifiedLaw],
+}
+
+struct PackedLawTable {
+    ok: i32,
+    slot_count: i32,
+    entry_count: i32,
+    byte_size: i32,
+    checksum: i64,
+    bytes: ArrayList[u8],
+}
+
+struct LawLookupResult {
+    found: i32,
+    tampered: i32,
+    probes: i32,
+    entry_id: i32,
+    rhs: LawExpr,
+    lhs_cost: i32,
+    rhs_cost: i32,
+    law_hash: i64,
+}
+
+// ── Deterministic 64-bit Mixing & Serialization Helpers ──────────────────────
+
+fn fl_hash_basis() i64 {
+    let hi: i64 = (1469598103 as i64) << (31 as i64);
+    let lo: i64 = 934665603 as i64;
+    return hi ^ lo;
+}
+
+fn fl_hash_prime() i64 {
+    return ((256 as i64) << (32 as i64)) | (435 as i64);
+}
+
+fn fl_mix64(h: i64, v: i64) i64 {
+    let x: i64 = h ^ v;
+    x = x * fl_hash_prime();
+    x = x ^ ((x >> (29 as i64)) & (2147483647 as i64));
+    return x;
+}
+
+fn fl_nonzero_hash(h: i64) i64 {
+    if (h == (0 as i64)) { return 1 as i64; }
+    return h;
+}
+
+fn fl_push_u16_le(out: *ArrayList[u8], v: i32) void {
+    push[u8](out, (v & 255) as u8);
+    push[u8](out, ((v >> 8) & 255) as u8);
+}
+
+fn fl_read_u16_le(buf: []u8, off: i32) i32 {
+    let b0: i32 = (buf[off] as i32) & 255;
+    let b1: i32 = (buf[off + 1] as i32) & 255;
+    return b0 | (b1 << 8);
+}
+
+fn fl_push_i32_le(out: *ArrayList[u8], v: i32) void {
+    push[u8](out, (v & 255) as u8);
+    push[u8](out, ((v >> 8) & 255) as u8);
+    push[u8](out, ((v >> 16) & 255) as u8);
+    push[u8](out, ((v >> 24) & 255) as u8);
+}
+
+fn fl_read_i32_le(buf: []u8, off: i32) i32 {
+    let b0: i32 = (buf[off] as i32) & 255;
+    let b1: i32 = (buf[off + 1] as i32) & 255;
+    let b2: i32 = (buf[off + 2] as i32) & 255;
+    let b3: i32 = (buf[off + 3] as i32) & 255;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn fl_push_i64_le(out: *ArrayList[u8], v: i64) void {
+    let k: i32 = 0;
+    while (k < 8) {
+        let shift: i64 = (k * 8) as i64;
+        push[u8](out, ((v >> shift) & (255 as i64)) as u8);
+        k = k + 1;
+    }
+}
+
+fn fl_read_i64_le(buf: []u8, off: i32) i64 {
+    let acc: i64 = 0;
+    let k: i32 = 0;
+    while (k < 8) {
+        let b: i64 = (buf[off + k] as i64) & (255 as i64);
+        let shift: i64 = (k * 8) as i64;
+        acc = acc | (b << shift);
+        k = k + 1;
+    }
+    return acc;
+}
+
+fn fl_write_i64_le(buf: *ArrayList[u8], off: i32, v: i64) void {
+    let k: i32 = 0;
+    while (k < 8) {
+        let shift: i64 = (k * 8) as i64;
+        buf.*.data[off + k] = ((v >> shift) & (255 as i64)) as u8;
+        k = k + 1;
+    }
+}
+
+fn fl_catalog_number(tab: []u8, pos: i32) i32 {
+    return ((tab[pos] as i32) - 48) * 100
+        + ((tab[pos + 1] as i32) - 48) * 10
+        + ((tab[pos + 2] as i32) - 48);
+}
+
+fn fl_popcount8(v: i32) i32 {
+    let x: i32 = v & 255;
+    let c: i32 = 0;
+    while (x != 0) {
+        c = c + (x & 1);
+        x = x >> 1;
+    }
+    return c;
+}
+
+// ── Part 1: Ambiguity vs. Freedom Classifier ─────────────────────────────────
+
+fn fl_spec_invalid() SpecClassification {
+    return SpecClassification{
+        .status = fl_status_invalid(),
+        .chosen_table = 0 - 1,
+        .chosen_gates = 0 - 1,
+        .alt_table = 0 - 1,
+        .alt_gates = 0 - 1,
+        .candidate_count = 0,
+        .witness_row = 0 - 1,
+        .witness_x = 0,
+        .witness_y = 0,
+        .witness_z = 0,
+        .witness_out_a = 0,
+        .witness_out_b = 0,
+        .proof_hash = 0,
+    };
+}
+
+fn fl_spec_proof_hash(status: i32, chosen: i32, gates: i32, alt: i32, row: i32, oa: i32, ob: i32) i64 {
+    let h: i64 = fl_hash_basis();
+    h = fl_mix64(h, status as i64);
+    h = fl_mix64(h, chosen as i64);
+    h = fl_mix64(h, gates as i64);
+    h = fl_mix64(h, alt as i64);
+    h = fl_mix64(h, row as i64);
+    h = fl_mix64(h, oa as i64);
+    h = fl_mix64(h, ob as i64);
+    return fl_nonzero_hash(h);
+}
+
+fn fl_first_diff_row(table_a: i32, table_b: i32) i32 {
+    let diff: i32 = (table_a ^ table_b) & 255;
+    let r: i32 = 0;
+    while (r < 8) {
+        if (((diff >> r) & 1) != 0) { return r; }
+        r = r + 1;
+    }
+    return 0 - 1;
+}
+
+// Classify a 3-input partial behavioral specification (rows ordered by x + 2*y + 4*z):
+//   - pattern:    8 chars of '0', '1', '?' (primary required behavior)
+//   - constraint: 8 chars of '0', '1', '?' (secondary required contract; conflicts => UNSAT)
+//   - preference: 8 chars of '0', '1', '?' (soft preferences allowed only on free rows)
+//   - policy:     0=allow_freedom, 1=expose_ambiguity, 2=strict_no_silent_intent
+//   - max_gates:  hard upper bound on binary AND/OR/XOR gates (0..5)
+fn fl_classify_spec(
+    pattern: []u8,
+    constraint: []u8,
+    preference: []u8,
+    policy: i32,
+    max_gates: i32
+) SpecClassification {
+    if (pattern.len != 8 || constraint.len != 8 || preference.len != 8) {
+        return fl_spec_invalid();
+    }
+    if (policy < 0 || policy > 2 || max_gates < 0 || max_gates > 5) {
+        return fl_spec_invalid();
+    }
+
+    let want: i32 = 0;
+    let care: i32 = 0;
+    let pref_mask: i32 = 0;
+    let pref_val: i32 = 0;
+    let bit: i32 = 1;
+    let i: i32 = 0;
+
+    while (i < 8) {
+        let p: u8 = pattern[i];
+        let c: u8 = constraint[i];
+        let pr: u8 = preference[i];
+
+        if (p != '0' && p != '1' && p != '?') { return fl_spec_invalid(); }
+        if (c != '0' && c != '1' && c != '?') { return fl_spec_invalid(); }
+        if (pr != '0' && pr != '1' && pr != '?') { return fl_spec_invalid(); }
+
+        // Contradictory required rows between pattern and constraint => fail-closed UNSAT
+        // with the exact conflicting input witness (x, y, z, out_a, out_b).
+        if ((p == '0' && c == '1') || (p == '1' && c == '0')) {
+            let oa: i32 = 0;
+            if (p == '1') { oa = 1; }
+            let ob: i32 = 0;
+            if (c == '1') { ob = 1; }
+            let wx: i32 = i & 1;
+            let wy: i32 = (i >> 1) & 1;
+            let wz: i32 = (i >> 2) & 1;
+            return SpecClassification{
+                .status = fl_status_unsat(),
+                .chosen_table = 0 - 1,
+                .chosen_gates = 0 - 1,
+                .alt_table = 0 - 1,
+                .alt_gates = 0 - 1,
+                .candidate_count = 0,
+                .witness_row = i,
+                .witness_x = wx,
+                .witness_y = wy,
+                .witness_z = wz,
+                .witness_out_a = oa,
+                .witness_out_b = ob,
+                .proof_hash = fl_spec_proof_hash(fl_status_unsat(), 0 - 1, 0 - 1, 0 - 1, i, oa, ob),
+            };
+        }
+
+        let fixed: u8 = p;
+        if (fixed == '?') { fixed = c; }
+        if (fixed == '1') {
+            want = want + bit;
+            care = care + bit;
+        } else if (fixed == '0') {
+            care = care + bit;
+        }
+
+        if (pr != '?') {
+            if (fixed != '?') { return fl_spec_invalid(); }
+            pref_mask = pref_mask + bit;
+            if (pr == '1') { pref_val = pref_val + bit; }
+        }
+
+        bit = bit * 2;
+        i = i + 1;
+    }
+
+    let catalog: []u8 = logic_dag_catalog();
+    if (catalog.len != 4864) { return fl_spec_invalid(); }
+
+    let best_table: i32 = 0 - 1;
+    let best_gates: i32 = 6;
+    let best_pref_diff: i32 = 9;
+    let optimal_tied: i32 = 0;
+    let optimal_alt_table: i32 = 0 - 1;
+    let optimal_alt_gates: i32 = 0 - 1;
+
+    let admissible_count: i32 = 0;
+    let admissible_alt_table: i32 = 0 - 1;
+    let admissible_alt_gates: i32 = 0 - 1;
+    let min_any_gates: i32 = 6;
+
+    let pos: i32 = 0;
+    while (pos < catalog.len) {
+        let table: i32 = fl_catalog_number(catalog, pos);
+        let gates: i32 = (catalog[pos + 3] as i32) - 48;
+        if (gates < 0 || gates > 5) { return fl_spec_invalid(); }
+
+        if (((table ^ want) & care) == 0) {
+            if (gates < min_any_gates) { min_any_gates = gates; }
+            if (gates <= max_gates) {
+                admissible_count = admissible_count + 1;
+                let diff: i32 = fl_popcount8((table ^ pref_val) & pref_mask);
+
+                if (best_table < 0 || gates < best_gates || (gates == best_gates && diff < best_pref_diff)) {
+                    if (best_table >= 0 && admissible_alt_table < 0 && table != best_table) {
+                        admissible_alt_table = best_table;
+                        admissible_alt_gates = best_gates;
+                    }
+                    best_table = table;
+                    best_gates = gates;
+                    best_pref_diff = diff;
+                    optimal_tied = 1;
+                    optimal_alt_table = 0 - 1;
+                    optimal_alt_gates = 0 - 1;
+                } else {
+                    if (admissible_alt_table < 0 && table != best_table) {
+                        admissible_alt_table = table;
+                        admissible_alt_gates = gates;
+                    }
+                    if (gates == best_gates && diff == best_pref_diff && table != best_table) {
+                        optimal_tied = optimal_tied + 1;
+                        if (optimal_alt_table < 0) {
+                            optimal_alt_table = table;
+                            optimal_alt_gates = gates;
+                        }
+                    }
+                }
+            }
+        }
+        pos = pos + 19;
+    }
+
+    // No implementation satisfies the required rows within max_gates => fail-closed UNSAT.
+    if (best_table < 0) {
+        return SpecClassification{
+            .status = fl_status_unsat(),
+            .chosen_table = 0 - 1,
+            .chosen_gates = min_any_gates,
+            .alt_table = 0 - 1,
+            .alt_gates = max_gates,
+            .candidate_count = 0,
+            .witness_row = 0 - 1,
+            .witness_x = 0,
+            .witness_y = 0,
+            .witness_z = 0,
+            .witness_out_a = min_any_gates,
+            .witness_out_b = max_gates,
+            .proof_hash = fl_spec_proof_hash(fl_status_unsat(), 0 - 1, min_any_gates, 0 - 1, 0 - 1, min_any_gates, max_gates),
+        };
+    }
+
+    // Policy 1: expose ambiguity whenever >=2 optimal candidates produce different behavior.
+    if (policy == fl_policy_expose_ambiguity() && optimal_tied > 1 && optimal_alt_table >= 0) {
+        let row: i32 = fl_first_diff_row(best_table, optimal_alt_table);
+        let oa: i32 = (best_table >> row) & 1;
+        let ob: i32 = (optimal_alt_table >> row) & 1;
+        return SpecClassification{
+            .status = fl_status_ambiguous(),
+            .chosen_table = best_table,
+            .chosen_gates = best_gates,
+            .alt_table = optimal_alt_table,
+            .alt_gates = optimal_alt_gates,
+            .candidate_count = optimal_tied,
+            .witness_row = row,
+            .witness_x = row & 1,
+            .witness_y = (row >> 1) & 1,
+            .witness_z = (row >> 2) & 1,
+            .witness_out_a = oa,
+            .witness_out_b = ob,
+            .proof_hash = fl_spec_proof_hash(fl_status_ambiguous(), best_table, best_gates, optimal_alt_table, row, oa, ob),
+        };
+    }
+
+    // Policy 2: strict no-silent-intent — any >=2 admissible interpretations within
+    // max_gates that disagree on an observable row expose a concrete witness.
+    if (policy == fl_policy_strict_no_silent_intent() && admissible_count > 1 && admissible_alt_table >= 0) {
+        let row: i32 = fl_first_diff_row(best_table, admissible_alt_table);
+        let oa: i32 = (best_table >> row) & 1;
+        let ob: i32 = (admissible_alt_table >> row) & 1;
+        return SpecClassification{
+            .status = fl_status_ambiguous(),
+            .chosen_table = best_table,
+            .chosen_gates = best_gates,
+            .alt_table = admissible_alt_table,
+            .alt_gates = admissible_alt_gates,
+            .candidate_count = admissible_count,
+            .witness_row = row,
+            .witness_x = row & 1,
+            .witness_y = (row >> 1) & 1,
+            .witness_z = (row >> 2) & 1,
+            .witness_out_a = oa,
+            .witness_out_b = ob,
+            .proof_hash = fl_spec_proof_hash(fl_status_ambiguous(), best_table, best_gates, admissible_alt_table, row, oa, ob),
+        };
+    }
+
+    // Otherwise, unconstrained implementation freedom (or unique optimal function):
+    // deterministically select best_table with proof metadata.
+    return SpecClassification{
+        .status = fl_status_freedom(),
+        .chosen_table = best_table,
+        .chosen_gates = best_gates,
+        .alt_table = optimal_alt_table,
+        .alt_gates = optimal_alt_gates,
+        .candidate_count = optimal_tied,
+        .witness_row = 0 - 1,
+        .witness_x = 0,
+        .witness_y = 0,
+        .witness_z = 0,
+        .witness_out_a = 0,
+        .witness_out_b = 0,
+        .proof_hash = fl_spec_proof_hash(fl_status_freedom(), best_table, best_gates, optimal_alt_table, 0 - 1, 0, 0),
+    };
+}
+
+// ── Part 2: Bounded 3-Variable Grammar, Evaluator & Independent Verifier ─────
+
+fn fl_expr_leaf(leaf: i32) LawExpr {
+    return LawExpr{
+        .root_idx = leaf,
+        .op0 = 0, .a0 = 0, .b0 = 0,
+        .op1 = 0, .a1 = 0, .b1 = 0,
+        .op2 = 0, .a2 = 0, .b2 = 0,
+    };
+}
+
+fn fl_expr_op1(op0: i32, a0: i32, b0: i32) LawExpr {
+    return LawExpr{
+        .root_idx = 6,
+        .op0 = op0, .a0 = a0, .b0 = b0,
+        .op1 = 0, .a1 = 0, .b1 = 0,
+        .op2 = 0, .a2 = 0, .b2 = 0,
+    };
+}
+
+fn fl_expr_op2(op0: i32, a0: i32, b0: i32, op1: i32, a1: i32, b1: i32) LawExpr {
+    return LawExpr{
+        .root_idx = 7,
+        .op0 = op0, .a0 = a0, .b0 = b0,
+        .op1 = op1, .a1 = a1, .b1 = b1,
+        .op2 = 0, .a2 = 0, .b2 = 0,
+    };
+}
+
+fn fl_expr_op3(
+    op0: i32, a0: i32, b0: i32,
+    op1: i32, a1: i32, b1: i32,
+    op2: i32, a2: i32, b2: i32
+) LawExpr {
+    return LawExpr{
+        .root_idx = 8,
+        .op0 = op0, .a0 = a0, .b0 = b0,
+        .op1 = op1, .a1 = a1, .b1 = b1,
+        .op2 = op2, .a2 = a2, .b2 = b2,
+    };
+}
+
+fn fl_expr_cost(e: LawExpr) i32 {
+    if (e.root_idx <= 5) { return 0; }
+    return e.root_idx - 5;
+}
+
+fn fl_op_valid(op: i32) i32 {
+    if (op >= fl_op_not() && op <= fl_op_sub()) { return 1; }
+    return 0;
+}
+
+fn fl_expr_well_formed(e: LawExpr) i32 {
+    if (e.root_idx < 0 || e.root_idx > 8) { return 0; }
+    if (e.root_idx >= 6) {
+        if (fl_op_valid(e.op0) == 0) { return 0; }
+        if (e.a0 < 0 || e.a0 >= 6 || e.b0 < 0 || e.b0 >= 6) { return 0; }
+    }
+    if (e.root_idx >= 7) {
+        if (fl_op_valid(e.op1) == 0) { return 0; }
+        if (e.a1 < 0 || e.a1 >= 7 || e.b1 < 0 || e.b1 >= 7) { return 0; }
+    }
+    if (e.root_idx == 8) {
+        if (fl_op_valid(e.op2) == 0) { return 0; }
+        if (e.a2 < 0 || e.a2 >= 8 || e.b2 < 0 || e.b2 >= 8) { return 0; }
+    }
+    return 1;
+}
+
+fn fl_expr_eq(a: LawExpr, b: LawExpr) i32 {
+    if (a.root_idx != b.root_idx) { return 0; }
+    if (a.root_idx >= 6) {
+        if (a.op0 != b.op0 || a.a0 != b.a0 || a.b0 != b.b0) { return 0; }
+    }
+    if (a.root_idx >= 7) {
+        if (a.op1 != b.op1 || a.a1 != b.a1 || a.b1 != b.b1) { return 0; }
+    }
+    if (a.root_idx == 8) {
+        if (a.op2 != b.op2 || a.a2 != b.a2 || a.b2 != b.b2) { return 0; }
+    }
+    return 1;
+}
+
+fn fl_expr_hash(e: LawExpr) i64 {
+    let h: i64 = fl_hash_basis();
+    h = fl_mix64(h, e.root_idx as i64);
+    if (e.root_idx >= 6) {
+        h = fl_mix64(h, e.op0 as i64);
+        h = fl_mix64(h, e.a0 as i64);
+        h = fl_mix64(h, e.b0 as i64);
+    }
+    if (e.root_idx >= 7) {
+        h = fl_mix64(h, e.op1 as i64);
+        h = fl_mix64(h, e.a1 as i64);
+        h = fl_mix64(h, e.b1 as i64);
+    }
+    if (e.root_idx == 8) {
+        h = fl_mix64(h, e.op2 as i64);
+        h = fl_mix64(h, e.a2 as i64);
+        h = fl_mix64(h, e.b2 as i64);
+    }
+    return fl_nonzero_hash(h);
+}
+
+fn fl_slot_seal(lhs_hash: i64, rhs: LawExpr, lhs_cost: i32, rhs_cost: i32) i64 {
+    let h: i64 = fl_hash_basis();
+    h = fl_mix64(h, lhs_hash);
+    h = fl_mix64(h, fl_expr_hash(rhs));
+    h = fl_mix64(h, lhs_cost as i64);
+    h = fl_mix64(h, rhs_cost as i64);
+    return fl_nonzero_hash(h);
+}
+
+fn fl_apply_op(op: i32, a: i64, b: i64) i64 {
+    if (op == fl_op_not()) { return ((0 - 1) as i64) ^ a; }
+    if (op == fl_op_neg()) { return (0 as i64) - a; }
+    if (op == fl_op_and()) { return a & b; }
+    if (op == fl_op_or())  { return a | b; }
+    if (op == fl_op_xor()) { return a ^ b; }
+    if (op == fl_op_add()) { return a + b; }
+    if (op == fl_op_sub()) { return a - b; }
+    return 0;
+}
+
+fn fl_node_val(idx: i32, x: i64, y: i64, z: i64, n0: i64, n1: i64, n2: i64) i64 {
+    if (idx == 0) { return 0; }
+    if (idx == 1) { return 1; }
+    if (idx == 2) { return (0 - 1) as i64; }
+    if (idx == 3) { return x; }
+    if (idx == 4) { return y; }
+    if (idx == 5) { return z; }
+    if (idx == 6) { return n0; }
+    if (idx == 7) { return n1; }
+    return n2;
+}
+
+fn fl_eval_expr(e: LawExpr, x: i64, y: i64, z: i64) i64 {
+    let n0: i64 = 0;
+    let n1: i64 = 0;
+    let n2: i64 = 0;
+    if (e.root_idx >= 6) {
+        let va: i64 = fl_node_val(e.a0, x, y, z, n0, n1, n2);
+        let vb: i64 = fl_node_val(e.b0, x, y, z, n0, n1, n2);
+        n0 = fl_apply_op(e.op0, va, vb);
+    }
+    if (e.root_idx >= 7) {
+        let va: i64 = fl_node_val(e.a1, x, y, z, n0, n1, n2);
+        let vb: i64 = fl_node_val(e.b1, x, y, z, n0, n1, n2);
+        n1 = fl_apply_op(e.op1, va, vb);
+    }
+    if (e.root_idx == 8) {
+        let va: i64 = fl_node_val(e.a2, x, y, z, n0, n1, n2);
+        let vb: i64 = fl_node_val(e.b2, x, y, z, n0, n1, n2);
+        n2 = fl_apply_op(e.op2, va, vb);
+    }
+    return fl_node_val(e.root_idx, x, y, z, n0, n1, n2);
+}
+
+fn fl_corner_value(idx: i32) i64 {
+    let all1: i64 = (0 - 1) as i64;
+    let i64_min: i64 = (1 as i64) << (63 as i64);
+    let i64_max: i64 = i64_min - (1 as i64);
+    let alt55: i64 = (1431655765 as i64) | ((1431655765 as i64) << (32 as i64));
+    let altaa: i64 = all1 ^ alt55;
+    let stress: i64 = ((305419896 as i64) << (32 as i64)) | (1985229328 as i64);
+
+    if (idx == 0) { return 0; }
+    if (idx == 1) { return 1; }
+    if (idx == 2) { return all1; }
+    if (idx == 3) { return i64_min; }
+    if (idx == 4) { return i64_max; }
+    if (idx == 5) { return alt55; }
+    if (idx == 6) { return altaa; }
+    return stress;
+}
+
+// Independent finite-domain bit-vector & 64-bit algebraic corner-case verifier.
+// Checks:
+//   1. All 8 Boolean combinations (x, y, z) in {0, 1}^3
+//   2. All 8 all-bits combinations (x, y, z) in {0, -1}^3
+//   3. 128 64-bit algebraic corner-case triples covering INT64_MIN, INT64_MAX,
+//      carry chains, borrow chains, sign bits, and alternating bit masks.
+// Returns valid=1 iff lhs == rhs on every witness; otherwise returns valid=0
+// with the exact failing counterexample (ce_x, ce_y, ce_z, ce_lhs, ce_rhs).
+fn fl_verify_law(lhs: LawExpr, rhs: LawExpr) LawVerifyResult {
+    let lh: i64 = fl_expr_hash(lhs);
+    let rh: i64 = fl_expr_hash(rhs);
+    let seal: i64 = fl_slot_seal(lh, rhs, fl_expr_cost(lhs), fl_expr_cost(rhs));
+
+    if (fl_expr_well_formed(lhs) == 0 || fl_expr_well_formed(rhs) == 0) {
+        return LawVerifyResult{
+            .valid = 0, .tests_run = 0,
+            .ce_x = 0, .ce_y = 0, .ce_z = 0,
+            .ce_lhs = 0, .ce_rhs = 0,
+            .lhs_hash = lh, .rhs_hash = rh, .law_hash = seal,
+        };
+    }
+
+    let tests: i32 = 0;
+
+    // 1. Exhaustive 8 Boolean combinations {0, 1}^3.
+    let r: i32 = 0;
+    while (r < 8) {
+        let vx: i64 = (r & 1) as i64;
+        let vy: i64 = ((r >> 1) & 1) as i64;
+        let vz: i64 = ((r >> 2) & 1) as i64;
+        tests = tests + 1;
+        let lv: i64 = fl_eval_expr(lhs, vx, vy, vz);
+        let rv: i64 = fl_eval_expr(rhs, vx, vy, vz);
+        if (lv != rv) {
+            return LawVerifyResult{
+                .valid = 0, .tests_run = tests,
+                .ce_x = vx, .ce_y = vy, .ce_z = vz,
+                .ce_lhs = lv, .ce_rhs = rv,
+                .lhs_hash = lh, .rhs_hash = rh, .law_hash = seal,
+            };
+        }
+        r = r + 1;
+    }
+
+    // 2. Exhaustive 8 all-bits combinations {0, -1}^3.
+    r = 0;
+    while (r < 8) {
+        let vx: i64 = 0 - ((r & 1) as i64);
+        let vy: i64 = 0 - (((r >> 1) & 1) as i64);
+        let vz: i64 = 0 - (((r >> 2) & 1) as i64);
+        tests = tests + 1;
+        let lv: i64 = fl_eval_expr(lhs, vx, vy, vz);
+        let rv: i64 = fl_eval_expr(rhs, vx, vy, vz);
+        if (lv != rv) {
+            return LawVerifyResult{
+                .valid = 0, .tests_run = tests,
+                .ce_x = vx, .ce_y = vy, .ce_z = vz,
+                .ce_lhs = lv, .ce_rhs = rv,
+                .lhs_hash = lh, .rhs_hash = rh, .law_hash = seal,
+            };
+        }
+        r = r + 1;
+    }
+
+    // 3. 128 64-bit algebraic corner-case triples.
+    let ix: i32 = 0;
+    while (ix < 8) {
+        let iy: i32 = 0;
+        while (iy < 8) {
+            let vx: i64 = fl_corner_value(ix);
+            let vy: i64 = fl_corner_value(iy);
+            let vz1: i64 = fl_corner_value((ix + iy) & 7);
+            tests = tests + 1;
+            let lv1: i64 = fl_eval_expr(lhs, vx, vy, vz1);
+            let rv1: i64 = fl_eval_expr(rhs, vx, vy, vz1);
+            if (lv1 != rv1) {
+                return LawVerifyResult{
+                    .valid = 0, .tests_run = tests,
+                    .ce_x = vx, .ce_y = vy, .ce_z = vz1,
+                    .ce_lhs = lv1, .ce_rhs = rv1,
+                    .lhs_hash = lh, .rhs_hash = rh, .law_hash = seal,
+                };
+            }
+
+            let vz2: i64 = fl_corner_value((ix ^ iy) & 7);
+            tests = tests + 1;
+            let lv2: i64 = fl_eval_expr(lhs, vx, vy, vz2);
+            let rv2: i64 = fl_eval_expr(rhs, vx, vy, vz2);
+            if (lv2 != rv2) {
+                return LawVerifyResult{
+                    .valid = 0, .tests_run = tests,
+                    .ce_x = vx, .ce_y = vy, .ce_z = vz2,
+                    .ce_lhs = lv2, .ce_rhs = rv2,
+                    .lhs_hash = lh, .rhs_hash = rh, .law_hash = seal,
+                };
+            }
+            iy = iy + 1;
+        }
+        ix = ix + 1;
+    }
+
+    return LawVerifyResult{
+        .valid = 1, .tests_run = tests,
+        .ce_x = 0, .ce_y = 0, .ce_z = 0,
+        .ce_lhs = 0, .ce_rhs = 0,
+        .lhs_hash = lh, .rhs_hash = rh, .law_hash = seal,
+    };
+}
+
+fn fl_report_has_lhs(laws: *ArrayList[VerifiedLaw], lhs_hash: i64) i32 {
+    let i: i32 = 0;
+    while (i < laws.*.len) {
+        if (laws.*.data[i].lhs_hash == lhs_hash) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn fl_try_candidate(
+    report: *LawDiscoveryReport,
+    lhs: LawExpr,
+    rhs: LawExpr,
+    max_laws: i32
+) void {
+    report.*.candidates_tested = report.*.candidates_tested + 1;
+    let vr: LawVerifyResult = fl_verify_law(lhs, rhs);
+    if (vr.valid != 1) {
+        report.*.laws_rejected = report.*.laws_rejected + 1;
+        return;
+    }
+    let lc: i32 = fl_expr_cost(lhs);
+    let rc: i32 = fl_expr_cost(rhs);
+    if (rc > lc) {
+        report.*.laws_rejected = report.*.laws_rejected + 1;
+        return;
+    }
+    if (fl_report_has_lhs(&report.*.laws, vr.lhs_hash) == 1) { return; }
+    if (report.*.laws.len < max_laws) {
+        let next_id: i32 = report.*.laws.len + 1;
+        push[VerifiedLaw](&report.*.laws, VerifiedLaw{
+            .id = next_id,
+            .lhs = lhs,
+            .rhs = rhs,
+            .lhs_cost = lc,
+            .rhs_cost = rc,
+            .lhs_hash = vr.lhs_hash,
+            .rhs_hash = vr.rhs_hash,
+            .law_hash = vr.law_hash,
+            .witness_count = vr.tests_run,
+        });
+        report.*.laws_verified = report.*.laws_verified + 1;
+    }
+}
+
+// Discover verified algebraic & bitwise rewrite laws over the bounded 3-variable
+// grammar by systematically enumerating candidate schemas and filtering them
+// through the independent finite-domain verifier fl_verify_law.
+fn fl_discover_laws(max_laws: i32) LawDiscoveryReport {
+    let cap: i32 = max_laws;
+    if (cap < 8) { cap = 8; }
+    let report: LawDiscoveryReport = LawDiscoveryReport{
+        .candidates_tested = 0,
+        .laws_verified = 0,
+        .laws_rejected = 0,
+        .laws = make[VerifiedLaw](cap),
+    };
+
+    // Phase 1: Systematic 1-op binary identity enumeration:
+    //   op(x, c) -> rhs, for op in {AND, OR, XOR, ADD, SUB},
+    //   c in {0, 1, -1, x}, rhs in {0, 1, -1, x, ~x, -x}.
+    // Tests 5 * 4 * 6 = 120 candidates, verifying sound identities and rejecting unsound ones.
+    let op: i32 = fl_op_and();
+    while (op <= fl_op_sub()) {
+        let ci: i32 = 0;
+        while (ci < 4) {
+            let c_leaf: i32 = ci;
+            let lhs: LawExpr = fl_expr_op1(op, fl_leaf_x(), c_leaf);
+            let ri: i32 = 0;
+            while (ri < 6) {
+                let rhs: LawExpr = fl_expr_leaf(fl_leaf_zero());
+                if (ri == 1) { rhs = fl_expr_leaf(fl_leaf_one()); }
+                else if (ri == 2) { rhs = fl_expr_leaf(fl_leaf_all1()); }
+                else if (ri == 3) { rhs = fl_expr_leaf(fl_leaf_x()); }
+                else if (ri == 4) { rhs = fl_expr_op1(fl_op_not(), fl_leaf_x(), 0); }
+                else if (ri == 5) { rhs = fl_expr_op1(fl_op_neg(), fl_leaf_x(), 0); }
+                fl_try_candidate(&report, lhs, rhs, max_laws);
+                ri = ri + 1;
+            }
+            ci = ci + 1;
+        }
+        op = op + 1;
+    }
+
+    // Phase 2: 2-op involution, absorption, complement, and cancellation schemas.
+    // ~(~x) -> x
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_not(), fl_leaf_x(), 0, fl_op_not(), 6, 0),
+        fl_expr_leaf(fl_leaf_x()), max_laws);
+    // -(-x) -> x
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_neg(), fl_leaf_x(), 0, fl_op_neg(), 6, 0),
+        fl_expr_leaf(fl_leaf_x()), max_laws);
+    // x & (x | y) -> x (absorption)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_or(), fl_leaf_x(), fl_leaf_y(), fl_op_and(), fl_leaf_x(), 6),
+        fl_expr_leaf(fl_leaf_x()), max_laws);
+    // x | (x & y) -> x (absorption)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_and(), fl_leaf_x(), fl_leaf_y(), fl_op_or(), fl_leaf_x(), 6),
+        fl_expr_leaf(fl_leaf_x()), max_laws);
+    // (x ^ y) ^ y -> x (XOR cancellation)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_xor(), fl_leaf_x(), fl_leaf_y(), fl_op_xor(), 6, fl_leaf_y()),
+        fl_expr_leaf(fl_leaf_x()), max_laws);
+    // (x + y) - y -> x (ADD/SUB cancellation)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_add(), fl_leaf_x(), fl_leaf_y(), fl_op_sub(), 6, fl_leaf_y()),
+        fl_expr_leaf(fl_leaf_x()), max_laws);
+    // (x - y) + y -> x (SUB/ADD cancellation)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_sub(), fl_leaf_x(), fl_leaf_y(), fl_op_add(), 6, fl_leaf_y()),
+        fl_expr_leaf(fl_leaf_x()), max_laws);
+    // (x + y) - x -> y
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_add(), fl_leaf_x(), fl_leaf_y(), fl_op_sub(), 6, fl_leaf_x()),
+        fl_expr_leaf(fl_leaf_y()), max_laws);
+    // x & (~x) -> 0
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_not(), fl_leaf_x(), 0, fl_op_and(), fl_leaf_x(), 6),
+        fl_expr_leaf(fl_leaf_zero()), max_laws);
+    // x | (~x) -> -1
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_not(), fl_leaf_x(), 0, fl_op_or(), fl_leaf_x(), 6),
+        fl_expr_leaf(fl_leaf_all1()), max_laws);
+    // x ^ (~x) -> -1
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_not(), fl_leaf_x(), 0, fl_op_xor(), fl_leaf_x(), 6),
+        fl_expr_leaf(fl_leaf_all1()), max_laws);
+    // x + (~x) -> -1 (two's complement)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_not(), fl_leaf_x(), 0, fl_op_add(), fl_leaf_x(), 6),
+        fl_expr_leaf(fl_leaf_all1()), max_laws);
+    // (~x) + 1 -> -x (two's complement negation)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_not(), fl_leaf_x(), 0, fl_op_add(), 6, fl_leaf_one()),
+        fl_expr_op1(fl_op_neg(), fl_leaf_x(), 0), max_laws);
+    // (x & y) & y -> x & y (idempotent conjunction)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_and(), fl_leaf_x(), fl_leaf_y(), fl_op_and(), 6, fl_leaf_y()),
+        fl_expr_op1(fl_op_and(), fl_leaf_x(), fl_leaf_y()), max_laws);
+    // (x | y) | y -> x | y (idempotent disjunction)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_or(), fl_leaf_x(), fl_leaf_y(), fl_op_or(), 6, fl_leaf_y()),
+        fl_expr_op1(fl_op_or(), fl_leaf_x(), fl_leaf_y()), max_laws);
+
+    // Phase 3: 3-op De Morgan, bitwise-arithmetic, and 3-variable schemas.
+    // (~x) & (~y) -> ~(x | y)
+    fl_try_candidate(&report,
+        fl_expr_op3(fl_op_not(), fl_leaf_x(), 0, fl_op_not(), fl_leaf_y(), 0, fl_op_and(), 6, 7),
+        fl_expr_op2(fl_op_or(), fl_leaf_x(), fl_leaf_y(), fl_op_not(), 6, 0), max_laws);
+    // (~x) | (~y) -> ~(x & y)
+    fl_try_candidate(&report,
+        fl_expr_op3(fl_op_not(), fl_leaf_x(), 0, fl_op_not(), fl_leaf_y(), 0, fl_op_or(), 6, 7),
+        fl_expr_op2(fl_op_and(), fl_leaf_x(), fl_leaf_y(), fl_op_not(), 6, 0), max_laws);
+    // (x & y) + (x ^ y) -> x | y
+    fl_try_candidate(&report,
+        fl_expr_op3(fl_op_and(), fl_leaf_x(), fl_leaf_y(), fl_op_xor(), fl_leaf_x(), fl_leaf_y(), fl_op_add(), 6, 7),
+        fl_expr_op1(fl_op_or(), fl_leaf_x(), fl_leaf_y()), max_laws);
+    // (x | y) - (x & y) -> x ^ y
+    fl_try_candidate(&report,
+        fl_expr_op3(fl_op_or(), fl_leaf_x(), fl_leaf_y(), fl_op_and(), fl_leaf_x(), fl_leaf_y(), fl_op_sub(), 6, 7),
+        fl_expr_op1(fl_op_xor(), fl_leaf_x(), fl_leaf_y()), max_laws);
+    // (x & y) + (x | y) -> x + y
+    fl_try_candidate(&report,
+        fl_expr_op3(fl_op_and(), fl_leaf_x(), fl_leaf_y(), fl_op_or(), fl_leaf_x(), fl_leaf_y(), fl_op_add(), 6, 7),
+        fl_expr_op1(fl_op_add(), fl_leaf_x(), fl_leaf_y()), max_laws);
+    // (x & z) | (y & z) -> (x | y) & z (3-variable distributivity)
+    fl_try_candidate(&report,
+        fl_expr_op3(fl_op_and(), fl_leaf_x(), fl_leaf_z(), fl_op_and(), fl_leaf_y(), fl_leaf_z(), fl_op_or(), 6, 7),
+        fl_expr_op2(fl_op_or(), fl_leaf_x(), fl_leaf_y(), fl_op_and(), 6, fl_leaf_z()), max_laws);
+    // (x ^ z) ^ (y ^ z) -> x ^ y (3-variable XOR cancellation)
+    fl_try_candidate(&report,
+        fl_expr_op3(fl_op_xor(), fl_leaf_x(), fl_leaf_z(), fl_op_xor(), fl_leaf_y(), fl_leaf_z(), fl_op_xor(), 6, 7),
+        fl_expr_op1(fl_op_xor(), fl_leaf_x(), fl_leaf_y()), max_laws);
+    // (x + z) - (y + z) -> x - y (3-variable ADD/SUB cancellation)
+    fl_try_candidate(&report,
+        fl_expr_op3(fl_op_add(), fl_leaf_x(), fl_leaf_z(), fl_op_add(), fl_leaf_y(), fl_leaf_z(), fl_op_sub(), 6, 7),
+        fl_expr_op1(fl_op_sub(), fl_leaf_x(), fl_leaf_y()), max_laws);
+
+    // Deliberate unsound candidate probes that MUST be rejected by fl_verify_law:
+    // x + y -> x | y
+    fl_try_candidate(&report,
+        fl_expr_op1(fl_op_add(), fl_leaf_x(), fl_leaf_y()),
+        fl_expr_op1(fl_op_or(), fl_leaf_x(), fl_leaf_y()), max_laws);
+    // (x | y) & z -> x | (y & z)
+    fl_try_candidate(&report,
+        fl_expr_op2(fl_op_or(), fl_leaf_x(), fl_leaf_y(), fl_op_and(), 6, fl_leaf_z()),
+        fl_expr_op2(fl_op_and(), fl_leaf_y(), fl_leaf_z(), fl_op_or(), fl_leaf_x(), 6), max_laws);
+
+    return report;
+}
+
+// ── Part 3: Amortized Compact Law Table (O(1) Bounded Lookup & Tamper Seal) ──
+
+fn fl_table_bad(required_bytes: i32) PackedLawTable {
+    return PackedLawTable{
+        .ok = 0,
+        .slot_count = 0,
+        .entry_count = 0,
+        .byte_size = required_bytes,
+        .checksum = 0,
+        .bytes = make[u8](1),
+    };
+}
+
+fn fl_is_power_of_two(n: i32) i32 {
+    if (n <= 0) { return 0; }
+    if ((n & (n - 1)) == 0) { return 1; }
+    return 0;
+}
+
+fn fl_table_checksum(buf: []u8) i64 {
+    let h: i64 = fl_hash_basis();
+    let i: i32 = 0;
+    while (i < 8) {
+        h = fl_mix64(h, (buf[i] as i64) & (255 as i64));
+        i = i + 1;
+    }
+    // Skip bytes 8..15 (the checksum field itself).
+    i = 16;
+    while (i < buf.len) {
+        h = fl_mix64(h, (buf[i] as i64) & (255 as i64));
+        i = i + 1;
+    }
+    return fl_nonzero_hash(h);
+}
+
+fn fl_slot_index(lhs_hash: i64, slot_count: i32) i32 {
+    let mask: i64 = (slot_count - 1) as i64;
+    return (lhs_hash & mask) as i32;
+}
+
+fn fl_pack_expr_at(buf: *ArrayList[u8], off: i32, e: LawExpr) void {
+    buf.*.data[off + 0] = (e.root_idx & 255) as u8;
+    buf.*.data[off + 1] = (e.op0 & 255) as u8;
+    buf.*.data[off + 2] = (e.a0 & 255) as u8;
+    buf.*.data[off + 3] = (e.b0 & 255) as u8;
+    buf.*.data[off + 4] = (e.op1 & 255) as u8;
+    buf.*.data[off + 5] = (e.a1 & 255) as u8;
+    buf.*.data[off + 6] = (e.b1 & 255) as u8;
+    buf.*.data[off + 7] = (e.op2 & 255) as u8;
+    buf.*.data[off + 8] = (e.a2 & 255) as u8;
+    buf.*.data[off + 9] = (e.b2 & 255) as u8;
+}
+
+fn fl_unpack_expr_at(buf: []u8, off: i32) LawExpr {
+    return LawExpr{
+        .root_idx = (buf[off + 0] as i32) & 255,
+        .op0 = (buf[off + 1] as i32) & 255,
+        .a0  = (buf[off + 2] as i32) & 255,
+        .b0  = (buf[off + 3] as i32) & 255,
+        .op1 = (buf[off + 4] as i32) & 255,
+        .a1  = (buf[off + 5] as i32) & 255,
+        .b1  = (buf[off + 6] as i32) & 255,
+        .op2 = (buf[off + 7] as i32) & 255,
+        .a2  = (buf[off + 8] as i32) & 255,
+        .b2  = (buf[off + 9] as i32) & 255,
+    };
+}
+
+// Pack verified laws into a compact, deterministic, fixed-budget open-addressing
+// binary table (16-byte header + 32 bytes/slot). Enforces max_bytes strictly
+// (fails closed rather than allocating an unbounded cache).
+fn fl_table_pack(laws: ArrayList[VerifiedLaw], max_bytes: i32) PackedLawTable {
+    if (max_bytes < fl_table_header_bytes() + 16 * fl_table_slot_bytes()) {
+        return fl_table_bad(fl_table_header_bytes() + 16 * fl_table_slot_bytes());
+    }
+
+    let min_slots: i32 = 16;
+    let target: i32 = laws.len * 2;
+    if (target < min_slots) { target = min_slots; }
+    let slot_count: i32 = 16;
+    while (slot_count < target && slot_count < 1024) {
+        slot_count = slot_count * 2;
+    }
+    if (slot_count < target) {
+        return fl_table_bad(fl_table_header_bytes() + target * fl_table_slot_bytes());
+    }
+
+    let total_bytes: i32 = fl_table_header_bytes() + slot_count * fl_table_slot_bytes();
+    if (total_bytes > max_bytes) {
+        return fl_table_bad(total_bytes);
+    }
+
+    let buf: ArrayList[u8] = make[u8](total_bytes);
+    // Header: magic "ZFL1" + slot_count (u16) + entry_count (u16) + checksum (i64 placeholder).
+    push[u8](&buf, 'Z');
+    push[u8](&buf, 'F');
+    push[u8](&buf, 'L');
+    push[u8](&buf, '1');
+    fl_push_u16_le(&buf, slot_count);
+    fl_push_u16_le(&buf, laws.len);
+    fl_push_i64_le(&buf, 0);
+
+    // Zero-initialize all slot bytes deterministically.
+    let z: i32 = 0;
+    while (z < slot_count * fl_table_slot_bytes()) {
+        push[u8](&buf, 0);
+        z = z + 1;
+    }
+
+    // Insert every verified law using bounded linear probing (<= FL_TABLE_MAX_PROBE).
+    let i: i32 = 0;
+    while (i < laws.len) {
+        let law: VerifiedLaw = laws.data[i];
+        // Re-verify per-entry structural seal before packing.
+        let expected_seal: i64 = fl_slot_seal(law.lhs_hash, law.rhs, law.lhs_cost, law.rhs_cost);
+        if (law.lhs_hash == 0 || law.law_hash != expected_seal || fl_expr_well_formed(law.rhs) == 0) {
+            free[u8](&buf);
+            return fl_table_bad(total_bytes);
+        }
+
+        let start: i32 = fl_slot_index(law.lhs_hash, slot_count);
+        let probe: i32 = 0;
+        let placed: i32 = 0;
+        while (probe < fl_table_max_probe() && placed == 0) {
+            let slot: i32 = (start + probe) & (slot_count - 1);
+            let off: i32 = fl_table_header_bytes() + slot * fl_table_slot_bytes();
+            let existing: i64 = fl_read_i64_le(buf.data[0..buf.len], off);
+            if (existing == 0) {
+                fl_write_i64_le(&buf, off + 0, law.lhs_hash);
+                fl_write_i64_le(&buf, off + 8, law.law_hash);
+                fl_pack_expr_at(&buf, off + 16, law.rhs);
+                buf.data[off + 26] = (law.lhs_cost & 255) as u8;
+                buf.data[off + 27] = (law.rhs_cost & 255) as u8;
+                buf.data[off + 28] = (law.id & 255) as u8;
+                buf.data[off + 29] = ((law.id >> 8) & 255) as u8;
+                buf.data[off + 30] = ((law.id >> 16) & 255) as u8;
+                buf.data[off + 31] = ((law.id >> 24) & 255) as u8;
+                placed = 1;
+            }
+            probe = probe + 1;
+        }
+        if (placed == 0) {
+            free[u8](&buf);
+            return fl_table_bad(total_bytes);
+        }
+        i = i + 1;
+    }
+
+    let csum: i64 = fl_table_checksum(buf.data[0..buf.len]);
+    fl_write_i64_le(&buf, 8, csum);
+
+    return PackedLawTable{
+        .ok = 1,
+        .slot_count = slot_count,
+        .entry_count = laws.len,
+        .byte_size = total_bytes,
+        .checksum = csum,
+        .bytes = buf,
+    };
+}
+
+// Verify whole-table framing, checksum, and every non-empty slot's per-entry seal.
+fn fl_table_verify(buf: []u8) i32 {
+    if (buf.len < fl_table_header_bytes() + 16 * fl_table_slot_bytes()) { return 0; }
+    if (buf[0] != 'Z' || buf[1] != 'F' || buf[2] != 'L' || buf[3] != '1') { return 0; }
+    let slot_count: i32 = fl_read_u16_le(buf, 4);
+    let entry_count: i32 = fl_read_u16_le(buf, 6);
+    if (slot_count < 16 || slot_count > 1024 || fl_is_power_of_two(slot_count) == 0) { return 0; }
+    if (buf.len != fl_table_header_bytes() + slot_count * fl_table_slot_bytes()) { return 0; }
+
+    let stored_csum: i64 = fl_read_i64_le(buf, 8);
+    let actual_csum: i64 = fl_table_checksum(buf);
+    if (stored_csum != actual_csum) { return 0; }
+
+    let seen: i32 = 0;
+    let s: i32 = 0;
+    while (s < slot_count) {
+        let off: i32 = fl_table_header_bytes() + s * fl_table_slot_bytes();
+        let lh: i64 = fl_read_i64_le(buf, off + 0);
+        if (lh != 0) {
+            let stored_seal: i64 = fl_read_i64_le(buf, off + 8);
+            let rhs: LawExpr = fl_unpack_expr_at(buf, off + 16);
+            let lc: i32 = (buf[off + 26] as i32) & 255;
+            let rc: i32 = (buf[off + 27] as i32) & 255;
+            if (fl_expr_well_formed(rhs) == 0) { return 0; }
+            if (stored_seal != fl_slot_seal(lh, rhs, lc, rc)) { return 0; }
+            seen = seen + 1;
+        }
+        s = s + 1;
+    }
+    if (seen != entry_count) { return 0; }
+    return 1;
+}
+
+fn fl_lookup_miss(tampered: i32, probes: i32) LawLookupResult {
+    return LawLookupResult{
+        .found = 0,
+        .tampered = tampered,
+        .probes = probes,
+        .entry_id = 0,
+        .rhs = fl_expr_leaf(0),
+        .lhs_cost = 0,
+        .rhs_cost = 0,
+        .law_hash = 0,
+    };
+}
+
+// O(1) bounded-probe lookup into a packed law table.
+// Rejects tampered headers, corrupted checksums, or forged slot entries fail-closed.
+fn fl_table_lookup(buf: []u8, lhs: LawExpr) LawLookupResult {
+    if (buf.len < fl_table_header_bytes() + 16 * fl_table_slot_bytes()) {
+        return fl_lookup_miss(1, 0);
+    }
+    if (buf[0] != 'Z' || buf[1] != 'F' || buf[2] != 'L' || buf[3] != '1') {
+        return fl_lookup_miss(1, 0);
+    }
+    let slot_count: i32 = fl_read_u16_le(buf, 4);
+    if (slot_count < 16 || slot_count > 1024 || fl_is_power_of_two(slot_count) == 0) {
+        return fl_lookup_miss(1, 0);
+    }
+    if (buf.len != fl_table_header_bytes() + slot_count * fl_table_slot_bytes()) {
+        return fl_lookup_miss(1, 0);
+    }
+    if (fl_read_i64_le(buf, 8) != fl_table_checksum(buf)) {
+        return fl_lookup_miss(1, 0);
+    }
+
+    let want_hash: i64 = fl_expr_hash(lhs);
+    let start: i32 = fl_slot_index(want_hash, slot_count);
+    let probe: i32 = 0;
+    while (probe < fl_table_max_probe()) {
+        let slot: i32 = (start + probe) & (slot_count - 1);
+        let off: i32 = fl_table_header_bytes() + slot * fl_table_slot_bytes();
+        let slot_hash: i64 = fl_read_i64_le(buf, off + 0);
+        if (slot_hash == 0) {
+            return fl_lookup_miss(0, probe + 1);
+        }
+        if (slot_hash == want_hash) {
+            let seal: i64 = fl_read_i64_le(buf, off + 8);
+            let rhs: LawExpr = fl_unpack_expr_at(buf, off + 16);
+            let lc: i32 = (buf[off + 26] as i32) & 255;
+            let rc: i32 = (buf[off + 27] as i32) & 255;
+            let eid: i32 = fl_read_i32_le(buf, off + 28);
+            if (fl_expr_well_formed(rhs) == 0 || seal != fl_slot_seal(slot_hash, rhs, lc, rc)) {
+                return fl_lookup_miss(1, probe + 1);
+            }
+            return LawLookupResult{
+                .found = 1,
+                .tampered = 0,
+                .probes = probe + 1,
+                .entry_id = eid,
+                .rhs = rhs,
+                .lhs_cost = lc,
+                .rhs_cost = rc,
+                .law_hash = seal,
+            };
+        }
+        probe = probe + 1;
+    }
+    return fl_lookup_miss(0, fl_table_max_probe());
+}
