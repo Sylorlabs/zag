@@ -125,6 +125,7 @@ fn opt_writes_flags(ins: Instr) i32 {
     if (k == K_NEG())     { return 1; }
     if (k == K_IDIV() || k == K_UDIV())    { return 1; }
     if (k == K_SHR_RI() || k == K_SAR_RI()) { return ((ins.imm & 63) != 0) as i32; }
+    if (k == K_SHL_CL() || k == K_SAR_CL() || k == K_SHR_CL()) { return 1; }
     if (k == K_FUCOMI())  { return 1; }
     return 0;
 }
@@ -274,7 +275,7 @@ fn opt_invalidate(known: *ArrayList[i32], ins: Instr) void {
     if (k == K_LOAD())     { set[i32](known, ins.dst, 0); return; }
     if (k == K_LEA())      { set[i32](known, ins.dst, 0); return; }
     if (k == K_NEG())      { set[i32](known, ins.dst, 0); return; }
-    if (k == K_SHR_RI() || k == K_SAR_RI()) { set[i32](known, ins.dst, 0); return; }
+    if (k == K_SHR_RI() || k == K_SAR_RI() || k == K_SHL_CL() || k == K_SAR_CL() || k == K_SHR_CL()) { set[i32](known, ins.dst, 0); return; }
     if (k == K_SETCC())    { set[i32](known, ins.dst, 0); return; }
     if (k == K_STORE())    { return; }                 // writes memory only
     if (k == K_IDIV() || k == K_UDIV())     { set[i32](known, R_RAX(), 0); set[i32](known, R_RDX(), 0); return; }
@@ -312,6 +313,9 @@ fn opt_reads_reg(ins: Instr, r: i32) i32 {
     if (k == K_ADD_RI() || k == K_SUB_RI() || k == K_AND_RI() ||
         k == K_CMP_RI() || k == K_NEG() || k == K_SHR_RI() || k == K_SAR_RI()) {
         if (d == r) { return 1; } return 0;
+    }
+    if (k == K_SHL_CL() || k == K_SAR_CL() || k == K_SHR_CL()) {
+        if (d == r) { return 1; } if (r == R_RCX()) { return 1; } return 0;
     }
     if (k == K_PUSH())  { if (d == r) { return 1; } return 0; }
     if (k == K_STORE()) { if (d == r) { return 1; } if (s == r) { return 1; } return 0; }
@@ -363,7 +367,8 @@ fn opt_reg_written(ins: Instr, R: i32) i32 {
         k == K_IMUL_RR() || k == K_AND_RR() || k == K_OR_RR()  || k == K_XOR_RR() ||
         k == K_ADD_RI()  || k == K_SUB_RI() || k == K_AND_RI() || k == K_POP() || k == K_LOAD() ||
         k == K_LEA()     || k == K_NEG()    || k == K_SETCC()  || k == K_FMOVQ_XG()||
-        k == K_FTSD2SI() || k == K_SHR_RI() || k == K_SAR_RI()) {
+        k == K_FTSD2SI() || k == K_SHR_RI() || k == K_SAR_RI() ||
+        k == K_SHL_CL()  || k == K_SAR_CL() || k == K_SHR_CL()) {
         if (ins.dst == R) { return 1; } return 0;
     }
     if (k == K_IDIV() || k == K_UDIV()) { if (R == R_RAX()) { return 1; } if (R == R_RDX()) { return 1; } return 0; }
@@ -411,8 +416,24 @@ fn opt_src_killed_in_run(prog: ArrayList[Instr], op: i32, src: i32, n: i32) i32 
     return res;
 }
 
+// Returns 1 iff `k` is a constant eligible for Wave 9A constructive shift/add/sub
+// derivation in superopt.zag (powers of 2 or (2^p +/- 1) * 2^q).
+fn opt_is_derivable_mul_const(k: i64) i32 {
+    let min_i64: i64 = (0 - 9223372036854775807) - 1;
+    if (k == 0 || k == 1 || k == 2 || k == (0 - 1)) { return 1; }
+    if (k == min_i64) { return 0; }
+    let mag: i64 = k;
+    if (mag < 0) { mag = 0 - mag; }
+    let tz: i32 = so_ctz_pos(mag);
+    let odd: i64 = so_div_pow2(mag, tz);
+    if (odd == 1) { return (tz >= 2 && tz <= 62) as i32; }
+    if (so_pow2_exp(odd - 1) >= 1) { return 1; }
+    if (so_pow2_exp(odd + 1) >= 2) { return 1; }
+    return 0;
+}
+
 // ── THE FORWARD PASS: stack elimination + constant folding + immediate form ──
-fn opt_fold_pass(prog: ArrayList[Instr]) ArrayList[Instr] {
+fn opt_fold_pass(prog: ArrayList[Instr], freedom_enabled: i32) ArrayList[Instr] {
     let n: i32 = len[Instr](prog);
     let out: ArrayList[Instr] = make[Instr](n + 16);
 
@@ -523,6 +544,33 @@ fn opt_fold_pass(prog: ArrayList[Instr]) ArrayList[Instr] {
                 else                 { push[Instr](&out, i_sub_imm(d, get[i64](cval, s))); }
                 set[i32](&known, d, 0);
             } else {
+                // When Freedom derivation is enabled and `imul d, s` has a known
+                // derivable constant in `s` that isn't already immediately exposed
+                // by the previous 1..2 instructions, rematerialize `mov s, k` right
+                // before `imul d, s` so `superopt` sees an adjacent window (and
+                // `opt_dce` removes the earlier load if dead).
+                if (freedom_enabled == 1 && k == K_IMUL_RR() && sk == 1 && dk == 0 && d != s) {
+                    let cv: i64 = get[i64](cval, s);
+                    if (opt_is_derivable_mul_const(cv) == 1) {
+                        let olen: i32 = len[Instr](out);
+                        let already_win: i32 = 0;
+                        if (olen >= 1) {
+                            let p1: Instr = get[Instr](out, olen - 1);
+                            if (p1.kind == K_MOV_IMM() && p1.dst == s && p1.imm == cv) {
+                                already_win = 1;
+                            }
+                            if (already_win == 0 && olen >= 2 && p1.kind == K_MOV_RR() && p1.dst == d && p1.src != s && p1.src != d) {
+                                let p2: Instr = get[Instr](out, olen - 2);
+                                if (p2.kind == K_MOV_IMM() && p2.dst == s && p2.imm == cv) {
+                                    already_win = 1;
+                                }
+                            }
+                        }
+                        if (already_win == 0) {
+                            push[Instr](&out, i_mov_imm(s, cv));
+                        }
+                    }
+                }
                 push[Instr](&out, ins);
                 set[i32](&known, d, 0);
             } }
@@ -675,6 +723,7 @@ fn opt_dce_liveness(live: *ArrayList[i32], ins: Instr) void {
     if (k == K_LEA())     { set[i32](live, d, 0); set[i32](live, s, 1); return; }
     if (k == K_NEG())     { set[i32](live, d, 1); return; }                     // reads+writes d
     if (k == K_SHR_RI() || k == K_SAR_RI()) { set[i32](live, d, 1); return; }
+    if (k == K_SHL_CL() || k == K_SAR_CL() || k == K_SHR_CL()) { set[i32](live, d, 1); set[i32](live, R_RCX(), 1); return; }
     if (k == K_SETCC())   { set[i32](live, d, 0); return; }                     // writes d (reads flags)
     if (k == K_IDIV() || k == K_UDIV())    { set[i32](live, R_RAX(), 1); set[i32](live, R_RDX(), 1); set[i32](live, s, 1); return; }
     if (k == K_FMOVQ_GX()) { set[i32](live, s, 1); return; }                    // reads gpr src
@@ -694,14 +743,21 @@ fn opt_dce_liveness(live: *ArrayList[i32], ins: Instr) void {
     while (r < 16) { set[i32](live, r, 1); r = r + 1; }
 }
 
-// ── public entry: fold pass then dead-code elimination ───────────────────────
-fn optimize(prog: ArrayList[Instr]) ArrayList[Instr] {
-    let pre: ArrayList[Instr] = superopt_optimize(prog);
-    let folded: ArrayList[Instr] = opt_fold_pass(pre);
+// ── public entry: fold pass + Freedom superopt + dead-code elimination ───────
+fn optimize_freedom(prog: ArrayList[Instr], freedom_enabled: i32, out_derived_count: *i32) ArrayList[Instr] {
+    let derived: i32 = 0;
+    let pre: ArrayList[Instr] = superopt_optimize_freedom(prog, freedom_enabled, &derived);
+    let folded: ArrayList[Instr] = opt_fold_pass(pre, freedom_enabled);
     free[Instr](&pre);
-    let post: ArrayList[Instr] = superopt_optimize(folded);
+    let post: ArrayList[Instr] = superopt_optimize_freedom(folded, freedom_enabled, &derived);
     free[Instr](&folded);
     let cleaned: ArrayList[Instr] = opt_dce(post);
     free[Instr](&post);
+    out_derived_count.* = out_derived_count.* + derived;
     return cleaned;
+}
+
+fn optimize(prog: ArrayList[Instr]) ArrayList[Instr] {
+    let dummy: i32 = 0;
+    return optimize_freedom(prog, 1, &dummy);
 }

@@ -82,15 +82,32 @@ run_gate "validated x86 SSE2 SIMD add" bash tests/run_x86_simd_add_i32x4.sh
 run_gate "validated x86 SSE2 SIMD subtract" bash tests/run_x86_simd_sub_i32x4.sh
 run_gate "validated x86 SSE2 SIMD bitwise" bash tests/run_x86_simd_bitwise_i32x4.sh
 
-unsupported "pointer and memory model" "checked ordinary allocations quarantine address reuse and raw pointer categories plus lexical checks exist, but identity-carrying provenance, untracked allocator coverage, and general reference lifetimes remain incomplete"
-unsupported "allocator and reclamation" "opaque checked SystemAllocator capabilities and bounded retained fixed-buffer/arena regions exist, but custom/debug allocators and a general lifetime model are incomplete"
-unsupported "volatile/MMIO" "checked native 8/16/32-bit and word transactions plus bounded byte MmioRegion access exist, but physical device validation, opaque hardware authority, and the complete MMIO contract are incomplete"
-unsupported "atomics and concurrency" "compiler-reserved unsafe AtomicI64 receiver operations, cross-target raw i32 wait/wake and direct captureless join-only thread slices on Linux x86-64 and Apple Silicon macOS, plus literal-validated load/store/RMW/CAS/fence orders exist, but language-wide fence semantics, general thread arguments/detach, litmus evidence, and a v2 concurrency model remain incomplete"
-unsupported "C ABI and dynamic linking" "checked v2 @cabi scalar plus bounded f64 dynamic imports, a direct captureless scalar/pointer callback, and scalar @cabi_export ET_REL objects with self-contained output or direct PLT32 import relocations exist, but general bidirectional ABI, relocation/static archive/shared-object conformance, and unload/lifetime contracts are incomplete"
-unsupported "CPU intrinsics/SIMD/inline assembly" "five compiler-owned scalar intrinsics execute on native x86-64 and Apple Silicon, alongside cross-target baseline prefetch and bounded unsafe i32x4 arithmetic/bitwise operations on x86-64 SSE2 and Apple-Silicon AArch64 Advanced SIMD, but vector types/ABI, broader SIMD, inline-assembly constraints/clobbers, and full target-feature/effect checking are incomplete"
-unsupported "physical GPU execution" "bounded loader-backed Vulkan/OpenGL/OpenCL execution and first-class Apple gpu-metal fill/depth/blend dispatch/readback exist, but the complete typed v2 GPU capability/runtime model and Linux native-DRM submission certification remain incomplete"
-unsupported "sanitizers" "bounded native --sanitize=memory has exact requested-length bounds plus 16-byte checked trailing red zones and deterministic quarantine poisoning for small allocations on x86-64/ARM64; dedicated large sanitizer allocations also use coarse trailing guard pages and pre-unmap payload poisoning, with a physically verified 16 KiB guard on Apple Silicon macOS, but allocation-site reports, stack/global instrumentation, and custom allocator coverage are incomplete"
-unsupported "documentation verification map" "verification matrix exists but records incomplete required capabilities"
+# Waves 1–4 executable verification gates across all nine v2 release categories
+# plus compiler performance and Milestone 9 fuzz/differential hardening.
+run_gate "v2 provenance and indirect-call escape foundation" bash tests/run_v2_provenance_foundation.sh
+run_gate "v2 checked DebugAllocator lifecycle and leak detection" bash tests/run_v2_debug_allocator.sh
+run_gate "v2 MMIO register width, alignment, and borrow contract" bash tests/run_v2_mmio_contract.sh
+run_gate "v2 concurrency litmus, contention stress, and fence boundaries" bash tests/run_v2_concurrency_litmus.sh
+run_gate "v2 bidirectional C ABI @repr(C) objects and static archives" bash tests/run_v2_cabi_bidirectional.sh
+run_gate "validated x86 SSE2 SIMD cmp/min/max" bash tests/run_simd_cmp_minmax.sh
+run_gate "validated ARM64 NEON SIMD cmp/min/max" env ZAG_SIMD_TARGET=arm64 bash tests/run_simd_cmp_minmax.sh
+run_gate "v2 ZIR-direct vector widening (vector.sub) equivalence and refusals" bash tests/run_v2_vector_widening.sh
+run_gate "v2 typed GPU launch contract and @kernel/@device isolation (CPU contract witness)" bash tests/run_v2_gpu_launch_contract.sh
+run_gate "v2 native --sanitize=memory diagnostic and trap hardening" bash tests/run_v2_sanitizer_hardening.sh
+run_gate "v2 ARM64 atomic fence and sanitizer parity" bash tests/run_v2_arm64_parity.sh
+run_gate "v2 peephole and regalloc hot-loop equivalence" bash tests/run_v2_peephole_regalloc_perf.sh
+run_gate "v2 grammar fuzzing and differential execution oracle" bash tests/run_v2_fuzz_differential.sh
+run_gate "v2 nine-category verification map integrity" bash tests/run_v2_docs_map_gate.sh
+
+unsupported "pointer and memory model" "checked ordinary allocations quarantine address reuse, raw pointer categories/lexical checks exist, and flow-sensitive branch/loop may-alias plus indirect-call/callback escape checks pass, but identity-carrying runtime pointer provenance, untracked allocator coverage, arbitrary heap graphs, and general non-lexical reference lifetimes remain incomplete"
+unsupported "allocator and reclamation" "opaque checked SystemAllocator capabilities, bounded retained fixed-buffer/arena regions, and checked DebugAllocator (slot/generation tracking, leak detection, ABA double-free and foreign-handle rejection) exist, but a polymorphic custom-allocator interface, over-aligned (>8-byte) handles, compiler-enforced affine DebugAllocation moves, and a general dynamic lifetime model remain incomplete"
+unsupported "volatile/MMIO" "checked native 8/16/32/64-bit volatile transactions and bounded alignment/width/bitfield MmioRegion software contracts with @borrows enforcement pass, but physical hardware device validation (not certifiable on virtual CI), opaque hardware-bus authority, and explicit MMIO barrier/ordering contracts remain incomplete"
+unsupported "atomics and concurrency" "compiler-reserved AtomicI64 receiver operations, validated memory orders, x86-64 MFENCE and ARM64 DMB ISHLD/ISH fence lowering, x86-64 Store-Buffering/Message-Passing litmus tests, 4-thread RMW/CAS contention, and futex wake stress pass, but general thread arguments/returns/detach, TLS, safe high-level concurrency primitives, physical weak-memory ARM64 litmus evidence, and a formal language-wide concurrency memory model remain incomplete"
+unsupported "C ABI and dynamic linking" "checked v2 @cabi scalar/f64 dynamic imports, captureless callbacks, scalar and @repr(C)-pointer bidirectional ET_REL objects with PLT32 relocations, and ar static-archive C<->Zag<->C roundtrips pass, but by-value aggregate C ABI, variadics, Linux ELF shared-object (--emit-shared) output, data/GOT/TLS relocations, and dynamic-library unload/unwind/lifetime contracts remain incomplete"
+unsupported "CPU intrinsics/SIMD/inline assembly" "five compiler-owned scalar intrinsics, baseline prefetch, unsafe i32x4 add/sub/bitwise/cmpgt/min/max on x86-64 SSE2 and ARM64 NEON, and ZIR-direct vector.sub widening across x86-64-v1..v4 pass, but first-class vector types/ABI, broader portable/FP SIMD intrinsics, inline-assembly operand constraints/clobbers, and full target-feature/effect checking remain incomplete"
+unsupported "physical GPU execution" "bounded loader-backed Vulkan/OpenGL/OpenCL execution, Apple gpu-metal fill/depth/blend profiles, and the typed CPU-side GPU launch/buffer/guard-canary contract with @kernel/@device effect isolation pass, but physical Linux native-DRM command submission (E_AMDGPU_SUBMIT_UNIMPLEMENTED), headless CI physical GPU certification, and compiler-typed GPU runtime/device-memory authority remain incomplete"
+unsupported "sanitizers" "native x86-64 and ARM64 --sanitize=memory verify exact bounds, trailing 16-byte red zones, 0xA5 quarantine poisoning, large PROT_NONE guard pages, exit-time leak traps, and structured fault-site diagnostics, but allocation/free origin stack reports, leading red zones, stack/global instrumentation, custom allocator tracking, and undefined/thread sanitizer modes remain incomplete"
+unsupported "documentation verification map" "generated support matrix, docs consistency, and nine-category convergence map integrity gates pass, but the verification matrix still records incomplete required capabilities across categories 1-8"
 
 echo "════ v2-release pass=$pass fail=$fail ════"
 [ "$fail" -eq 0 ]

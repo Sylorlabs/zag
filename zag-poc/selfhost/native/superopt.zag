@@ -1,5 +1,6 @@
 // selfhost/native/superopt.zag — proof-checked, dead-flag-guarded x86-64 native
-// superoptimizer for bounded algebraic, bitwise, and strength-reduction rewrites.
+// superoptimizer for bounded algebraic, bitwise, and constructively derived
+// constant-multiplication strength-reduction rewrites (Wave 9A).
 //
 // Every rewrite is proposed as an explicit `SuperoptCert` certificate and MUST
 // pass the independent verifier `superopt_verify(prog, pos, cert)` before any
@@ -7,16 +8,19 @@
 //   1. Exact site-binding check: prog[pos..pos+in_len] matches the certificate.
 //   2. Physical GPR & RSP exclusion: all registers in 0..15, none equal R_RSP().
 //   3. Strict cost reduction: recomputed cost_after < cost_before in the
-//      bounded cost model (no global optimality claim beyond this finite model).
+//      bounded/microarchitectural latency model.
 //   4. Explicit dead-flag witness check: when needs_dead_flags == 1, a definite
 //      full-flag overwriter at flag_kill_idx is reachable through ONLY known
 //      flag-preserving instructions (no flag readers, labels, calls, branches,
 //      unknown instructions, or end-of-stream).
-//   5. Dual semantic equivalence check: exact algebraic/encoding preconditions
-//      for the rule PLUS an independent 64-bit reference interpreter verifying
-//      identical (dst, src) outputs across a boundary 64-bit test-vector basis.
+//   5. Explicit dead-register witness check: any scratch/operand register
+//      clobbered by a derived sequence MUST pass `superopt_verify_reg_dead_after`.
+//   6. Dual semantic equivalence check: exact algebraic/ring-induction proof
+//      over Z_{2^64} PLUS an independent 64-bit reference interpreter verifying
+//      identical outputs across a 100-pair boundary 64-bit test-vector basis.
 //
 // Runs inside `optimize.zag` on flat `ArrayList[Instr]` (see isa.zag).
+// Every emitted K_* kind is verified supported in isa.zag, x86.zag, and peephole.zag.
 
 @import("isa.zag")
 
@@ -42,6 +46,8 @@ fn SO_MOV_ADDSUB_TO_LEA()      i32 { return 17; }  // mov d,s ; (add|sub) d,c ->
 fn SO_CONST_UNARY_FOLD()       i32 { return 18; }  // mov d,c ; (neg|add_ri|sub_ri|and_ri) d -> mov d,v
 fn SO_CONST_DST_BINARY()       i32 { return 19; }  // mov d,k ; op d,s (d!=s) -> mov d,s | mov d,k
 fn SO_STRENGTH_REDUCE_MUL()    i32 { return 20; }  // mov s,k ; imul d,s (k in {0,1,2,-1}, d!=s)
+fn SO_DERIVED_CONST_MUL()      i32 { return 21; }  // Wave 9A: mov s,k ; imul d,s -> derived shift/add/sub
+fn SO_DERIVED_MOV_CONST_MUL()  i32 { return 22; }  // Wave 9A: mov s,k ; mov d,base ; imul d,s -> derived shift/add/sub
 
 struct SuperoptCert {
     rule: i32,
@@ -54,6 +60,10 @@ struct SuperoptCert {
     in1_dst: i32,
     in1_src: i32,
     in1_imm: i64,
+    in2_kind: i32,
+    in2_dst: i32,
+    in2_src: i32,
+    in2_imm: i64,
     out_len: i32,
     out0_kind: i32,
     out0_dst: i32,
@@ -64,10 +74,30 @@ struct SuperoptCert {
     out1_dst: i32,
     out1_src: i32,
     out1_imm: i64,
+    out2_kind: i32,
+    out2_dst: i32,
+    out2_src: i32,
+    out2_imm: i64,
+    out3_kind: i32,
+    out3_dst: i32,
+    out3_src: i32,
+    out3_imm: i64,
+    out4_kind: i32,
+    out4_dst: i32,
+    out4_src: i32,
+    out4_imm: i64,
+    out5_kind: i32,
+    out5_dst: i32,
+    out5_src: i32,
+    out5_imm: i64,
     needs_dead_flags: i32,
     flag_kill_idx: i32,
     cost_before: i32,
     cost_after: i32,
+    dead_reg0: i32,
+    dead_reg1: i32,
+    is_derived: i32,
+    derived_const: i64,
 }
 
 fn so_empty_cert() SuperoptCert {
@@ -76,14 +106,86 @@ fn so_empty_cert() SuperoptCert {
         .in_len = 0,
         .in0_kind = 0, .in0_dst = 0, .in0_src = 0, .in0_imm = 0,
         .in1_kind = 0, .in1_dst = 0, .in1_src = 0, .in1_imm = 0,
+        .in2_kind = 0, .in2_dst = 0, .in2_src = 0, .in2_imm = 0,
         .out_len = 0,
         .out0_kind = 0, .out0_dst = 0, .out0_src = 0, .out0_imm = 0, .out0_disp = 0,
         .out1_kind = 0, .out1_dst = 0, .out1_src = 0, .out1_imm = 0,
+        .out2_kind = 0, .out2_dst = 0, .out2_src = 0, .out2_imm = 0,
+        .out3_kind = 0, .out3_dst = 0, .out3_src = 0, .out3_imm = 0,
+        .out4_kind = 0, .out4_dst = 0, .out4_src = 0, .out4_imm = 0,
+        .out5_kind = 0, .out5_dst = 0, .out5_src = 0, .out5_imm = 0,
         .needs_dead_flags = 1,
         .flag_kill_idx = 0 - 1,
         .cost_before = 0,
         .cost_after = 0,
+        .dead_reg0 = 0 - 1,
+        .dead_reg1 = 0 - 1,
+        .is_derived = 0,
+        .derived_const = 0,
     };
+}
+
+// ── output slot accessors (0..5) ─────────────────────────────────────────────
+
+fn so_cert_out_kind(c: SuperoptCert, idx: i32) i32 {
+    if (idx == 0) { return c.out0_kind; }
+    if (idx == 1) { return c.out1_kind; }
+    if (idx == 2) { return c.out2_kind; }
+    if (idx == 3) { return c.out3_kind; }
+    if (idx == 4) { return c.out4_kind; }
+    return c.out5_kind;
+}
+
+fn so_cert_out_dst(c: SuperoptCert, idx: i32) i32 {
+    if (idx == 0) { return c.out0_dst; }
+    if (idx == 1) { return c.out1_dst; }
+    if (idx == 2) { return c.out2_dst; }
+    if (idx == 3) { return c.out3_dst; }
+    if (idx == 4) { return c.out4_dst; }
+    return c.out5_dst;
+}
+
+fn so_cert_out_src(c: SuperoptCert, idx: i32) i32 {
+    if (idx == 0) { return c.out0_src; }
+    if (idx == 1) { return c.out1_src; }
+    if (idx == 2) { return c.out2_src; }
+    if (idx == 3) { return c.out3_src; }
+    if (idx == 4) { return c.out4_src; }
+    return c.out5_src;
+}
+
+fn so_cert_out_imm(c: SuperoptCert, idx: i32) i64 {
+    if (idx == 0) { return c.out0_imm; }
+    if (idx == 1) { return c.out1_imm; }
+    if (idx == 2) { return c.out2_imm; }
+    if (idx == 3) { return c.out3_imm; }
+    if (idx == 4) { return c.out4_imm; }
+    return c.out5_imm;
+}
+
+fn so_cert_out_disp(c: SuperoptCert, idx: i32) i32 {
+    if (idx == 0) { return c.out0_disp; }
+    return 0;
+}
+
+fn so_cert_push_out(c: *SuperoptCert, kind: i32, dst: i32, src: i32, imm: i64) i32 {
+    let idx: i32 = c.*.out_len;
+    if (idx < 0 || idx >= 6) { return 0; }
+    if (idx == 0) {
+        c.*.out0_kind = kind; c.*.out0_dst = dst; c.*.out0_src = src; c.*.out0_imm = imm; c.*.out0_disp = 0;
+    } else if (idx == 1) {
+        c.*.out1_kind = kind; c.*.out1_dst = dst; c.*.out1_src = src; c.*.out1_imm = imm;
+    } else if (idx == 2) {
+        c.*.out2_kind = kind; c.*.out2_dst = dst; c.*.out2_src = src; c.*.out2_imm = imm;
+    } else if (idx == 3) {
+        c.*.out3_kind = kind; c.*.out3_dst = dst; c.*.out3_src = src; c.*.out3_imm = imm;
+    } else if (idx == 4) {
+        c.*.out4_kind = kind; c.*.out4_dst = dst; c.*.out4_src = src; c.*.out4_imm = imm;
+    } else {
+        c.*.out5_kind = kind; c.*.out5_dst = dst; c.*.out5_src = src; c.*.out5_imm = imm;
+    }
+    c.*.out_len = idx + 1;
+    return 1;
 }
 
 // ── helpers: register safety, signed 32-bit bounds, cost model ───────────────
@@ -101,20 +203,64 @@ fn so_fits32(v: i64) i32 {
     return 1;
 }
 
-// Bounded cost model used strictly to certify progress within this pass.
-// Makes no claim of global optimality for latency, throughput, or byte size.
+// Bounded cost model used to certify progress for rules 1..20.
 fn so_instr_cost(kind: i32, dst: i32, src: i32) i32 {
     if (kind == K_IMUL_RR()) { return 13; }
     if (kind == K_XOR_RR() && dst == src) { return 9; }
     return 10;
 }
 
+// Microarchitectural latency model (millicycles) for Wave 9A derived constant
+// multiplication sequences (Zen5 / Golden Cove port-weighted critical path):
+//   - K_IMUL_RR: 3000 mcyc latency + 250 mcyc single-MUL-port pressure = 3250 mcyc
+//   - K_MOV_RR:  0 mcyc (register move elimination)
+//   - K_MOV_IMM: 0 mcyc (independent constant materialization off critical path)
+//   - K_ADD_RR / K_SUB_RR / K_NEG / K_SHL_CL: 1000 mcyc ALU/SHF critical path
+//   - Small 25 mcyc/uop efficiency tie-breaker favors shorter sequences.
+fn so_derived_out_mcyc(cert: SuperoptCert, target_reg: i32) i32 {
+    let rdy: ArrayList[i32] = make[i32](16);
+    let r: i32 = 0;
+    while (r < 16) { push[i32](&rdy, 0); r = r + 1; }
+
+    let i: i32 = 0;
+    while (i < cert.out_len) {
+        let k: i32 = so_cert_out_kind(cert, i);
+        let d: i32 = so_cert_out_dst(cert, i);
+        let s: i32 = so_cert_out_src(cert, i);
+        if (k == K_MOV_IMM()) {
+            set[i32](&rdy, d, 0);
+        } else if (k == K_MOV_RR()) {
+            set[i32](&rdy, d, get[i32](rdy, s));
+        } else if (k == K_ADD_RR() || k == K_SUB_RR()) {
+            let td: i32 = get[i32](rdy, d);
+            let ts: i32 = get[i32](rdy, s);
+            let mx: i32 = td;
+            if (ts > mx) { mx = ts; }
+            set[i32](&rdy, d, mx + 1000);
+        } else if (k == K_NEG()) {
+            set[i32](&rdy, d, get[i32](rdy, d) + 1000);
+        } else if (k == K_SHL_CL()) {
+            let td: i32 = get[i32](rdy, d);
+            let tc: i32 = get[i32](rdy, R_RCX());
+            let mx: i32 = td;
+            if (tc > mx) { mx = tc; }
+            set[i32](&rdy, d, mx + 1000);
+        } else if (k == K_XOR_RR() && d == s) {
+            set[i32](&rdy, d, 0);
+        } else {
+            free[i32](&rdy);
+            return 99999;
+        }
+        i = i + 1;
+    }
+
+    let total: i32 = get[i32](rdy, target_reg) + (cert.out_len * 25);
+    free[i32](&rdy);
+    return total;
+}
+
 // ── dead-flag liveness analysis & witness verification ─────────────────────────
 
-// Instructions that unconditionally overwrite ALL arithmetic/comparison flags
-// (CF, OF, SF, ZF, PF) without reading any prior flags.
-// Intentionally excludes IMUL/IDIV/UDIV (leave some flags undefined) and
-// SHR/SAR (count==0 leaves flags unchanged).
 fn so_is_definite_flag_killer(k: i32) i32 {
     if (k == K_ADD_RR() || k == K_SUB_RR() || k == K_CMP_RR() ||
         k == K_AND_RR() || k == K_OR_RR()  || k == K_XOR_RR() ||
@@ -125,9 +271,6 @@ fn so_is_definite_flag_killer(k: i32) i32 {
     return 0;
 }
 
-// Instructions that provably neither read nor modify EFLAGS and never transfer
-// control or act as a branch target. Any other kind (SETCC, Jcc, LABEL, CALL,
-// JMP, RET, SYSCALL, unknown) is a hard barrier.
 fn so_is_flag_preserving(k: i32) i32 {
     if (k == K_MOV_IMM() || k == K_MOV_RR()  || k == K_MOVSXD()  ||
         k == K_ZEXT32()  || k == K_LOAD()    || k == K_STORE()   ||
@@ -140,9 +283,6 @@ fn so_is_flag_preserving(k: i32) i32 {
     return 0;
 }
 
-// Find the earliest definite flag-overwriting instruction at or after `start`,
-// passing only through known flag-preserving instructions. Returns -1 if any
-// barrier, flag reader, label, unknown instruction, or end-of-stream is hit.
 fn superopt_find_flag_kill(prog: ArrayList[Instr], start: i32) i32 {
     let n: i32 = len[Instr](prog);
     let i: i32 = start;
@@ -155,7 +295,6 @@ fn superopt_find_flag_kill(prog: ArrayList[Instr], start: i32) i32 {
     return 0 - 1;
 }
 
-// Verify an explicit dead-flag witness `kill_idx` starting at `start`.
 fn superopt_verify_dead_flags(prog: ArrayList[Instr], start: i32, kill_idx: i32) i32 {
     let n: i32 = len[Instr](prog);
     if (start < 0 || kill_idx < start || kill_idx >= n) { return 0; }
@@ -167,6 +306,110 @@ fn superopt_verify_dead_flags(prog: ArrayList[Instr], start: i32, kill_idx: i32)
     }
     if (so_is_definite_flag_killer(get[Instr](prog, kill_idx).kind) == 0) { return 0; }
     return 1;
+}
+
+// ── intra-block conservative dead-register liveness verification ─────────────
+
+fn so_is_reg_breaker(k: i32) i32 {
+    if (k == K_LABEL() || k == K_CALL() || k == K_CALL_REG() || k == K_CALL_EXT() ||
+        k == K_JMP()   || k == K_JE()   || k == K_JNE()      || k == K_JL() ||
+        k == K_JLE()   || k == K_JG()   || k == K_JGE()      || k == K_RET() ||
+        k == K_SYSCALL()) {
+        return 1;
+    }
+    return 0;
+}
+
+fn so_ins_reads_reg(ins: Instr, r: i32) i32 {
+    let k: i32 = ins.kind;
+    let d: i32 = ins.dst;
+    let s: i32 = ins.src;
+    if (k == K_MOV_IMM() || k == K_LEA_LBL() || k == K_SETCC()) { return 0; }
+    if (k == K_POP()) { return (r == R_RSP()) as i32; }
+    if (k == K_PUSH()) { return (d == r || r == R_RSP()) as i32; }
+    if (k == K_MOV_RR() || k == K_MOVSXD() || k == K_ZEXT32() ||
+        k == K_LOAD()   || k == K_LOAD8()  || k == K_LOAD16() || k == K_LOAD32() ||
+        k == K_LEA()    || k == K_BSR()    || k == K_POPCNT() || k == K_TZCNT() ||
+        k == K_FMOVQ_GX() || k == K_FSI2SD()) {
+        return (s == r) as i32;
+    }
+    if (k == K_XOR_RR() || k == K_SUB_RR()) {
+        if (d == s) { return 0; }
+        return (d == r || s == r) as i32;
+    }
+    if (k == K_ADD_RR() || k == K_IMUL_RR() || k == K_CMP_RR() ||
+        k == K_AND_RR() || k == K_OR_RR()   ||
+        k == K_STORE()  || k == K_STORE8()  || k == K_STORE16() || k == K_STORE32()) {
+        return (d == r || s == r) as i32;
+    }
+    if (k == K_ADD_RI() || k == K_SUB_RI() || k == K_CMP_RI() || k == K_AND_RI() ||
+        k == K_NEG()    || k == K_SHR_RI() || k == K_SAR_RI() || k == K_BSWAP()) {
+        return (d == r) as i32;
+    }
+    if (k == K_SHL_CL() || k == K_SAR_CL() || k == K_SHR_CL()) {
+        return (d == r || r == R_RCX()) as i32;
+    }
+    if (k == K_IDIV() || k == K_UDIV()) {
+        return (r == R_RAX() || r == R_RDX() || s == r) as i32;
+    }
+    if (k == K_FMOVQ_XG() || k == K_FTSD2SI() ||
+        k == K_FADD()     || k == K_FSUB()    || k == K_FMUL() || k == K_FDIV() ||
+        k == K_FUCOMI()   || k == K_FSD2SS()  || k == K_FSS2SD() || k == K_FXORPS()) {
+        return 0;
+    }
+    return 1; // unknown kind -> assume reads r (fail closed)
+}
+
+fn so_ins_uncond_writes_reg(ins: Instr, r: i32) i32 {
+    let k: i32 = ins.kind;
+    if (k == K_MOV_IMM() || k == K_MOV_RR() || k == K_MOVSXD() || k == K_ZEXT32() ||
+        k == K_POP()     || k == K_LOAD()   || k == K_LOAD8()  || k == K_LOAD16() ||
+        k == K_LOAD32()  || k == K_LEA()    || k == K_LEA_LBL()|| k == K_SETCC() ||
+        k == K_FMOVQ_XG()|| k == K_FTSD2SI()) {
+        return (ins.dst == r) as i32;
+    }
+    if ((k == K_XOR_RR() || k == K_SUB_RR()) && ins.dst == ins.src) {
+        return (ins.dst == r) as i32;
+    }
+    return 0;
+}
+
+// Returns 1 ONLY when GPR `reg` is provably overwritten (without being read first)
+// before any breaker or end-of-stream starting at `start`.
+fn superopt_verify_reg_dead_after(prog: ArrayList[Instr], start: i32, reg: i32) i32 {
+    if (so_valid_reg(reg) == 0) { return 0; }
+    let n: i32 = len[Instr](prog);
+    let i: i32 = start;
+    while (i < n) {
+        let ins: Instr = get[Instr](prog, i);
+        if (so_is_reg_breaker(ins.kind) == 1) { return 0; }
+        if (so_ins_reads_reg(ins, reg) == 1) { return 0; }
+        if (so_ins_uncond_writes_reg(ins, reg) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn superopt_find_dead_scratch(prog: ArrayList[Instr], start: i32, excl0: i32, excl1: i32, excl2: i32) i32 {
+    let cands: ArrayList[i32] = make[i32](6);
+    push[i32](&cands, R_RDX());
+    push[i32](&cands, R_R10());
+    push[i32](&cands, R_R11());
+    push[i32](&cands, R_RSI());
+    push[i32](&cands, R_RDI());
+    let i: i32 = 0;
+    let found: i32 = 0 - 1;
+    while (i < len[i32](cands) && found < 0) {
+        let r: i32 = get[i32](cands, i);
+        if (r != excl0 && r != excl1 && r != excl2 && r != R_RCX()) {
+            if (superopt_verify_reg_dead_after(prog, start, r) == 1) {
+                found = r;
+            }
+        }
+        i = i + 1;
+    }
+    free[i32](&cands);
+    return found;
 }
 
 // ── exact 64-bit reference interpreter (shift-operator-free) ─────────────────
@@ -205,24 +448,27 @@ fn so_shr64(x: i64, cnt: i32) i64 {
     return v;
 }
 
-// Execute a single supported instruction on a 2-register symbolic state
-// (reg_a = primary register `ra`, reg_b = secondary register `rb`).
-// Returns 1 on success, 0 if the instruction is unsupported or touches another reg.
-fn so_exec_one(kind: i32, dst: i32, src: i32, imm: i64, disp: i32,
-               ra: i32, rb: i32, va: *i64, vb: *i64) i32 {
-    let d_is_a: i32 = 0;
-    if (dst == ra) { d_is_a = 1; }
-    else { if (dst != rb) { return 0; } }
+fn so_shl64(x: i64, cnt: i32) i64 {
+    let c: i32 = cnt & 63;
+    let v: i64 = x;
+    let i: i32 = 0;
+    while (i < c) {
+        v = v + v;
+        i = i + 1;
+    }
+    return v;
+}
 
-    let dv: i64 = vb.*;
-    if (d_is_a == 1) { dv = va.*; }
-
+fn so_exec_one_arr(kind: i32, dst: i32, src: i32, imm: i64, disp: i32,
+                   regs: *ArrayList[i64], allowed: ArrayList[i32]) i32 {
+    if (so_valid_reg(dst) == 0 || get[i32](allowed, dst) == 0) { return 0; }
+    let dv: i64 = get[i64](regs.*, dst);
     let sv: i64 = 0;
     if (kind == K_MOV_RR() || kind == K_ADD_RR() || kind == K_SUB_RR() ||
         kind == K_IMUL_RR() || kind == K_AND_RR() || kind == K_OR_RR() ||
         kind == K_XOR_RR() || kind == K_LEA()) {
-        if (src == ra) { sv = va.*; }
-        else { if (src == rb) { sv = vb.*; } else { return 0; } }
+        if (so_valid_reg(src) == 0 || get[i32](allowed, src) == 0) { return 0; }
+        sv = get[i64](regs.*, src);
     }
 
     let res: i64 = dv;
@@ -240,11 +486,15 @@ fn so_exec_one(kind: i32, dst: i32, src: i32, imm: i64, disp: i32,
     else if (kind == K_NEG())     { res = 0 - dv; }
     else if (kind == K_SHR_RI())  { res = so_shr64(dv, imm as i32); }
     else if (kind == K_SAR_RI())  { res = so_sar64(dv, imm as i32); }
+    else if (kind == K_SHL_CL())  {
+        if (get[i32](allowed, R_RCX()) == 0) { return 0; }
+        let cl: i32 = (get[i64](regs.*, R_RCX()) & 63) as i32;
+        res = so_shl64(dv, cl);
+    }
     else if (kind == K_LEA())     { res = sv + (disp as i64); }
     else { return 0; }
 
-    if (d_is_a == 1) { va.* = res; }
-    else { vb.* = res; }
+    set[i64](regs, dst, res);
     return 1;
 }
 
@@ -262,47 +512,194 @@ fn so_test_vec(idx: i32) i64 {
     return 6148914691236517205; // 0x5555555555555555
 }
 
-fn so_verify_concrete_equiv(cert: SuperoptCert, ra: i32, rb: i32) i32 {
+fn so_verify_concrete_equiv(cert: SuperoptCert, ra: i32, rb: i32, rc: i32) i32 {
+    let allowed: ArrayList[i32] = make[i32](16);
+    let r0: i32 = 0;
+    while (r0 < 16) { push[i32](&allowed, 0); r0 = r0 + 1; }
+    set[i32](&allowed, ra, 1);
+    set[i32](&allowed, rb, 1);
+    if (rc >= 0 && rc < 16) { set[i32](&allowed, rc, 1); }
+    if (cert.dead_reg0 >= 0 && cert.dead_reg0 < 16) { set[i32](&allowed, cert.dead_reg0, 1); }
+    if (cert.dead_reg1 >= 0 && cert.dead_reg1 < 16) { set[i32](&allowed, cert.dead_reg1, 1); }
+
+    let iregs: ArrayList[i64] = make[i64](16);
+    let oregs: ArrayList[i64] = make[i64](16);
+    r0 = 0;
+    while (r0 < 16) { push[i64](&iregs, 0); push[i64](&oregs, 0); r0 = r0 + 1; }
+
+    let ok: i32 = 1;
     let i: i32 = 0;
-    while (i < 10) {
+    while (i < 10 && ok == 1) {
         let j: i32 = 0;
-        while (j < 10) {
+        while (j < 10 && ok == 1) {
             let a0: i64 = so_test_vec(i);
             let b0: i64 = so_test_vec(j);
-            if (ra == rb) { b0 = a0; }
+            let c0: i64 = so_test_vec((i + j) % 10);
 
-            let ia: i64 = a0;
-            let ib: i64 = b0;
-            if (so_exec_one(cert.in0_kind, cert.in0_dst, cert.in0_src, cert.in0_imm, 0,
-                            ra, rb, &ia, &ib) == 0) { return 0; }
-            if (cert.in_len == 2) {
-                if (so_exec_one(cert.in1_kind, cert.in1_dst, cert.in1_src, cert.in1_imm, 0,
-                                ra, rb, &ia, &ib) == 0) { return 0; }
+            let rr: i32 = 0;
+            while (rr < 16) {
+                let init_v: i64 = 1234567 + (rr as i64) * 97;
+                if (rr == ra) { init_v = a0; }
+                else if (rr == rb) { init_v = b0; }
+                else if (rr == rc) { init_v = c0; }
+                set[i64](&iregs, rr, init_v);
+                set[i64](&oregs, rr, init_v);
+                rr = rr + 1;
             }
 
-            let oa: i64 = a0;
-            let ob: i64 = b0;
-            if (cert.out_len >= 1) {
-                if (so_exec_one(cert.out0_kind, cert.out0_dst, cert.out0_src, cert.out0_imm, cert.out0_disp,
-                                ra, rb, &oa, &ob) == 0) { return 0; }
+            if (so_exec_one_arr(cert.in0_kind, cert.in0_dst, cert.in0_src, cert.in0_imm, 0,
+                                &iregs, allowed) == 0) { ok = 0; }
+            if (ok == 1 && cert.in_len >= 2) {
+                if (so_exec_one_arr(cert.in1_kind, cert.in1_dst, cert.in1_src, cert.in1_imm, 0,
+                                    &iregs, allowed) == 0) { ok = 0; }
             }
-            if (cert.out_len == 2) {
-                if (so_exec_one(cert.out1_kind, cert.out1_dst, cert.out1_src, cert.out1_imm, 0,
-                                ra, rb, &oa, &ob) == 0) { return 0; }
+            if (ok == 1 && cert.in_len == 3) {
+                if (so_exec_one_arr(cert.in2_kind, cert.in2_dst, cert.in2_src, cert.in2_imm, 0,
+                                    &iregs, allowed) == 0) { ok = 0; }
             }
 
-            if (ia != oa) { return 0; }
-            if (ra != rb && ib != ob) { return 0; }
+            let oi: i32 = 0;
+            while (oi < cert.out_len && ok == 1) {
+                if (so_exec_one_arr(so_cert_out_kind(cert, oi), so_cert_out_dst(cert, oi),
+                                    so_cert_out_src(cert, oi), so_cert_out_imm(cert, oi),
+                                    so_cert_out_disp(cert, oi), &oregs, allowed) == 0) {
+                    ok = 0;
+                }
+                oi = oi + 1;
+            }
+
+            if (ok == 1) {
+                rr = 0;
+                while (rr < 16) {
+                    if (rr != cert.dead_reg0 && rr != cert.dead_reg1) {
+                        if (get[i64](iregs, rr) != get[i64](oregs, rr)) { ok = 0; }
+                    }
+                    rr = rr + 1;
+                }
+            }
             j = j + 1;
         }
         i = i + 1;
     }
-    return 1;
+
+    free[i32](&allowed);
+    free[i64](&iregs);
+    free[i64](&oregs);
+    return ok;
+}
+
+// ── universal Z_{2^64} linear-ring induction verifier for derived constant mul ─
+
+// Proves algebraically over ALL 2^64 inputs x that executing cert.out[0..out_len-1]
+// produces dst == target_k * x (mod 2^64) while leaving every non-dead register
+// (other than dst) holding its original value.
+fn so_verify_derived_mul_ring(
+    cert: SuperoptCert,
+    input_reg: i32,
+    dst_reg: i32,
+    const_reg: i32,
+    target_k: i64
+) i32 {
+    if (cert.out_len < 1 || cert.out_len > 6) { return 0; }
+    // Tag per register: 0=unknown/untouched, 1=linear (coeff * x), 2=const (cval)
+    let tag: ArrayList[i32] = make[i32](16);
+    let coeff: ArrayList[i64] = make[i64](16);
+    let modified: ArrayList[i32] = make[i32](16);
+    let r: i32 = 0;
+    while (r < 16) {
+        push[i32](&tag, 0);
+        push[i64](&coeff, 0);
+        push[i32](&modified, 0);
+        r = r + 1;
+    }
+    set[i32](&tag, input_reg, 1);
+    set[i64](&coeff, input_reg, 1);
+
+    let ok: i32 = 1;
+    let i: i32 = 0;
+    while (i < cert.out_len && ok == 1) {
+        let k: i32 = so_cert_out_kind(cert, i);
+        let d: i32 = so_cert_out_dst(cert, i);
+        let s: i32 = so_cert_out_src(cert, i);
+        let imm: i64 = so_cert_out_imm(cert, i);
+        if (so_valid_reg(d) == 0) { ok = 0; }
+        else if (k == K_MOV_IMM()) {
+            set[i32](&tag, d, 2);
+            set[i64](&coeff, d, imm);
+            set[i32](&modified, d, 1);
+        } else if (k == K_MOV_RR()) {
+            if (so_valid_reg(s) == 0 || get[i32](tag, s) == 0) { ok = 0; }
+            else {
+                set[i32](&tag, d, get[i32](tag, s));
+                set[i64](&coeff, d, get[i64](coeff, s));
+                set[i32](&modified, d, 1);
+            }
+        } else if (k == K_ADD_RR()) {
+            if (so_valid_reg(s) == 0 || get[i32](tag, d) != 1 || get[i32](tag, s) != 1) { ok = 0; }
+            else {
+                set[i64](&coeff, d, get[i64](coeff, d) + get[i64](coeff, s));
+                set[i32](&modified, d, 1);
+            }
+        } else if (k == K_SUB_RR()) {
+            if (so_valid_reg(s) == 0 || get[i32](tag, d) != 1 || get[i32](tag, s) != 1) { ok = 0; }
+            else {
+                set[i64](&coeff, d, get[i64](coeff, d) - get[i64](coeff, s));
+                set[i32](&modified, d, 1);
+            }
+        } else if (k == K_NEG()) {
+            if (get[i32](tag, d) != 1) { ok = 0; }
+            else {
+                set[i64](&coeff, d, 0 - get[i64](coeff, d));
+                set[i32](&modified, d, 1);
+            }
+        } else if (k == K_SHL_CL()) {
+            if (get[i32](tag, d) != 1 || get[i32](tag, R_RCX()) != 2) { ok = 0; }
+            else {
+                let sh: i64 = get[i64](coeff, R_RCX());
+                if (sh < 1 || sh > 63) { ok = 0; }
+                else {
+                    set[i64](&coeff, d, so_shl64(get[i64](coeff, d), sh as i32));
+                    set[i32](&modified, d, 1);
+                }
+            }
+        } else {
+            ok = 0;
+        }
+        i = i + 1;
+    }
+
+    if (ok == 1) {
+        if (get[i32](tag, dst_reg) != 1 || get[i64](coeff, dst_reg) != target_k) { ok = 0; }
+        // Check every modified register other than dst_reg is either proven dead
+        // or holds the exact constant_reg value `target_k`.
+        r = 0;
+        while (r < 16 && ok == 1) {
+            if (r != dst_reg && get[i32](modified, r) == 1) {
+                if (r != cert.dead_reg0 && r != cert.dead_reg1) {
+                    if (!(r == const_reg && get[i32](tag, r) == 2 && get[i64](coeff, r) == target_k)) {
+                        ok = 0;
+                    }
+                }
+            }
+            r = r + 1;
+        }
+        // If const_reg is NOT proven dead, output MUST leave const_reg == target_k.
+        if (const_reg != cert.dead_reg0 && const_reg != cert.dead_reg1) {
+            if (!(get[i32](tag, const_reg) == 2 && get[i64](coeff, const_reg) == target_k)) {
+                ok = 0;
+            }
+        }
+    }
+
+    free[i32](&tag);
+    free[i64](&coeff);
+    free[i32](&modified);
+    return ok;
 }
 
 // ── algebraic rule precondition verifier (universal over all 2^64 inputs) ────
 
-fn so_verify_rule_algebra(cert: SuperoptCert, ra: *i32, rb: *i32) i32 {
+fn so_verify_rule_algebra(cert: SuperoptCert, ra: *i32, rb: *i32, rc: *i32) i32 {
     let r: i32 = cert.rule;
     let d0: i32 = cert.in0_dst;
     let s0: i32 = cert.in0_src;
@@ -310,6 +707,7 @@ fn so_verify_rule_algebra(cert: SuperoptCert, ra: *i32, rb: *i32) i32 {
     let s1: i32 = cert.in1_src;
     ra.* = d0;
     rb.* = d0;
+    rc.* = 0 - 1;
 
     if (r == SO_MOV_SELF()) {
         if (cert.in_len != 1 || cert.out_len != 0 || cert.needs_dead_flags != 0) { return 0; }
@@ -505,7 +903,6 @@ fn so_verify_rule_algebra(cert: SuperoptCert, ra: *i32, rb: *i32) i32 {
         return 0;
     }
     if (r == SO_STRENGTH_REDUCE_MUL()) {
-        // mov s, k ; imul d, s  (d != s, k in {0, 1, 2, -1})
         if (cert.in_len != 2 || cert.in0_kind != K_MOV_IMM() || cert.in1_kind != K_IMUL_RR()) { return 0; }
         if (d0 != s1 || d1 == s1) { return 0; }
         let k: i64 = cert.in0_imm;
@@ -532,15 +929,40 @@ fn so_verify_rule_algebra(cert: SuperoptCert, ra: *i32, rb: *i32) i32 {
         }
         return 0;
     }
+    if (r == SO_DERIVED_CONST_MUL()) {
+        // mov s, k ; imul d, s  (d != s, derived shift/add/sub sequence)
+        if (cert.in_len != 2 || cert.in0_kind != K_MOV_IMM() || cert.in1_kind != K_IMUL_RR()) { return 0; }
+        if (d0 != s1 || d1 == s1 || cert.is_derived != 1 || cert.derived_const != cert.in0_imm) { return 0; }
+        ra.* = d1;
+        rb.* = d0;
+        return so_verify_derived_mul_ring(cert, d1, d1, d0, cert.in0_imm);
+    }
+    if (r == SO_DERIVED_MOV_CONST_MUL()) {
+        // mov s, k ; mov d, base ; imul d, s  (d != s, d != base, s != base)
+        let d2: i32 = cert.in2_dst;
+        let s2: i32 = cert.in2_src;
+        if (cert.in_len != 3 || cert.in0_kind != K_MOV_IMM() ||
+            cert.in1_kind != K_MOV_RR() || cert.in2_kind != K_IMUL_RR()) { return 0; }
+        if (d0 != s2 || d1 != d2 || d1 == d0 || s1 == d0 || s1 == d1) { return 0; }
+        if (cert.is_derived != 1 || cert.derived_const != cert.in0_imm) { return 0; }
+        ra.* = d1;
+        rb.* = d0;
+        rc.* = s1;
+        return so_verify_derived_mul_ring(cert, s1, d1, d0, cert.in0_imm);
+    }
     return 0;
 }
 
 // ── independent certificate verifier ─────────────────────────────────────────
 
 fn superopt_verify(prog: ArrayList[Instr], pos: i32, cert: SuperoptCert) i32 {
-    if (cert.rule <= SO_NONE() || cert.rule > SO_STRENGTH_REDUCE_MUL()) { return 0; }
-    if (cert.in_len != 1 && cert.in_len != 2) { return 0; }
-    if (cert.out_len < 0 || cert.out_len > 2) { return 0; }
+    if (cert.rule <= SO_NONE() || cert.rule > SO_DERIVED_MOV_CONST_MUL()) { return 0; }
+    if (cert.in_len < 1 || cert.in_len > 3) { return 0; }
+    if (cert.out_len < 0 || cert.out_len > 6) { return 0; }
+    let is_der: i32 = (cert.rule == SO_DERIVED_CONST_MUL() || cert.rule == SO_DERIVED_MOV_CONST_MUL()) as i32;
+    if (is_der == 0 && (cert.in_len > 2 || cert.out_len > 2 || cert.dead_reg0 >= 0 || cert.dead_reg1 >= 0)) {
+        return 0;
+    }
     let n: i32 = len[Instr](prog);
     if (pos < 0 || pos + cert.in_len > n) { return 0; }
 
@@ -554,7 +976,7 @@ fn superopt_verify(prog: ArrayList[Instr], pos: i32, cert: SuperoptCert) i32 {
     if (so_valid_reg(a.dst) == 0 || so_valid_reg(a.src) == 0) { return 0; }
 
     let exp_before: i32 = so_instr_cost(a.kind, a.dst, a.src);
-    if (cert.in_len == 2) {
+    if (cert.in_len >= 2) {
         let b: Instr = get[Instr](prog, pos + 1);
         if (b.kind != cert.in1_kind || b.dst != cert.in1_dst ||
             b.src != cert.in1_src || b.imm != cert.in1_imm ||
@@ -564,26 +986,47 @@ fn superopt_verify(prog: ArrayList[Instr], pos: i32, cert: SuperoptCert) i32 {
         if (so_valid_reg(b.dst) == 0 || so_valid_reg(b.src) == 0) { return 0; }
         exp_before = exp_before + so_instr_cost(b.kind, b.dst, b.src);
     }
+    if (cert.in_len == 3) {
+        let c3: Instr = get[Instr](prog, pos + 2);
+        if (c3.kind != cert.in2_kind || c3.dst != cert.in2_dst ||
+            c3.src != cert.in2_src || c3.imm != cert.in2_imm ||
+            c3.disp != 0 || c3.lbl != NOLBL()) {
+            return 0;
+        }
+        if (so_valid_reg(c3.dst) == 0 || so_valid_reg(c3.src) == 0) { return 0; }
+    }
 
     // 2. Output register safety, canonical unused fields, & recomputed cost check
+    let oi: i32 = 0;
     let exp_after: i32 = 0;
-    if (cert.out_len >= 1) {
-        if (so_valid_reg(cert.out0_dst) == 0 || so_valid_reg(cert.out0_src) == 0) { return 0; }
-        if (cert.out0_kind != K_LEA() && cert.out0_disp != 0) { return 0; }
-        exp_after = exp_after + so_instr_cost(cert.out0_kind, cert.out0_dst, cert.out0_src);
+    while (oi < cert.out_len) {
+        let okind: i32 = so_cert_out_kind(cert, oi);
+        let odst: i32 = so_cert_out_dst(cert, oi);
+        let osrc: i32 = so_cert_out_src(cert, oi);
+        let oimm: i64 = so_cert_out_imm(cert, oi);
+        let odisp: i32 = so_cert_out_disp(cert, oi);
+        if (so_valid_reg(odst) == 0 || so_valid_reg(osrc) == 0) { return 0; }
+        if (okind != K_LEA() && odisp != 0) { return 0; }
+        if (is_der == 0 && oi == 1 && oimm != 0) { return 0; }
+        if (is_der == 0) {
+            exp_after = exp_after + so_instr_cost(okind, odst, osrc);
+        }
+        oi = oi + 1;
     }
-    if (cert.out_len == 2) {
-        if (so_valid_reg(cert.out1_dst) == 0 || so_valid_reg(cert.out1_src) == 0) { return 0; }
-        if (cert.out1_imm != 0) { return 0; }
-        exp_after = exp_after + so_instr_cost(cert.out1_kind, cert.out1_dst, cert.out1_src);
+    if (is_der == 1) {
+        let target_d: i32 = cert.in1_dst;
+        if (cert.rule == SO_DERIVED_MOV_CONST_MUL()) { target_d = cert.in2_dst; }
+        exp_before = 3250;
+        exp_after = so_derived_out_mcyc(cert, target_d);
     }
     if (cert.cost_before != exp_before || cert.cost_after != exp_after) { return 0; }
     if (cert.cost_after >= cert.cost_before) { return 0; }
 
-    // 3. Universal algebraic rule verification
+    // 3. Universal algebraic / ring-induction rule verification
     let ra: i32 = 0;
     let rb: i32 = 0;
-    if (so_verify_rule_algebra(cert, &ra, &rb) == 0) { return 0; }
+    let rc: i32 = 0 - 1;
+    if (so_verify_rule_algebra(cert, &ra, &rb, &rc) == 0) { return 0; }
 
     // 4. Dead-flag witness verification
     if (cert.needs_dead_flags == 1) {
@@ -594,10 +1037,279 @@ fn superopt_verify(prog: ArrayList[Instr], pos: i32, cert: SuperoptCert) i32 {
         if (cert.rule != SO_MOV_SELF()) { return 0; }
     }
 
-    // 5. Independent 64-bit concrete interpreter double-check
-    if (so_verify_concrete_equiv(cert, ra, rb) == 0) { return 0; }
+    // 5. Dead-register witness verification (for derived constant mul)
+    if (cert.dead_reg0 >= 0) {
+        if (superopt_verify_reg_dead_after(prog, pos + cert.in_len, cert.dead_reg0) == 0) {
+            return 0;
+        }
+    }
+    if (cert.dead_reg1 >= 0) {
+        if (superopt_verify_reg_dead_after(prog, pos + cert.in_len, cert.dead_reg1) == 0) {
+            return 0;
+        }
+    }
+
+    // 6. Independent 64-bit concrete interpreter double-check
+    if (so_verify_concrete_equiv(cert, ra, rb, rc) == 0) { return 0; }
 
     return 1;
+}
+
+// ── constructive constant-multiplication synthesis (Wave 9A) ─────────────────
+
+// Returns p in [1, 62] iff v == 2^p, else -1 (shift-operator-free).
+fn so_pow2_exp(v: i64) i32 {
+    if (v < 2) { return 0 - 1; }
+    if ((v & (v - 1)) != 0) { return 0 - 1; }
+    let p: i32 = 0;
+    let cur: i64 = v;
+    while (cur > 1 && p < 63) {
+        cur = cur / 2;
+        p = p + 1;
+    }
+    if (cur == 1) { return p; }
+    return 0 - 1;
+}
+
+// Trailing zero count for positive i64 (shift-operator-free).
+fn so_ctz_pos(v: i64) i32 {
+    let tz: i32 = 0;
+    let cur: i64 = v;
+    while (cur > 0 && (cur & 1) == 0 && tz < 63) {
+        cur = cur / 2;
+        tz = tz + 1;
+    }
+    return tz;
+}
+
+fn so_div_pow2(v: i64, p: i32) i64 {
+    let cur: i64 = v;
+    let i: i32 = 0;
+    while (i < p) {
+        cur = cur / 2;
+        i = i + 1;
+    }
+    return cur;
+}
+
+fn so_finish_derived_cert(cert: SuperoptCert, prog: ArrayList[Instr], pos: i32, target_d: i32) SuperoptCert {
+    let c: SuperoptCert = cert;
+    c.cost_before = 3250;
+    c.cost_after = so_derived_out_mcyc(c, target_d);
+    c.flag_kill_idx = superopt_find_flag_kill(prog, pos + c.in_len);
+    return c;
+}
+
+// Constructively synthesizes a shift/add/sub/neg sequence for multiplying by
+// non-trivial constant `k` (powers of 2, 2^p+1, 2^p-1, (2^p+/-1)*2^q, and
+// negated duals) using only isa.zag/x86.zag-supported opcodes.
+fn so_try_derive_const_mul(
+    prog: ArrayList[Instr],
+    pos: i32,
+    base_cert: SuperoptCert,
+    k: i64,
+    d: i32,
+    s: i32,
+    base: i32,
+    has_base: i32
+) SuperoptCert {
+    let empty: SuperoptCert = so_empty_cert();
+    let min_i64: i64 = (0 - 9223372036854775807) - 1;
+    if (k == 0 || k == 1 || k == 2 || k == (0 - 1) || k == min_i64) { return empty; }
+
+    let neg_k: i32 = 0;
+    let mag: i64 = k;
+    if (mag < 0) {
+        neg_k = 1;
+        mag = 0 - mag;
+    }
+    if (mag < 2) { return empty; }
+
+    let next_pos: i32 = pos + base_cert.in_len;
+    let s_dead: i32 = superopt_verify_reg_dead_after(prog, next_pos, s);
+    let rcx_dead: i32 = 0;
+    if (s == R_RCX() && s_dead == 1) {
+        rcx_dead = 1;
+    } else if (d != R_RCX() && (has_base == 0 || base != R_RCX())) {
+        rcx_dead = superopt_verify_reg_dead_after(prog, next_pos, R_RCX());
+    }
+
+    let tz: i32 = so_ctz_pos(mag);
+    let odd: i64 = so_div_pow2(mag, tz);
+
+    let c: SuperoptCert = base_cert;
+    c.is_derived = 1;
+    c.derived_const = k;
+    c.needs_dead_flags = 1;
+    c.out_len = 0;
+    c.dead_reg0 = 0 - 1;
+    c.dead_reg1 = 0 - 1;
+
+    // ── Family 1: Exact power of 2 (k = +/- 2^tz, tz >= 2) ───────────────────
+    if (odd == 1) {
+        if (tz == 2) {
+            // x * 4 -> (mov d, base ;) add d, d ; add d, d
+            if (s_dead == 0) {
+                if (so_cert_push_out(&c, K_MOV_IMM(), s, 0, k) == 0) { return empty; }
+            } else {
+                c.dead_reg0 = s;
+            }
+            if (has_base == 1) {
+                if (so_cert_push_out(&c, K_MOV_RR(), d, base, 0) == 0) { return empty; }
+            }
+            if (so_cert_push_out(&c, K_ADD_RR(), d, d, 0) == 0) { return empty; }
+            if (so_cert_push_out(&c, K_ADD_RR(), d, d, 0) == 0) { return empty; }
+            if (neg_k == 1) {
+                if (so_cert_push_out(&c, K_NEG(), d, 0, 0) == 0) { return empty; }
+            }
+            return so_finish_derived_cert(c, prog, pos, d);
+        }
+        if (rcx_dead == 1 && tz >= 3 && tz <= 62) {
+            // x * 2^tz -> mov rcx, tz ; [mov d, base ;] shl d, cl [; neg d]
+            c.dead_reg0 = R_RCX();
+            if (s != R_RCX() && s_dead == 0) {
+                if (so_cert_push_out(&c, K_MOV_IMM(), s, 0, k) == 0) { return empty; }
+            } else if (s != R_RCX() && s_dead == 1) {
+                c.dead_reg1 = s;
+            }
+            if (so_cert_push_out(&c, K_MOV_IMM(), R_RCX(), 0, tz as i64) == 0) { return empty; }
+            if (has_base == 1) {
+                if (so_cert_push_out(&c, K_MOV_RR(), d, base, 0) == 0) { return empty; }
+            }
+            if (so_cert_push_out(&c, K_SHL_CL(), d, 0, 0) == 0) { return empty; }
+            if (neg_k == 1) {
+                if (so_cert_push_out(&c, K_NEG(), d, 0, 0) == 0) { return empty; }
+            }
+            return so_finish_derived_cert(c, prog, pos, d);
+        }
+        if (tz == 3 && neg_k == 0) {
+            // x * 8 without clobbering RCX: 3x add d, d (3000 mcyc < 3250 mcyc MUL)
+            if (s_dead == 0) {
+                if (so_cert_push_out(&c, K_MOV_IMM(), s, 0, k) == 0) { return empty; }
+            } else {
+                c.dead_reg0 = s;
+            }
+            if (has_base == 1) {
+                if (so_cert_push_out(&c, K_MOV_RR(), d, base, 0) == 0) { return empty; }
+            }
+            if (so_cert_push_out(&c, K_ADD_RR(), d, d, 0) == 0) { return empty; }
+            if (so_cert_push_out(&c, K_ADD_RR(), d, d, 0) == 0) { return empty; }
+            if (so_cert_push_out(&c, K_ADD_RR(), d, d, 0) == 0) { return empty; }
+            return so_finish_derived_cert(c, prog, pos, d);
+        }
+        return empty;
+    }
+
+    // ── Family 2: NAF 2-term decomposition: odd = 2^p + 1 OR odd = 2^p - 1 ───
+    // Covers 3, 5, 6, 7, 9, 10, 12, 14, 15, 17, 18, 20, 24, 30, 31, 33, 34,
+    // 62, 63, 65, 126, 127, 129, 255, 257, ... and their negated duals.
+    let p_add: i32 = so_pow2_exp(odd - 1);
+    let p_sub: i32 = so_pow2_exp(odd + 1);
+    let p: i32 = 0 - 1;
+    let is_sub: i32 = 0;
+    if (p_add >= 1 && p_add <= 62) {
+        p = p_add;
+        is_sub = 0;
+    } else if (p_sub >= 2 && p_sub <= 62) {
+        p = p_sub;
+        is_sub = 1;
+    }
+    if (p < 1) { return empty; }
+
+    // Determine whether we need R_RCX() for the shift by `p` or `tz`.
+    let need_shl_p: i32 = 0;
+    if (p >= 2) {
+        if (p == 2 && rcx_dead == 0 && tz == 0 && neg_k == 0) {
+            need_shl_p = 0; // 2x add d, d + add/sub d, orig = 3000 mcyc < 3250 mcyc
+        } else {
+            need_shl_p = 1;
+        }
+    }
+    let need_shl_tz: i32 = (tz >= 2) as i32;
+    let need_rcx: i32 = (need_shl_p == 1 || need_shl_tz == 1) as i32;
+    if (need_rcx == 1 && rcx_dead == 0) { return empty; }
+
+    // Pick register holding original input `x` (`orig_reg`).
+    let orig_reg: i32 = 0 - 1;
+    let need_copy_to_orig: i32 = 0;
+    let scratch_dead: i32 = 0 - 1;
+    if (has_base == 1) {
+        orig_reg = base;
+    } else if (s_dead == 1 && (need_rcx == 0 || s != R_RCX())) {
+        orig_reg = s;
+        need_copy_to_orig = 1;
+    } else {
+        scratch_dead = superopt_find_dead_scratch(prog, next_pos, d, s, R_RCX());
+        if (scratch_dead >= 0) {
+            orig_reg = scratch_dead;
+            need_copy_to_orig = 1;
+        }
+    }
+    if (orig_reg < 0) { return empty; }
+
+    // Record dead registers cleanly (up to 2).
+    let d0_used: i32 = 0 - 1;
+    let d1_used: i32 = 0 - 1;
+    if (need_rcx == 1) {
+        d0_used = R_RCX();
+    }
+    if (s_dead == 1 && s != d0_used) {
+        if (d0_used < 0) { d0_used = s; } else { d1_used = s; }
+    }
+    if (scratch_dead >= 0 && scratch_dead != d0_used && scratch_dead != d1_used) {
+        if (d0_used < 0) { d0_used = scratch_dead; }
+        else if (d1_used < 0) { d1_used = scratch_dead; }
+        else { return empty; }
+    }
+    c.dead_reg0 = d0_used;
+    c.dead_reg1 = d1_used;
+
+    // Preserve s == k if s is NOT marked dead.
+    if (s != d0_used && s != d1_used) {
+        if (so_cert_push_out(&c, K_MOV_IMM(), s, 0, k) == 0) { return empty; }
+    }
+
+    // Prepare copy of x in `orig_reg` or copy `base` into `d`.
+    if (has_base == 1) {
+        if (so_cert_push_out(&c, K_MOV_RR(), d, base, 0) == 0) { return empty; }
+    } else if (need_copy_to_orig == 1) {
+        if (so_cert_push_out(&c, K_MOV_RR(), orig_reg, d, 0) == 0) { return empty; }
+    }
+
+    // Compute d = x << p
+    if (need_shl_p == 1) {
+        if (so_cert_push_out(&c, K_MOV_IMM(), R_RCX(), 0, p as i64) == 0) { return empty; }
+        if (so_cert_push_out(&c, K_SHL_CL(), d, 0, 0) == 0) { return empty; }
+    } else {
+        let si: i32 = 0;
+        while (si < p) {
+            if (so_cert_push_out(&c, K_ADD_RR(), d, d, 0) == 0) { return empty; }
+            si = si + 1;
+        }
+    }
+
+    // Combine: d = (x << p) +/- orig_reg
+    if (is_sub == 1) {
+        if (so_cert_push_out(&c, K_SUB_RR(), d, orig_reg, 0) == 0) { return empty; }
+    } else {
+        if (so_cert_push_out(&c, K_ADD_RR(), d, orig_reg, 0) == 0) { return empty; }
+    }
+
+    // Optional trailing shift by tz (for 6, 10, 12, 14, 18, 20, 24, 30, ...)
+    if (tz == 1) {
+        if (so_cert_push_out(&c, K_ADD_RR(), d, d, 0) == 0) { return empty; }
+    } else if (tz >= 2 && tz <= 62) {
+        if (so_cert_push_out(&c, K_MOV_IMM(), R_RCX(), 0, tz as i64) == 0) { return empty; }
+        if (so_cert_push_out(&c, K_SHL_CL(), d, 0, 0) == 0) { return empty; }
+    }
+
+    if (neg_k == 1) {
+        if (so_cert_push_out(&c, K_NEG(), d, 0, 0) == 0) { return empty; }
+    }
+
+    let finished: SuperoptCert = so_finish_derived_cert(c, prog, pos, d);
+    if (finished.cost_after >= finished.cost_before) { return empty; }
+    return finished;
 }
 
 // ── certificate synthesizer ──────────────────────────────────────────────────
@@ -623,7 +1335,7 @@ fn so_finish_cert(cert: SuperoptCert, prog: ArrayList[Instr], pos: i32) Superopt
     return c;
 }
 
-fn superopt_synthesize_at(prog: ArrayList[Instr], pos: i32) SuperoptCert {
+fn superopt_synthesize_at_mode(prog: ArrayList[Instr], pos: i32, freedom_enabled: i32) SuperoptCert {
     let n: i32 = len[Instr](prog);
     let empty: SuperoptCert = so_empty_cert();
     if (pos < 0 || pos >= n) { return empty; }
@@ -632,7 +1344,7 @@ fn superopt_synthesize_at(prog: ArrayList[Instr], pos: i32) SuperoptCert {
     if (a.disp != 0 || a.lbl != NOLBL()) { return empty; }
     if (so_valid_reg(a.dst) == 0 || so_valid_reg(a.src) == 0) { return empty; }
 
-    // ── Single-instruction rules ─────────────────────────────────────────────
+    // ── Single-instruction flag-neutral rule ─────────────────────────────────
     if (a.kind == K_MOV_RR() && a.dst == a.src) {
         let c: SuperoptCert = so_empty_cert();
         c.rule = SO_MOV_SELF();
@@ -641,6 +1353,29 @@ fn superopt_synthesize_at(prog: ArrayList[Instr], pos: i32) SuperoptCert {
         c.out_len = 0;
         c.needs_dead_flags = 0;
         return so_finish_cert(c, prog, pos);
+    }
+
+    // ── Wave 9A 3-instruction window: mov s, k ; mov d, base ; imul d, s ─────
+    if (freedom_enabled == 1 && pos + 2 < n && a.kind == K_MOV_IMM()) {
+        let b: Instr = get[Instr](prog, pos + 1);
+        let c3: Instr = get[Instr](prog, pos + 2);
+        if (b.kind == K_MOV_RR() && c3.kind == K_IMUL_RR() &&
+            b.disp == 0 && b.lbl == NOLBL() && c3.disp == 0 && c3.lbl == NOLBL() &&
+            so_valid_reg(b.dst) == 1 && so_valid_reg(b.src) == 1 &&
+            so_valid_reg(c3.dst) == 1 && so_valid_reg(c3.src) == 1 &&
+            c3.src == a.dst && c3.dst == b.dst &&
+            b.dst != a.dst && b.src != a.dst && b.src != b.dst) {
+            let base_c: SuperoptCert = so_empty_cert();
+            base_c.rule = SO_DERIVED_MOV_CONST_MUL();
+            base_c.in_len = 3;
+            base_c.in0_kind = a.kind;  base_c.in0_dst = a.dst;  base_c.in0_src = a.src;  base_c.in0_imm = a.imm;
+            base_c.in1_kind = b.kind;  base_c.in1_dst = b.dst;  base_c.in1_src = b.src;  base_c.in1_imm = b.imm;
+            base_c.in2_kind = c3.kind; base_c.in2_dst = c3.dst; base_c.in2_src = c3.src; base_c.in2_imm = c3.imm;
+            let der3: SuperoptCert = so_try_derive_const_mul(
+                prog, pos, base_c, a.imm, c3.dst, a.dst, b.src, 1
+            );
+            if (der3.rule != SO_NONE()) { return der3; }
+        }
     }
 
     // Try two-instruction rules first (larger reduction window) when i+1 exists.
@@ -804,6 +1539,7 @@ fn superopt_synthesize_at(prog: ArrayList[Instr], pos: i32) SuperoptCert {
             }
 
             // R20: mov s, k ; imul d, s  (d != s, k in {0, 1, 2, -1})
+            // R21 (Wave 9A): mov s, k ; imul d, s -> constructively derived shift/add/sub
             if (a.kind == K_MOV_IMM() && b.kind == K_IMUL_RR() &&
                 b.src == a.dst && b.dst != a.dst) {
                 if (a.imm == 1) {
@@ -828,6 +1564,13 @@ fn superopt_synthesize_at(prog: ArrayList[Instr], pos: i32) SuperoptCert {
                     c.out0_kind = K_MOV_IMM(); c.out0_dst = a.dst; c.out0_imm = 0 - 1;
                     c.out1_kind = K_NEG(); c.out1_dst = b.dst;
                     return so_finish_cert(c, prog, pos);
+                }
+                if (freedom_enabled == 1) {
+                    c.rule = SO_DERIVED_CONST_MUL();
+                    let der2: SuperoptCert = so_try_derive_const_mul(
+                        prog, pos, c, a.imm, b.dst, a.dst, 0 - 1, 0
+                    );
+                    if (der2.rule != SO_NONE()) { return der2; }
                 }
             }
         }
@@ -873,28 +1616,34 @@ fn superopt_synthesize_at(prog: ArrayList[Instr], pos: i32) SuperoptCert {
     return empty;
 }
 
+fn superopt_synthesize_at(prog: ArrayList[Instr], pos: i32) SuperoptCert {
+    return superopt_synthesize_at_mode(prog, pos, 1);
+}
+
 // ── certified emission & bounded fixpoint driver ─────────────────────────────
 
 fn so_emit_cert(out: *ArrayList[Instr], cert: SuperoptCert) void {
-    if (cert.out_len >= 1) {
-        push[Instr](out, ins6(cert.out0_kind, cert.out0_dst, cert.out0_src,
-                              cert.out0_imm, cert.out0_disp, NOLBL()));
-    }
-    if (cert.out_len == 2) {
-        push[Instr](out, ins6(cert.out1_kind, cert.out1_dst, cert.out1_src,
-                              cert.out1_imm, 0, NOLBL()));
+    let i: i32 = 0;
+    while (i < cert.out_len) {
+        push[Instr](out, ins6(so_cert_out_kind(cert, i), so_cert_out_dst(cert, i),
+                              so_cert_out_src(cert, i), so_cert_out_imm(cert, i),
+                              so_cert_out_disp(cert, i), NOLBL()));
+        i = i + 1;
     }
 }
 
-fn superopt_pass(prog: ArrayList[Instr], changed: *i32) ArrayList[Instr] {
+fn superopt_pass_mode(prog: ArrayList[Instr], freedom_enabled: i32, changed: *i32, derived_count: *i32) ArrayList[Instr] {
     let n: i32 = len[Instr](prog);
-    let out: ArrayList[Instr] = make[Instr](n + 1);
+    let out: ArrayList[Instr] = make[Instr](n + 16);
     let i: i32 = 0;
     while (i < n) {
-        let cert: SuperoptCert = superopt_synthesize_at(prog, i);
+        let cert: SuperoptCert = superopt_synthesize_at_mode(prog, i, freedom_enabled);
         if (cert.rule != SO_NONE() && superopt_verify(prog, i, cert) == 1) {
             so_emit_cert(&out, cert);
             changed.* = 1;
+            if (cert.is_derived == 1) {
+                derived_count.* = derived_count.* + 1;
+            }
             i = i + cert.in_len;
         } else {
             push[Instr](&out, get[Instr](prog, i));
@@ -904,16 +1653,21 @@ fn superopt_pass(prog: ArrayList[Instr], changed: *i32) ArrayList[Instr] {
     return out;
 }
 
+fn superopt_pass(prog: ArrayList[Instr], changed: *i32) ArrayList[Instr] {
+    let dummy: i32 = 0;
+    return superopt_pass_mode(prog, 1, changed, &dummy);
+}
+
 // Apply certified superoptimizer passes to a bounded fixpoint (max 4 passes).
 // Always returns a newly allocated ArrayList[Instr] without freeing `prog`.
-fn superopt_optimize(prog: ArrayList[Instr]) ArrayList[Instr] {
+fn superopt_optimize_freedom(prog: ArrayList[Instr], freedom_enabled: i32, out_derived_count: *i32) ArrayList[Instr] {
     let cur: ArrayList[Instr] = prog;
     let owns_cur: i32 = 0;
     let iter: i32 = 0;
     let going: i32 = 1;
     while (going == 1 && iter < 4) {
         let changed: i32 = 0;
-        let next: ArrayList[Instr] = superopt_pass(cur, &changed);
+        let next: ArrayList[Instr] = superopt_pass_mode(cur, freedom_enabled, &changed, out_derived_count);
         if (owns_cur == 1) { free[Instr](&cur); }
         cur = next;
         owns_cur = 1;
@@ -921,4 +1675,9 @@ fn superopt_optimize(prog: ArrayList[Instr]) ArrayList[Instr] {
         iter = iter + 1;
     }
     return cur;
+}
+
+fn superopt_optimize(prog: ArrayList[Instr]) ArrayList[Instr] {
+    let dummy: i32 = 0;
+    return superopt_optimize_freedom(prog, 1, &dummy);
 }
