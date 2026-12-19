@@ -1,0 +1,536 @@
+// tests/zir_freedom_pass_test.zag — Wave 7A Verification Suite
+//
+// Proves:
+//   1. Lexicographic Performance-First, Efficiency-Second `ZfpCost` ordering.
+//   2. Real `ZModule` optimization reduces execution latency cycles first and
+//      efficiency/op-count/bytes second, emitting auditable `ZfpPassStats` and
+//      per-rewrite proof digests.
+//   3. Exact semantic equivalence between pre-pass and post-pass ZIR evaluation
+//      across 64-bit boundary inputs (0, 1, -1, INT32_MIN/MAX, INT64_MIN/MAX,
+//      alternating bitmasks).
+//   4. Fail-closed refusal (0 unsafe rewrites, 0 unsafe prunes) on trapping
+//      division/remainder, saturating ops, volatile ops, memory ops, and
+//      impure cross-block calls, plus fail-closed rejection on malformed SSA.
+//   5. Sub-millisecond O(1)-per-op pass latency across 100 passes (10,000 ops).
+
+@import("../selfhost/zir_freedom_pass.zag")
+@import("../std/map.zag") as map
+
+fn t_check(ok: i32, label: []u8, fail: *i32) void {
+    if (ok == 1) {
+        _zag_println(_zag_str_concat("  ok  ", label));
+    } else {
+        _zag_eprintln(_zag_str_concat("  XX  ", label));
+        fail.* = fail.* + 1;
+    }
+}
+
+fn t_origin(line: i32) ZOrigin {
+    return ZOrigin{
+        .module = "<test>",
+        .line = line,
+        .byte_start = 0,
+        .byte_end = 1,
+        .stable_id = (line as i64) + 100,
+        .complete = 1,
+        .exact = 1,
+    };
+}
+
+fn t_val(name: []u8, ty: []u8, line: i32) ZVal {
+    return zir_value(name, ty, "ssa", "none", "function", "target-default", t_origin(line));
+}
+
+fn t_const(blk: *ZBlock, name: []u8, ty: []u8, val_text: []u8, line: i32) ZVal {
+    let rv: ZVal = t_val(name, ty, line);
+    let o: ZOp = mk_op("arith.constant");
+    o.origin = t_origin(line);
+    push[ZVal](&o.results, rv);
+    push[ZAttr](&o.attrs, ZAttr{ .key = "value", .val = val_text });
+    push[ZOp](&blk.*.ops, o);
+    return rv;
+}
+
+fn t_un(blk: *ZBlock, op_name: []u8, res_name: []u8, x: ZVal, line: i32) ZVal {
+    let rv: ZVal = t_val(res_name, x.ty, line);
+    let o: ZOp = mk_op(op_name);
+    o.origin = t_origin(line);
+    push[ZVal](&o.results, rv);
+    push[ZVal](&o.operands, x);
+    push[ZOp](&blk.*.ops, o);
+    return rv;
+}
+
+fn t_bin(blk: *ZBlock, op_name: []u8, res_name: []u8, l: ZVal, r: ZVal, line: i32) ZVal {
+    let rv: ZVal = t_val(res_name, l.ty, line);
+    let o: ZOp = mk_op(op_name);
+    o.origin = t_origin(line);
+    push[ZVal](&o.results, rv);
+    push[ZVal](&o.operands, l);
+    push[ZVal](&o.operands, r);
+    push[ZOp](&blk.*.ops, o);
+    return rv;
+}
+
+fn t_ret(blk: *ZBlock, v: ZVal, line: i32) void {
+    let o: ZOp = mk_op("func.return");
+    o.origin = t_origin(line);
+    push[ZVal](&o.operands, v);
+    push[ZOp](&blk.*.ops, o);
+}
+
+fn t_wrap_module(f: ZFunc) ZModule {
+    let m: ZModule = ZModule{
+        .funcs = make[ZFunc](1),
+        .schema_version = "zag-ir-v1",
+        .transform_version = "zag-transform-v1",
+        .coverage_complete = 1,
+        .coverage_errors = 0,
+        .origin_complete = 1,
+        .origin_exact = 1,
+    };
+    push[ZFunc](&m.funcs, f);
+    return m;
+}
+
+fn t_count_op(blk: ZBlock, name: []u8) i32 {
+    let c: i32 = 0;
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        if (@strEq(blk.ops.data[i].name, name)) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+// ── Direct ZIR Block Interpreter (for Semantic Equivalence Verification) ─────
+
+fn eval_zir_func_i64(f: ZFunc, x_in: i64, y_in: i64) i64 {
+    let env: map.StringMap[i64] = map.make[i64](64);
+    if (f.params.len >= 1) { map.put[i64](&env, f.params.data[0].name, x_in); }
+    if (f.params.len >= 2) { map.put[i64](&env, f.params.data[1].name, y_in); }
+
+    let ret_val: i64 = 0;
+    let i: i32 = 0;
+    while (i < f.body.ops.len) {
+        let op: ZOp = f.body.ops.data[i];
+        if (@strEq(op.name, "arith.constant")) {
+            let lit: ZfpIntLit = zfp_parse_i64(attr_val(op, "value"));
+            map.put[i64](&env, op.results.data[0].name, lit.value);
+        } else if (@strEq(op.name, "arith.noti")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let ty: []u8 = op.results.data[0].ty;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty((0 - 1) ^ a, ty));
+        } else if (@strEq(op.name, "arith.negi")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let ty: []u8 = op.results.data[0].ty;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty(0 - a, ty));
+        } else if (@strEq(op.name, "arith.addi")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let b: i64 = map.get[i64](env, op.operands.data[1].name) orelse 0;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty(a + b, op.results.data[0].ty));
+        } else if (@strEq(op.name, "arith.subi")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let b: i64 = map.get[i64](env, op.operands.data[1].name) orelse 0;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty(a - b, op.results.data[0].ty));
+        } else if (@strEq(op.name, "arith.muli")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let b: i64 = map.get[i64](env, op.operands.data[1].name) orelse 0;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty(a * b, op.results.data[0].ty));
+        } else if (@strEq(op.name, "arith.andi")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let b: i64 = map.get[i64](env, op.operands.data[1].name) orelse 0;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty(a & b, op.results.data[0].ty));
+        } else if (@strEq(op.name, "arith.ori")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let b: i64 = map.get[i64](env, op.operands.data[1].name) orelse 0;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty(a | b, op.results.data[0].ty));
+        } else if (@strEq(op.name, "arith.xori")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let b: i64 = map.get[i64](env, op.operands.data[1].name) orelse 0;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty(a ^ b, op.results.data[0].ty));
+        } else if (@strEq(op.name, "arith.shli")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let b: i64 = map.get[i64](env, op.operands.data[1].name) orelse 0;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty(a << b, op.results.data[0].ty));
+        } else if (@strEq(op.name, "arith.shrsi")) {
+            let a: i64 = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            let b: i64 = map.get[i64](env, op.operands.data[1].name) orelse 0;
+            map.put[i64](&env, op.results.data[0].name, zfp_wrap_for_ty(a >> b, op.results.data[0].ty));
+        } else if (@strEq(op.name, "func.return")) {
+            if (op.operands.len > 0) {
+                ret_val = map.get[i64](env, op.operands.data[0].name) orelse 0;
+            }
+        }
+        i = i + 1;
+    }
+
+    map.free[i64](&env);
+    return ret_val;
+}
+
+// ── Test Fixture Builders ────────────────────────────────────────────────────
+
+fn build_pure_i64_workload() ZModule {
+    let params: ArrayList[ZVal] = make[ZVal](2);
+    let px: ZVal = t_val("%x", "i64", 1);
+    let py: ZVal = t_val("%y", "i64", 1);
+    push[ZVal](&params, px);
+    push[ZVal](&params, py);
+
+    let blk: ZBlock = one_block();
+    let c0: ZVal = t_const(&blk, "%c0", "i64", "0", 2);
+    let c1: ZVal = t_const(&blk, "%c1", "i64", "1", 3);
+    let cm1: ZVal = t_const(&blk, "%cm1", "i64", "-1", 4);
+    let c8: ZVal = t_const(&blk, "%c8", "i64", "8", 5);
+    let c10: ZVal = t_const(&blk, "%c10", "i64", "10", 6);
+    let c32: ZVal = t_const(&blk, "%c32", "i64", "32", 7);
+
+    // Identities: x + 0 -> x, (x ^ 0) -> x, (x & -1) -> x, (x * 1) -> x
+    let id1: ZVal = t_bin(&blk, "arith.addi", "%id1", px, c0, 8);
+    let id2: ZVal = t_bin(&blk, "arith.xori", "%id2", id1, c0, 9);
+    let id3: ZVal = t_bin(&blk, "arith.andi", "%id3", id2, cm1, 10);
+    let id4: ZVal = t_bin(&blk, "arith.muli", "%id4", id3, c1, 11);
+
+    // Double negation: subi(0, subi(0, id4)) -> x, and ~~y -> y
+    let neg1: ZVal = t_bin(&blk, "arith.subi", "%neg1", c0, id4, 12);
+    let neg2: ZVal = t_bin(&blk, "arith.subi", "%neg2", c0, neg1, 13);
+    let not1: ZVal = t_un(&blk, "arith.noti", "%not1", py, 14);
+    let not2: ZVal = t_un(&blk, "arith.noti", "%not2", not1, 15);
+
+    // Bitwise absorption: (x & y) | (x & ~y) -> x
+    let ny: ZVal = t_bin(&blk, "arith.xori", "%ny", not2, cm1, 16);
+    let and1: ZVal = t_bin(&blk, "arith.andi", "%and1", neg2, not2, 17);
+    let and2: ZVal = t_bin(&blk, "arith.andi", "%and2", neg2, ny, 18);
+    let abs1: ZVal = t_bin(&blk, "arith.ori", "%abs1", and1, and2, 19);
+
+    // Strength reduction: abs1 * 8 -> x << 3
+    let mul8: ZVal = t_bin(&blk, "arith.muli", "%mul8", abs1, c8, 20);
+
+    // Self-cancellation: (y - y) -> 0 and (x ^ x) -> 0
+    let zsub: ZVal = t_bin(&blk, "arith.subi", "%zsub", py, py, 21);
+    let zxor: ZVal = t_bin(&blk, "arith.xori", "%zxor", px, px, 22);
+    let zsum: ZVal = t_bin(&blk, "arith.addi", "%zsum", zsub, zxor, 23);
+
+    // Constant fold: 10 + 32 -> 42
+    let c42: ZVal = t_bin(&blk, "arith.addi", "%c42", c10, c32, 24);
+
+    // Combine: (x << 3) + 0 + 42
+    let s1: ZVal = t_bin(&blk, "arith.addi", "%s1", mul8, zsum, 25);
+    let s2: ZVal = t_bin(&blk, "arith.addi", "%s2", s1, c42, 26);
+
+    // Dead pure op that must be pruned
+    let _dead: ZVal = t_bin(&blk, "arith.muli", "%dead", px, py, 27);
+
+    t_ret(&blk, s2, 28);
+
+    let f: ZFunc = ZFunc{
+        .name = "kernel_i64",
+        .params = params,
+        .ret = "i64",
+        .body = blk,
+        .effects = 0,
+        .origin = t_origin(1),
+        .coverage_complete = 1,
+        .coverage_errors = 0,
+    };
+    return t_wrap_module(f);
+}
+
+fn build_i32_wrap_module() ZModule {
+    let params: ArrayList[ZVal] = make[ZVal](0);
+    let blk: ZBlock = one_block();
+    let max32: ZVal = t_const(&blk, "%m32", "i32", "2147483647", 2);
+    let one32: ZVal = t_const(&blk, "%o32", "i32", "1", 3);
+    let sum32: ZVal = t_bin(&blk, "arith.addi", "%s32", max32, one32, 4);
+    t_ret(&blk, sum32, 5);
+    let f: ZFunc = ZFunc{
+        .name = "wrap_i32",
+        .params = params,
+        .ret = "i32",
+        .body = blk,
+        .effects = 0,
+        .origin = t_origin(1),
+        .coverage_complete = 1,
+        .coverage_errors = 0,
+    };
+    return t_wrap_module(f);
+}
+
+fn build_unsafe_refusal_module() ZModule {
+    let params: ArrayList[ZVal] = make[ZVal](2);
+    let px: ZVal = t_val("%x", "i64", 1);
+    let py: ZVal = t_val("%y", "i64", 1);
+    push[ZVal](&params, px);
+    push[ZVal](&params, py);
+
+    let blk: ZBlock = one_block();
+    let c0: ZVal = t_const(&blk, "%c0", "i64", "0", 2);
+    let c1: ZVal = t_const(&blk, "%c1", "i64", "1", 3);
+
+    // 1. Trapping signed division & remainder
+    let d1: ZVal = t_bin(&blk, "arith.divsi", "%d1", px, c1, 4);
+    let r1: ZVal = t_bin(&blk, "arith.remsi", "%r1", d1, c1, 5);
+
+    // 2. Saturating op
+    let sat1: ZVal = t_bin(&blk, "arith.addi_sat", "%sat1", r1, c0, 6);
+
+    // 3. Volatile-attributed add
+    let vol_op: ZOp = mk_op("arith.addi");
+    vol_op.origin = t_origin(7);
+    let vol_v: ZVal = t_val("%vol1", "i64", 7);
+    push[ZVal](&vol_op.results, vol_v);
+    push[ZVal](&vol_op.operands, sat1);
+    push[ZVal](&vol_op.operands, c0);
+    push[ZAttr](&vol_op.attrs, ZAttr{ .key = "volatile", .val = "1" });
+    push[ZOp](&blk.ops, vol_op);
+
+    // 4. Effectful op (effects = 1)
+    let eff_op: ZOp = mk_op("arith.addi");
+    eff_op.origin = t_origin(8);
+    eff_op.effects = 1;
+    let eff_v: ZVal = t_val("%eff1", "i64", 8);
+    push[ZVal](&eff_op.results, eff_v);
+    push[ZVal](&eff_op.operands, vol_v);
+    push[ZVal](&eff_op.operands, c0);
+    push[ZOp](&blk.ops, eff_op);
+
+    // 5. Memory-reading op (reads != "none")
+    let mem_op: ZOp = mk_op("memref.load");
+    mem_op.origin = t_origin(9);
+    mem_op.reads = "heap";
+    let mem_v: ZVal = t_val("%mem1", "i64", 9);
+    push[ZVal](&mem_op.results, mem_v);
+    push[ZVal](&mem_op.operands, eff_v);
+    push[ZOp](&blk.ops, mem_op);
+
+    // 6. Impure cross-block function call
+    let call_op: ZOp = mk_op("func.call");
+    call_op.origin = t_origin(10);
+    call_op.effects = 2;
+    let call_v: ZVal = t_val("%call1", "i64", 10);
+    push[ZVal](&call_op.results, call_v);
+    push[ZVal](&call_op.operands, mem_v);
+    push[ZVal](&call_op.operands, py);
+    push[ZAttr](&call_op.attrs, ZAttr{ .key = "callee", .val = "io_sink" });
+    push[ZOp](&blk.ops, call_op);
+
+    t_ret(&blk, call_v, 11);
+
+    let f: ZFunc = ZFunc{
+        .name = "unsafe_kernel",
+        .params = params,
+        .ret = "i64",
+        .body = blk,
+        .effects = 3,
+        .origin = t_origin(1),
+        .coverage_complete = 1,
+        .coverage_errors = 0,
+    };
+    return t_wrap_module(f);
+}
+
+fn build_latency_bench_module(chain_len: i32) ZModule {
+    let params: ArrayList[ZVal] = make[ZVal](1);
+    let px: ZVal = t_val("%x", "i64", 1);
+    push[ZVal](&params, px);
+
+    let blk: ZBlock = one_block();
+    let c0: ZVal = t_const(&blk, "%c0", "i64", "0", 2);
+    let c8: ZVal = t_const(&blk, "%c8", "i64", "8", 3);
+    let cur: ZVal = px;
+    let i: i32 = 0;
+    while (i < chain_len) {
+        let nm: []u8 = _zag_str_concat("%t", _zag_i64_to_str(i as i64));
+        if ((i % 2) == 0) {
+            cur = t_bin(&blk, "arith.addi", nm, cur, c0, i + 4);
+        } else {
+            cur = t_bin(&blk, "arith.muli", nm, cur, c8, i + 4);
+        }
+        i = i + 1;
+    }
+    t_ret(&blk, cur, chain_len + 5);
+
+    let f: ZFunc = ZFunc{
+        .name = "bench_chain",
+        .params = params,
+        .ret = "i64",
+        .body = blk,
+        .effects = 0,
+        .origin = t_origin(1),
+        .coverage_complete = 1,
+        .coverage_errors = 0,
+    };
+    return t_wrap_module(f);
+}
+
+fn main() i32 {
+    let fail: i32 = 0;
+
+    // 1. Lexicographic Performance-First, Efficiency-Second cost model
+    let fast_heavy: ZfpCost = zfp_cost_make(1, 20);
+    let slow_light: ZfpCost = zfp_cost_make(3, 1);
+    let tie_efficient: ZfpCost = zfp_cost_make(2, 3);
+    let tie_bloated: ZfpCost = zfp_cost_make(2, 5);
+    t_check(
+        (zfp_cost_better(fast_heavy, slow_light) == 1 &&
+         zfp_cost_better(slow_light, fast_heavy) == 0) as i32,
+        "ZfpCost prioritizes latency_cycles (performance) strictly before efficiency",
+        &fail
+    );
+    t_check(
+        (zfp_cost_better(tie_efficient, tie_bloated) == 1 &&
+         zfp_cost_better(tie_bloated, tie_efficient) == 0 &&
+         zfp_cost_better(tie_efficient, tie_efficient) == 0) as i32,
+        "ZfpCost breaks latency ties by efficiency_score",
+        &fail
+    );
+
+    // 2. Real ZModule optimization + audit proof verification
+    let raw: ZModule = build_pure_i64_workload();
+    let res: ZfpPassResult = zfp_optimize_module(raw);
+    let opt_blk: ZBlock = res.module.funcs.data[0].body;
+    t_check(
+        (res.stats.verified_ok == 1 &&
+         verify_module(res.module) == 0 &&
+         zir_module_ssa_unique_all(res.module) == 1) as i32,
+        "optimized ZModule passes SSA def-before-use and uniqueness verifiers",
+        &fail
+    );
+    t_check(
+        (res.stats.cycles_saved > 0 &&
+         res.stats.cycles_after < res.stats.cycles_before &&
+         res.stats.efficiency_after < res.stats.efficiency_before &&
+         res.stats.bytes_saved > 0) as i32,
+        "Performance-First pass reduces latency cycles first and efficiency/bytes second",
+        &fail
+    );
+    t_check(
+        (res.stats.ops_after < res.stats.ops_before &&
+         res.stats.rewrites_applied >= 10 &&
+         res.stats.dead_ops_pruned >= 5 &&
+         t_count_op(opt_blk, "arith.muli") == 0 &&
+         t_count_op(opt_blk, "arith.shli") == 1) as i32,
+        "all O(1) algebraic, absorption, double-neg, strength-reduction, and DCE laws fire",
+        &fail
+    );
+    t_check(
+        (res.stats.proof_digest != 0 &&
+         res.proofs.len == res.stats.rewrites_applied) as i32,
+        "every rewrite emits a verifiable ZfpRewriteProof rolled into proof_digest",
+        &fail
+    );
+
+    // Re-running on identical input produces identical deterministic proof_digest
+    let res2: ZfpPassResult = zfp_optimize_module(raw);
+    t_check(
+        (res2.stats.verified_ok == 1 &&
+         res2.stats.proof_digest == res.stats.proof_digest) as i32,
+        "proof_digest is deterministic across runs",
+        &fail
+    );
+
+    // 3. Exact 64-bit boundary semantic equivalence
+    let inputs: ArrayList[i64] = make[i64](14);
+    let i64_min: i64 = (0 - 9223372036854775807) - 1;
+    let i64_max: i64 = 9223372036854775807;
+    push[i64](&inputs, 0);
+    push[i64](&inputs, 1);
+    push[i64](&inputs, 0 - 1);
+    push[i64](&inputs, 2);
+    push[i64](&inputs, 0 - 2);
+    push[i64](&inputs, 7);
+    push[i64](&inputs, 0 - 7);
+    push[i64](&inputs, 42);
+    push[i64](&inputs, 2147483647);
+    push[i64](&inputs, 0 - 2147483648);
+    push[i64](&inputs, i64_max);
+    push[i64](&inputs, i64_min);
+    push[i64](&inputs, 6148914691236517205);
+    push[i64](&inputs, 0 - 6148914691236517206);
+
+    let eq_ok: i32 = 1;
+    let xi: i32 = 0;
+    while (xi < inputs.len) {
+        let yi: i32 = 0;
+        while (yi < inputs.len) {
+            let vx: i64 = inputs.data[xi];
+            let vy: i64 = inputs.data[yi];
+            let before_v: i64 = eval_zir_func_i64(raw.funcs.data[0], vx, vy);
+            let after_v: i64 = eval_zir_func_i64(res.module.funcs.data[0], vx, vy);
+            if (before_v != after_v) { eq_ok = 0; }
+            yi = yi + 1;
+        }
+        xi = xi + 1;
+    }
+    free[i64](&inputs);
+    t_check(eq_ok, "semantic equivalence holds across all 196 boundary 64-bit input pairs", &fail);
+
+    // 3b. Two's-complement i32 wrapping constant fold check
+    let wrap_raw: ZModule = build_i32_wrap_module();
+    let wrap_res: ZfpPassResult = zfp_optimize_module(wrap_raw);
+    let wrap_before: i64 = eval_zir_func_i64(wrap_raw.funcs.data[0], 0, 0);
+    let wrap_after: i64 = eval_zir_func_i64(wrap_res.module.funcs.data[0], 0, 0);
+    t_check(
+        (wrap_res.stats.verified_ok == 1 &&
+         wrap_res.stats.rewrites_applied == 1 &&
+         wrap_before == (0 - 2147483648) &&
+         wrap_after == wrap_before) as i32,
+        "i32 two's-complement wraparound constant fold preserves exact semantics",
+        &fail
+    );
+
+    // 4. Fail-closed refusal on trapping, saturating, volatile, memory, and impure ops
+    let unsafe_raw: ZModule = build_unsafe_refusal_module();
+    let unsafe_res: ZfpPassResult = zfp_optimize_module(unsafe_raw);
+    t_check(
+        (unsafe_res.stats.verified_ok == 1 &&
+         unsafe_res.stats.rewrites_applied == 0 &&
+         unsafe_res.stats.dead_ops_pruned == 0 &&
+         unsafe_res.stats.unsafe_ops_skipped >= 7 &&
+         zir_module_equal(unsafe_res.module, unsafe_raw) == 1) as i32,
+        "fail-closed refusal: 0 unsafe rewrites on trapping/saturating/volatile/impure ops",
+        &fail
+    );
+
+    // 4b. Fail-closed refusal on malformed SSA input
+    let bad_mod: ZModule = zir_clone_module(raw);
+    bad_mod.funcs.data[0].body.ops.data[6].operands.data[0].name = "%forged_undef";
+    let bad_res: ZfpPassResult = zfp_optimize_module(bad_mod);
+    t_check(
+        (bad_res.stats.verified_ok == 0 &&
+         bad_res.stats.rewrites_applied == 0 &&
+         bad_res.stats.cycles_saved == 0) as i32,
+        "fail-closed refusal on malformed SSA module",
+        &fail
+    );
+
+    // 5. Sub-millisecond O(1)-per-op pass latency (100 passes x 100 ops = 10,000 ops)
+    let bench_mod: ZModule = build_latency_bench_module(100);
+    let t0: i64 = _zag_clock_monotonic_ms();
+    let it: i32 = 0;
+    let total_rewrites: i32 = 0;
+    while (it < 100) {
+        let br: ZfpPassResult = zfp_optimize_module(bench_mod);
+        total_rewrites = total_rewrites + br.stats.rewrites_applied;
+        free[ZfpRewriteProof](&br.proofs);
+        it = it + 1;
+    }
+    let elapsed_ms: i64 = _zag_clock_monotonic_ms() - t0;
+    _zag_println(_zag_str_concat(
+        "  info  100 passes (10,000 ops) elapsed_ms=",
+        _zag_i64_to_str(elapsed_ms)
+    ));
+    t_check(
+        (total_rewrites == 10000 && elapsed_ms < 100) as i32,
+        "sub-millisecond O(1)-per-op pass latency (< 1ms per 100-op module)",
+        &fail
+    );
+
+    if (fail == 0) {
+        _zag_println("v2-zir-freedom-pass pass=11 fail=0");
+        return 0;
+    }
+    _zag_eprintln(_zag_str_concat("v2-zir-freedom-pass FAIL count=", _zag_i64_to_str(fail as i64)));
+    return 1;
+}

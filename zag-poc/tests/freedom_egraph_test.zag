@@ -1,0 +1,362 @@
+// tests/freedom_egraph_test.zag — Executable test suite for Wave 5A
+// Unified Freedom-Space Representation, E-Graph Core & Independent Proof Verifier.
+//
+// Exercises:
+//   1. Multi-step equality saturation (algebraic & bitwise simplification + dead branch)
+//   2. First-class caller Observability Quotient (4-gate majority -> 0-gate x, and revocation)
+//   3. Hard Constraint Lattice safety (Saturating arithmetic blocks non-sound rewrites; IO/Panic blocks unsafe elimination)
+//   4. Multi-target hardware cost extraction (H_X86_SCALAR, H_X86_SIMD, H_ARM64_NEON, H_SIZE_OPT) from ONE saturated E-Graph
+//   5. Independent Proof-Certificate Verifier passing valid certificates and rejecting 6 distinct forged certificate mutations
+
+@import("../selfhost/freedom_egraph.zag")
+
+fn fet_check(ok: i32, label: []u8, pass: *i32, fail: *i32) void {
+    if (ok == 1) {
+        _zag_print("  ok  ");
+        _zag_println(label);
+        pass.* = pass.* + 1;
+    } else {
+        _zag_print("  XX  ");
+        _zag_println(label);
+        fail.* = fail.* + 1;
+    }
+}
+
+// Test 1: Multi-step equality saturation (algebraic, bitwise absorption/cancellation, dead branch)
+fn test_equality_saturation(pass: *i32, fail: *i32) void {
+    let pol: ConstraintPolicy = fe_default_policy(NUM_WRAPPING(), EFF_ALLOC() | EFF_LOCK() | EFF_IO());
+    let g: FreedomEGraph = fe_init(pol);
+
+    let x: i32 = fe_add_var(&g, 0, EFF_PURE());
+    let y: i32 = fe_add_var(&g, 1, EFF_PURE());
+    let c0: i32 = fe_add_const(&g, 0);
+    let c1: i32 = fe_add_const(&g, 1);
+
+    // Multi-step algebraic simplification: ((x + y) - y) * 1 + (x ^ x) -> x
+    let xy: i32 = fe_add_bin(&g, OP_ADD(), x, y, EFF_PURE());
+    let cancel: i32 = fe_add_bin(&g, OP_SUB(), xy, y, EFF_PURE());
+    let mul1: i32 = fe_add_bin(&g, OP_MUL(), cancel, c1, EFF_PURE());
+    let xself: i32 = fe_add_bin(&g, OP_XOR(), x, x, EFF_PURE());
+    let expr: i32 = fe_add_bin(&g, OP_ADD(), mul1, xself, EFF_PURE());
+
+    // Bitwise absorption: x & (x | y) -> x
+    let xory: i32 = fe_add_bin(&g, OP_OR(), x, y, EFF_PURE());
+    let absorb: i32 = fe_add_bin(&g, OP_AND(), x, xory, EFF_PURE());
+
+    // Dead branch elimination: select(1, x, y) -> x and select(0, x, y) -> y
+    let sel_t: i32 = fe_add_tri(&g, OP_SELECT(), c1, x, y, EFF_PURE());
+    let sel_f: i32 = fe_add_tri(&g, OP_SELECT(), c0, x, y, EFF_PURE());
+
+    let _merges: i32 = fe_saturate(&g);
+
+    fet_check((fe_find(&g, expr) == fe_find(&g, x)) as i32,
+        "saturation collapses ((x + y) - y) * 1 + (x ^ x) -> x", pass, fail);
+    fet_check((fe_find(&g, absorb) == fe_find(&g, x)) as i32,
+        "saturation discovers bitwise absorption x & (x | y) -> x", pass, fail);
+    fet_check((fe_find(&g, sel_t) == fe_find(&g, x) && fe_find(&g, sel_f) == fe_find(&g, y)) as i32,
+        "saturation eliminates pure dead select branches", pass, fail);
+    fet_check(fe_verify_certificate(&g, &g.cert),
+        "independent verifier accepts full saturation proof certificate", pass, fail);
+
+    fe_free(&g);
+}
+
+// Test 2: Caller Observability Quotient — 4-gate majority -> 0 gates, and revocation
+fn test_observability_quotient(pass: *i32, fail: *i32) void {
+    let pol: ConstraintPolicy = fe_default_policy(NUM_BITWISE(), EFF_ALLOC() | EFF_LOCK() | EFF_IO());
+    let g: FreedomEGraph = fe_init(pol);
+
+    // Build 4-gate 3-input majority: maj(x, y, z) = (x & y) | (z & (x | y)), truth = 232
+    let x: i32 = fe_add_var(&g, 0, EFF_PURE());
+    let y: i32 = fe_add_var(&g, 1, EFF_PURE());
+    let z: i32 = fe_add_var(&g, 2, EFF_PURE());
+    let x_and_y: i32 = fe_add_bin(&g, OP_AND(), x, y, EFF_PURE());
+    let x_or_y: i32 = fe_add_bin(&g, OP_OR(), x, y, EFF_PURE());
+    let z_and_xy: i32 = fe_add_bin(&g, OP_AND(), z, x_or_y, EFF_PURE());
+    let maj: i32 = fe_add_bin(&g, OP_OR(), x_and_y, z_and_xy, EFF_PURE());
+
+    let hw_scalar: HardwareCostModel = fe_hw_model(H_X86_SCALAR());
+    let before: ExtractResult = fe_extract_best(&g, maj, hw_scalar);
+    fet_check((before.feasible == 1 && before.best_cost == 4 && g.class_truth.data[fe_find(&g, maj)] == 232) as i32,
+        "unrestricted majority has truth=232 and 4-gate scalar cost", pass, fail);
+
+    // Caller observes (x == y) & maj(x, y, z): R=255, A=0, B=153 -> M=153
+    let visible: i32 = 255 ^ (170 ^ 204);
+    let m_agree: i32 = fe_obs_mask(255, 0, visible);
+    let collapsed: i32 = fe_apply_observability(&g, maj, x, 255, 0, visible);
+    let after: ExtractResult = fe_extract_best(&g, maj, hw_scalar);
+
+    fet_check((m_agree == 153 && collapsed == 1 && fe_find(&g, maj) == fe_find(&g, x)) as i32,
+        "observability quotient (M=153) merges 4-gate majority with x", pass, fail);
+    fet_check((after.feasible == 1 && after.best_op == OP_VAR() && after.best_cost == 0) as i32,
+        "collapsed majority extracts to 0-gate variable x", pass, fail);
+    fet_check(fe_verify_certificate(&g, &g.cert),
+        "independent verifier accepts observability-quotient proof certificate", pass, fail);
+
+    fe_free(&g);
+
+    // Revocation: second unrestricted caller (M2 = 255) makes combined mask = 255
+    let g2: FreedomEGraph = fe_init(pol);
+    let x2: i32 = fe_add_var(&g2, 0, EFF_PURE());
+    let y2: i32 = fe_add_var(&g2, 1, EFF_PURE());
+    let z2: i32 = fe_add_var(&g2, 2, EFF_PURE());
+    let xy2: i32 = fe_add_bin(&g2, OP_AND(), x2, y2, EFF_PURE());
+    let xoy2: i32 = fe_add_bin(&g2, OP_OR(), x2, y2, EFF_PURE());
+    let zxy2: i32 = fe_add_bin(&g2, OP_AND(), z2, xoy2, EFF_PURE());
+    let maj2: i32 = fe_add_bin(&g2, OP_OR(), xy2, zxy2, EFF_PURE());
+
+    let combined_b: i32 = visible | 255;
+    let revoked: i32 = fe_apply_observability(&g2, maj2, x2, 255, 0, combined_b);
+    let after_revoke: ExtractResult = fe_extract_best(&g2, maj2, hw_scalar);
+    fet_check((revoked == 0 && fe_find(&g2, maj2) != fe_find(&g2, x2) && after_revoke.best_cost == 4) as i32,
+        "unrestricted second caller (M=255) revokes majority collapse", pass, fail);
+
+    fe_free(&g2);
+}
+
+// Test 3: Hard Constraint Lattice — Saturating numeric domain & IO/Panic effect guards
+fn test_constraint_safety(pass: *i32, fail: *i32) void {
+    // 3a. Saturating arithmetic blocks (x + y) - x -> y and x * 2 -> x << 1
+    let sat_pol: ConstraintPolicy = fe_default_policy(NUM_SATURATING(), EFF_ALLOC() | EFF_LOCK() | EFF_IO());
+    let gs: FreedomEGraph = fe_init(sat_pol);
+
+    let x: i32 = fe_add_var(&gs, 0, EFF_PURE());
+    let y: i32 = fe_add_var(&gs, 1, EFF_PURE());
+    let c0: i32 = fe_add_const(&gs, 0);
+    let c2: i32 = fe_add_const(&gs, 2);
+
+    let sum: i32 = fe_add_bin(&gs, OP_ADD(), x, y, EFF_PURE());
+    let roll: i32 = fe_add_bin(&gs, OP_SUB(), sum, x, EFF_PURE());
+    let dbl: i32 = fe_add_bin(&gs, OP_MUL(), x, c2, EFF_PURE());
+    let add0: i32 = fe_add_bin(&gs, OP_ADD(), x, c0, EFF_PURE());
+
+    let _m1: i32 = fe_saturate(&gs);
+
+    fet_check((fe_find(&gs, roll) != fe_find(&gs, y)) as i32,
+        "saturating domain refuses unsound (x + y) - x -> y cancellation", pass, fail);
+    let shl_probe: i32 = fe_add_bin(&gs, OP_SHL(), x, fe_add_const(&gs, 1), EFF_PURE());
+    fet_check((fe_find(&gs, dbl) != fe_find(&gs, shl_probe)) as i32,
+        "saturating domain refuses unsound x * 2 -> x << 1 shift reduction", pass, fail);
+    fet_check((fe_find(&gs, add0) == fe_find(&gs, x)) as i32,
+        "saturating domain still permits sound x + 0 -> x identity", pass, fail);
+    fet_check(fe_verify_certificate(&gs, &gs.cert),
+        "independent verifier accepts saturating-domain certificate", pass, fail);
+
+    fe_free(&gs);
+
+    // 3b. IO and Panic effects block speculative elimination & dead-branch dropping
+    let wrap_pol: ConstraintPolicy = fe_default_policy(NUM_WRAPPING(), EFF_NONE_FORBID());
+    let ge: FreedomEGraph = fe_init(wrap_pol);
+
+    let io_x: i32 = fe_add_var(&ge, 0, EFF_IO());
+    let panic_y: i32 = fe_add_var(&ge, 1, EFF_PANIC());
+    let pure_z: i32 = fe_add_var(&ge, 2, EFF_PURE());
+    let z0: i32 = fe_add_const(&ge, 0);
+    let o1: i32 = fe_add_const(&ge, 1);
+
+    let io_mul0: i32 = fe_add_bin(&ge, OP_MUL(), io_x, z0, EFF_PURE());
+    let panic_sel: i32 = fe_add_tri(&ge, OP_SELECT(), o1, pure_z, panic_y, EFF_PURE());
+
+    let _m2: i32 = fe_saturate(&ge);
+
+    fet_check((fe_find(&ge, io_mul0) != fe_find(&ge, z0)) as i32,
+        "IO effect blocks speculative io_x * 0 -> 0 elimination", pass, fail);
+    fet_check((fe_find(&ge, panic_sel) != fe_find(&ge, pure_z)) as i32,
+        "Panic effect on else-branch blocks select(1, z, panic_y) -> z", pass, fail);
+
+    fe_free(&ge);
+}
+
+fn EFF_NONE_FORBID() i32 { return 0; }
+
+// Test 4: Multi-target hardware cost extraction from ONE unified saturated E-Graph
+fn test_multi_hardware_extraction(pass: *i32, fail: *i32) void {
+    let pol: ConstraintPolicy = fe_default_policy(NUM_WRAPPING(), EFF_ALLOC() | EFF_LOCK() | EFF_IO());
+    let g: FreedomEGraph = fe_init(pol);
+
+    let a: i32 = fe_add_var(&g, 0, EFF_PURE());
+    let b: i32 = fe_add_var(&g, 1, EFF_PURE());
+    let c: i32 = fe_add_var(&g, 2, EFF_PURE());
+    let c2: i32 = fe_add_const(&g, 2);
+
+    // Kernel A: (a * b) + c -> saturates to { ADD(MUL(a,b), c), FMA(a,b,c) }
+    let ab: i32 = fe_add_bin(&g, OP_MUL(), a, b, EFF_PURE());
+    let mac: i32 = fe_add_bin(&g, OP_ADD(), ab, c, EFF_PURE());
+
+    // Kernel B: a * 2 -> saturates to { MUL(a, 2), SHL(a, 1), ADD(a, a) }
+    let dbl: i32 = fe_add_bin(&g, OP_MUL(), a, c2, EFF_PURE());
+
+    // Kernel C: 4-gate majority -> saturates with TERNLOG_MAJ(a, b, c)
+    let ab_and: i32 = fe_add_bin(&g, OP_AND(), a, b, EFF_PURE());
+    let ab_or: i32 = fe_add_bin(&g, OP_OR(), a, b, EFF_PURE());
+    let cab: i32 = fe_add_bin(&g, OP_AND(), c, ab_or, EFF_PURE());
+    let maj: i32 = fe_add_bin(&g, OP_OR(), ab_and, cab, EFF_PURE());
+
+    let _m: i32 = fe_saturate(&g);
+
+    let hw_x86_s: HardwareCostModel = fe_hw_model(H_X86_SCALAR());
+    let hw_x86_v: HardwareCostModel = fe_hw_model(H_X86_SIMD());
+    let hw_arm64: HardwareCostModel = fe_hw_model(H_ARM64_NEON());
+    let hw_size: HardwareCostModel = fe_hw_model(H_SIZE_OPT());
+
+    // Extract MAC across targets from the EXACT same E-Graph
+    let mac_x86_s: ExtractResult = fe_extract_best(&g, mac, hw_x86_s);
+    let mac_x86_v: ExtractResult = fe_extract_best(&g, mac, hw_x86_v);
+    let mac_arm64: ExtractResult = fe_extract_best(&g, mac, hw_arm64);
+    let mac_size: ExtractResult = fe_extract_best(&g, mac, hw_size);
+
+    fet_check((mac_x86_s.best_op == OP_ADD() && mac_x86_v.best_op == OP_FMA() && mac_arm64.best_op == OP_FMA() && mac_size.best_op == OP_FMA()) as i32,
+        "MAC extracts unfused ADD on H_X86_SCALAR vs FMA on H_X86_SIMD/H_ARM64_NEON/H_SIZE_OPT", pass, fail);
+
+    // Extract a * 2 across targets: H_X86_SCALAR picks SHL(a,1) (cost 2), H_ARM64_NEON picks ADD(a,a) (cost 1), H_SIZE_OPT picks ADD(a,a) (2B)
+    let dbl_x86_s: ExtractResult = fe_extract_best(&g, dbl, hw_x86_s);
+    let dbl_arm64: ExtractResult = fe_extract_best(&g, dbl, hw_arm64);
+    let dbl_size: ExtractResult = fe_extract_best(&g, dbl, hw_size);
+
+    fet_check((dbl_x86_s.best_op == OP_SHL() && dbl_arm64.best_op == OP_ADD() && dbl_size.best_op == OP_ADD()) as i32,
+        "a*2 extracts SHL on H_X86_SCALAR vs ADD(a,a) on H_ARM64_NEON and H_SIZE_OPT", pass, fail);
+
+    // Extract Majority across targets: H_X86_SIMD picks TERNLOG_MAJ (cost 2) vs H_X86_SCALAR picks OR/AND gates (cost 4)
+    let maj_x86_s: ExtractResult = fe_extract_best(&g, maj, hw_x86_s);
+    let maj_x86_v: ExtractResult = fe_extract_best(&g, maj, hw_x86_v);
+    let maj_arm64: ExtractResult = fe_extract_best(&g, maj, hw_arm64);
+
+    fet_check((maj_x86_v.best_op == OP_TERNLOG_MAJ() && maj_x86_s.best_op == OP_OR() && maj_arm64.best_op == OP_OR()) as i32,
+        "majority extracts TERNLOG_MAJ on H_X86_SIMD vs gate DAG on H_X86_SCALAR/H_ARM64_NEON", pass, fail);
+    fet_check(fe_verify_certificate(&g, &g.cert),
+        "independent verifier accepts multi-hardware unified Freedom-Space certificate", pass, fail);
+
+    fe_free(&g);
+}
+
+// Test 5: Independent Proof-Certificate Verifier rejects 6 forged certificate mutations
+fn test_forged_certificate_rejections(pass: *i32, fail: *i32) void {
+    let pol: ConstraintPolicy = fe_default_policy(NUM_WRAPPING(), EFF_ALLOC() | EFF_LOCK() | EFF_IO());
+    let g: FreedomEGraph = fe_init(pol);
+
+    let x: i32 = fe_add_var(&g, 0, EFF_PURE());
+    let y: i32 = fe_add_var(&g, 1, EFF_PURE());
+    let z: i32 = fe_add_var(&g, 2, EFF_PURE());
+    let c2: i32 = fe_add_const(&g, 2);
+    let dbl: i32 = fe_add_bin(&g, OP_MUL(), x, c2, EFF_PURE());
+    let _m: i32 = fe_saturate(&g);
+
+    // Baseline valid certificate must pass
+    fet_check((fe_verify_certificate_code(&g, &g.cert) == VERIFY_OK()) as i32,
+        "baseline untampered certificate passes verifier", pass, fail);
+
+    // Forgery 1: Tamper chain_hash (integrity attack)
+    let orig_chain: i64 = g.cert.chain_hash;
+    g.cert.chain_hash = orig_chain ^ 1;
+    let r1: i32 = fe_verify_certificate_code(&g, &g.cert);
+    g.cert.chain_hash = orig_chain;
+    fet_check((r1 == VERIFY_ERR_HASH_CHAIN()) as i32,
+        "forged cert #1 (tampered chain_hash) rejected", pass, fail);
+
+    // Forgery 2: Re-signed fake axiom rule_id (claiming MUL_2_SHL is ADD_ZERO)
+    let saved_step0: ProofStep = g.cert.steps.data[0];
+    let bad_s0: ProofStep = saved_step0;
+    bad_s0.rule_id = RULE_ADD_ZERO();
+    g.cert.steps.data[0] = bad_s0;
+    fe_resign_certificate(&g.cert);
+    let r2: i32 = fe_verify_certificate_code(&g, &g.cert);
+    g.cert.steps.data[0] = saved_step0;
+    fe_resign_certificate(&g.cert);
+    fet_check((r2 == VERIFY_ERR_AXIOM_PATTERN()) as i32,
+        "forged cert #2 (re-signed wrong axiom rule_id) rejected", pass, fail);
+
+    // Forgery 3: Re-signed wrapping-only rule claimed under NUM_SATURATING policy
+    g.cert.policy_numeric_domain = NUM_SATURATING();
+    fe_resign_certificate(&g.cert);
+    let r3: i32 = fe_verify_certificate_code(&g, &g.cert);
+    g.cert.policy_numeric_domain = NUM_WRAPPING();
+    fe_resign_certificate(&g.cert);
+    fet_check((r3 == VERIFY_ERR_DOMAIN_GUARD()) as i32,
+        "forged cert #3 (wrapping axiom under saturating policy) rejected", pass, fail);
+
+    // Forgery 4: Re-signed fake congruence step between unrelated variables x and y
+    let wx: i32 = fe_first_node_in_class(&g, x);
+    let wy: i32 = fe_first_node_in_class(&g, y);
+    let fake_cong: ProofStep = ProofStep{
+        .step_id = g.cert.steps.len,
+        .kind = PROOF_CONGRUENCE(),
+        .rule_id = RULE_NONE(),
+        .lhs_node = wx, .rhs_node = wy,
+        .aux0 = -1, .aux1 = -1, .aux2 = -1,
+        .lhs_class = x, .rhs_class = y,
+        .obs_reachable = 0, .obs_a = 0, .obs_b = 0, .obs_mask = 0,
+        .required_domain = NUM_WRAPPING(), .guard_effects = 0, .step_hash = 0,
+    };
+    push[ProofStep](&g.cert.steps, fake_cong);
+    fe_resign_certificate(&g.cert);
+    let r4: i32 = fe_verify_certificate_code(&g, &g.cert);
+    g.cert.steps.len = g.cert.steps.len - 1;
+    fe_resign_certificate(&g.cert);
+    fet_check((r4 == VERIFY_ERR_CONGRUENCE()) as i32,
+        "forged cert #4 (re-signed bogus congruence x == y) rejected", pass, fail);
+
+    // Forgery 5: Re-signed observability step with lying mask (M != R & (A ^ B))
+    let fake_obs_mask: ProofStep = ProofStep{
+        .step_id = g.cert.steps.len,
+        .kind = PROOF_OBSERVABILITY(),
+        .rule_id = RULE_NONE(),
+        .lhs_node = wx, .rhs_node = wy,
+        .aux0 = -1, .aux1 = -1, .aux2 = -1,
+        .lhs_class = x, .rhs_class = y,
+        .obs_reachable = 255, .obs_a = 0, .obs_b = 255, .obs_mask = 0,
+        .required_domain = NUM_WRAPPING(), .guard_effects = 0, .step_hash = 0,
+    };
+    push[ProofStep](&g.cert.steps, fake_obs_mask);
+    fe_resign_certificate(&g.cert);
+    let r5: i32 = fe_verify_certificate_code(&g, &g.cert);
+    g.cert.steps.len = g.cert.steps.len - 1;
+    fe_resign_certificate(&g.cert);
+    fet_check((r5 == VERIFY_ERR_OBS_MASK()) as i32,
+        "forged cert #5 (re-signed lying observability mask M != R&(A^B)) rejected", pass, fail);
+
+    // Forgery 6: Re-signed observability step with valid mask M=255 but mismatched truth tables (170 vs 204)
+    let fake_obs_truth: ProofStep = ProofStep{
+        .step_id = g.cert.steps.len,
+        .kind = PROOF_OBSERVABILITY(),
+        .rule_id = RULE_NONE(),
+        .lhs_node = wx, .rhs_node = wy,
+        .aux0 = -1, .aux1 = -1, .aux2 = -1,
+        .lhs_class = x, .rhs_class = y,
+        .obs_reachable = 255, .obs_a = 0, .obs_b = 255, .obs_mask = 255,
+        .required_domain = NUM_WRAPPING(), .guard_effects = 0, .step_hash = 0,
+    };
+    push[ProofStep](&g.cert.steps, fake_obs_truth);
+    fe_resign_certificate(&g.cert);
+    let r6: i32 = fe_verify_certificate_code(&g, &g.cert);
+    g.cert.steps.len = g.cert.steps.len - 1;
+    fe_resign_certificate(&g.cert);
+    fet_check((r6 == VERIFY_ERR_OBS_TRUTH()) as i32,
+        "forged cert #6 (re-signed observability truth-table mismatch) rejected", pass, fail);
+
+    // Suppress unused-local lint on z and dbl
+    if (z < 0 || dbl < 0) { fail.* = fail.* + 1; }
+    fe_free(&g);
+}
+
+fn main() i32 {
+    let pass: i32 = 0;
+    let fail: i32 = 0;
+    test_equality_saturation(&pass, &fail);
+    test_observability_quotient(&pass, &fail);
+    test_constraint_safety(&pass, &fail);
+    test_multi_hardware_extraction(&pass, &fail);
+    test_forged_certificate_rejections(&pass, &fail);
+
+    _zag_print("──── v2 freedom-egraph: pass=");
+    let ps: []u8 = _zag_i64_to_str(pass as i64);
+    _zag_print(ps);
+    _zag_free(_zag_slice_ptr(ps));
+    _zag_print(" fail=");
+    let fs: []u8 = _zag_i64_to_str(fail as i64);
+    _zag_print(fs);
+    _zag_free(_zag_slice_ptr(fs));
+    _zag_println(" ────");
+
+    if (fail != 0) { return 1; }
+    return 0;
+}

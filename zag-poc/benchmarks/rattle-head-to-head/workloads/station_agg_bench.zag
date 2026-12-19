@@ -1,0 +1,278 @@
+// workloads/station_agg_bench.zag — 1M-row station aggregation benchmark.
+//
+// Usage: station_agg_bench INPUT_FILE
+//
+// Reads a semicolon-delimited UTF-8/ASCII station temperature file
+// (`station_name;[-]d[d][d].d\n`, up to 2,000,000 rows and 4,096 distinct
+// stations), validates every line, aggregates min/mean/max in an open-addressed
+// 8192-slot hash table, merge-sorts distinct station names lexicographically,
+// and prints a compact deterministic witness (rows, stations, and FNV-1a-32
+// checksum over the exact canonical sorted `name;min;mean;max\n` output).
+//
+// Matches the exact parsing and rounding grammar of
+// `zag-poc/experiments/choice/temperatures/temperatures.zag` and PR #81.
+
+extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
+extern fn _zag_free(p: *i8) void @alloc;
+extern fn _zag_argc() i32 @io;
+extern fn _zag_arg(idx: i32) []u8 @io;
+extern fn _zag_read_file(path: []u8) []u8 @io @alloc;
+extern fn _zag_print(s: []u8) void @io;
+extern fn _zag_eprintln(s: []u8) void @io;
+extern fn _zag_str_free(s: []u8) void @alloc;
+
+fn less(data: []u8, starts: []i32, lens: []i32, a: i32, b: i32) bool @noalloc {
+    let i: i32 = 0;
+    while (i < lens[a] && i < lens[b]) {
+        let x: u8 = data[starts[a] + i];
+        let y: u8 = data[starts[b] + i];
+        if (x < y) { return true; }
+        if (x > y) { return false; }
+        i = i + 1;
+    }
+    return lens[a] < lens[b];
+}
+
+fn same(data: []u8, start: i32, len: i32, other: i32) bool @noalloc {
+    let i: i32 = 0;
+    while (i < len) {
+        if (data[start + i] != data[other + i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn field(out: *u8, at: i32, value: i32) i32 @noalloc {
+    out[at] = 59;
+    let i: i32 = at + 1;
+    let v: i32 = value;
+    if (v < 0) { out[i] = 45; i = i + 1; v = 0 - v; }
+    if (v >= 1000) { out[i] = (48 + v / 1000) as u8; i = i + 1; }
+    if (v >= 100) { out[i] = (48 + (v / 100) % 10) as u8; i = i + 1; }
+    out[i] = (48 + (v / 10) % 10) as u8;
+    out[i + 1] = 46;
+    out[i + 2] = (48 + v % 10) as u8;
+    return i + 3;
+}
+
+fn mean(sum: i64, count32: i32) i32 @noalloc {
+    if (count32 <= 0) { return 0; }
+    let count: i64 = count32 as i64;
+    let q: i64 = sum / count;
+    let r: i64 = sum % count;
+    if (r * 2 >= count) { q = q + 1; }
+    if (r * 2 < 0 - count) { q = q - 1; }
+    return q as i32;
+}
+
+fn append_str(out: *u8, at: i32, s: []u8) i32 @noalloc {
+    let i: i32 = 0;
+    while (i < s.len) {
+        out[at + i] = s[i];
+        i = i + 1;
+    }
+    return at + s.len;
+}
+
+fn append_i64(out: *u8, at: i32, val: i64) i32 @noalloc {
+    let p: i32 = at;
+    let v: i64 = val;
+    if (v < 0) {
+        out[p] = 45;
+        p = p + 1;
+        v = 0 - v;
+    }
+    if (v == 0) {
+        out[p] = 48;
+        return p + 1;
+    }
+    let start: i32 = p;
+    while (v > 0) {
+        out[p] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        p = p + 1;
+    }
+    let lo: i32 = start;
+    let hi: i32 = p - 1;
+    while (lo < hi) {
+        let tmp: u8 = out[lo];
+        out[lo] = out[hi];
+        out[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    return p;
+}
+
+fn main() i32 {
+    if (_zag_argc() != 2) {
+        _zag_eprintln("usage: station_agg_bench INPUT_FILE");
+        return 1;
+    }
+    let data: []u8 = _zag_read_file(_zag_arg(1));
+    if (data.len < 0 || data.len > 64000000) {
+        _zag_eprintln("input read failed or exceeds 64MB limit");
+        return 1;
+    }
+
+    let slots: []i32 = zalloc_i(8192);
+    let starts: []i32 = zalloc_i(4096);
+    let lens: []i32 = zalloc_i(4096);
+    let lows: []i32 = zalloc_i(4096);
+    let highs: []i32 = zalloc_i(4096);
+    let sums: *i64 = _zag_malloc(32768) as *i64;
+    let counts: []i32 = zalloc_i(4096);
+    let order: []i32 = zalloc_i(4096);
+
+    let clear: i32 = 0;
+    while (clear < 8192) { slots[clear] = 0; clear = clear + 1; }
+
+    let size: i32 = 0;
+    let rows: i32 = 0;
+    let p: i32 = 0;
+    while (p < data.len) {
+        let start: i32 = p;
+        let hash: i32 = 0;
+        while (p < data.len && data[p] != 59) {
+            if (data[p] < 32 || data[p] == 127 || p - start >= 100) {
+                _zag_eprintln("invalid station");
+                return 2;
+            }
+            hash = (hash * 31 + (data[p] as i32)) & 8191;
+            p = p + 1;
+        }
+        let len: i32 = p - start;
+        if (len == 0 || p >= data.len) {
+            _zag_eprintln("invalid station");
+            return 2;
+        }
+        p = p + 1;
+        let negative: bool = false;
+        if (p < data.len && data[p] == 45) { negative = true; p = p + 1; }
+        let digits: i32 = 0;
+        let value: i32 = 0;
+        while (p < data.len && data[p] >= 48 && data[p] <= 57) {
+            if (digits >= 3) { _zag_eprintln("invalid temperature"); return 2; }
+            value = value * 10 + (data[p] as i32) - 48;
+            digits = digits + 1;
+            p = p + 1;
+        }
+        if (digits == 0 || p + 1 >= data.len || data[p] != 46 || data[p + 1] < 48 || data[p + 1] > 57) {
+            _zag_eprintln("invalid temperature");
+            return 2;
+        }
+        value = value * 10 + (data[p + 1] as i32) - 48;
+        p = p + 2;
+        if (p < data.len) {
+            if (data[p] != 10) { _zag_eprintln("invalid line ending"); return 2; }
+            p = p + 1;
+        }
+        if (negative) { value = 0 - value; }
+        rows = rows + 1;
+        if (rows > 2000000) { _zag_eprintln("too many rows"); return 2; }
+
+        let slot: i32 = hash;
+        let found: bool = false;
+        while (slots[slot] != 0 && !found) {
+            let idx: i32 = slots[slot] - 1;
+            if (lens[idx] == len && same(data, start, len, starts[idx])) { found = true; }
+            else { slot = (slot + 1) & 8191; }
+        }
+        if (!found) {
+            if (size >= 4096) { _zag_eprintln("too many stations"); return 2; }
+            starts[size] = start;
+            lens[size] = len;
+            lows[size] = value;
+            highs[size] = value;
+            sums[size] = 0;
+            counts[size] = 0;
+            order[size] = size;
+            slots[slot] = size + 1;
+            size = size + 1;
+        }
+        let idx: i32 = slots[slot] - 1;
+        if (value < lows[idx]) { lows[idx] = value; }
+        if (value > highs[idx]) { highs[idx] = value; }
+        sums[idx] = sums[idx] + (value as i64);
+        counts[idx] = counts[idx] + 1;
+    }
+
+    // Bottom-up merge sort over distinct stations.
+    let scratch: []i32 = zalloc_i(4096);
+    let width: i32 = 1;
+    while (width < size) {
+        let lo: i32 = 0;
+        while (lo < size) {
+            let mid: i32 = lo + width;
+            let end: i32 = mid + width;
+            if (mid > size) { mid = size; }
+            if (end > size) { end = size; }
+            let a: i32 = lo;
+            let b: i32 = mid;
+            let k: i32 = lo;
+            while (k < end) {
+                if (b == end || (a < mid && less(data, starts, lens, order[a], order[b]))) {
+                    scratch[k] = order[a];
+                    a = a + 1;
+                } else {
+                    scratch[k] = order[b];
+                    b = b + 1;
+                }
+                k = k + 1;
+            }
+            lo = end;
+        }
+        let swap: []i32 = order;
+        order = scratch;
+        scratch = swap;
+        width = width * 2;
+    }
+
+    // Fold every canonical sorted `name;min;mean;max\n` line into FNV-1a-32.
+    let out: *u8 = _zag_malloc(160) as *u8;
+    let csum: i64 = 2166136261;
+    let i: i32 = 0;
+    while (i < size) {
+        let idx: i32 = order[i];
+        let j: i32 = 0;
+        while (j < lens[idx]) {
+            out[j] = data[starts[idx] + j];
+            j = j + 1;
+        }
+        j = field(out, j, lows[idx]);
+        j = field(out, j, mean(sums[idx], counts[idx]));
+        j = field(out, j, highs[idx]);
+        out[j] = 10;
+        let b: i32 = 0;
+        while (b <= j) {
+            csum = ((csum ^ (out[b] as i64)) * 16777619) & 4294967295;
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+
+    let summary: *u8 = _zag_malloc(256) as *u8;
+    let sp: i32 = 0;
+    sp = append_str(summary, sp, "ok rows=");
+    sp = append_i64(summary, sp, rows as i64);
+    sp = append_str(summary, sp, " stations=");
+    sp = append_i64(summary, sp, size as i64);
+    sp = append_str(summary, sp, " checksum=");
+    sp = append_i64(summary, sp, csum);
+    summary[sp] = 10;
+    _zag_print(summary[0..sp + 1]);
+
+    _zag_free(summary as *i8);
+    _zag_free(out as *i8);
+    _zag_free(sums as *i8);
+    zfree(slots);
+    zfree(starts);
+    zfree(lens);
+    zfree(lows);
+    zfree(highs);
+    zfree(counts);
+    zfree(order);
+    zfree(scratch);
+    _zag_str_free(data);
+    return 0;
+}

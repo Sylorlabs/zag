@@ -1,0 +1,445 @@
+// selfhost/std/debug_allocator.zag — checked edition-2027 DebugAllocator with
+// generation/slot tracking, byte telemetry, leak detection, and fail-closed
+// double-free / foreign-handle / use-after-free rejection.
+//
+// Design contracts:
+//   - Pure Zag, edition-2027 (`unsafe` blocks bound raw pointer conversions and
+//     byte access; edition-2026 rejects importing this module with E0200).
+//   - Explicit effect annotations: allocating, resizing, freeing, and teardown
+//     entry points carry `@alloc` and touch `_zag_malloc` / `_zag_free`, so
+//     `@noalloc` and `@realtime` callers are rejected statically by Zag's
+//     effect prover (E0002).
+//   - Read-only inspection helpers (`debug_allocator_check_leaks`,
+//     `debug_allocator_telemetry`) perform no allocation and no unsafe access.
+//   - No mutable global state: each DebugAllocator owns a caller-chosen
+//     positive `allocator_id` and bounded slot metadata tables.
+
+error { OutOfMemory, InvalidSize, InvalidAlignment, InvalidAllocator, DoubleFree, ForeignHandle, UseAfterFree, OutOfBounds, CapacityExceeded, LeaksDetected }
+
+// Opaque-by-convention handle returned by DebugAllocator. Every operation
+// revalidates (allocator_id, slot, generation, len, alignment) against the
+// allocator's live slot table before touching any backing memory.
+struct DebugAllocation {
+    allocator_id: i64,
+    slot: i64,
+    generation: i64,
+    len: i64,
+    alignment: i64,
+}
+
+struct DebugAllocatorTelemetry {
+    live_count: i64,
+    live_bytes: i64,
+    peak_live_bytes: i64,
+    total_allocated_bytes: i64,
+    total_freed_bytes: i64,
+    total_allocations: i64,
+    total_frees: i64,
+    double_free_rejections: i64,
+    foreign_handle_rejections: i64,
+    slot_capacity: i64,
+}
+
+// Slot states in `slot_states`:
+//   0 = never used (empty)
+//   1 = live allocation
+//   2 = freed (tombstone; generation strictly advances on reuse)
+struct DebugAllocator {
+    allocator_id: i64,
+    slot_capacity: i64,
+    next_generation: i64,
+    live_count: i64,
+    live_bytes: i64,
+    peak_live_bytes: i64,
+    total_allocated_bytes: i64,
+    total_freed_bytes: i64,
+    total_allocations: i64,
+    total_frees: i64,
+    double_free_rejections: i64,
+    foreign_handle_rejections: i64,
+    initialized: i64,
+    slot_ptrs: *i64,
+    slot_lens: *i64,
+    slot_aligns: *i64,
+    slot_gens: *i64,
+    slot_states: *i64,
+}
+
+// Initialize a bounded checked DebugAllocator with a positive `allocator_id`
+// and `max_slots` in [1, 65536].
+fn debug_allocator_init(allocator_id: i64, max_slots: i64) !DebugAllocator @alloc {
+    if (allocator_id <= 0) { return error.InvalidAllocator; }
+    if (max_slots <= 0 || max_slots > 65536) { return error.InvalidSize; }
+    let table_bytes: i64 = max_slots * 8;
+    let ptrs: *i64 = _zag_malloc(table_bytes) as *i64;
+    if (ptrs == null as *i64) { return error.OutOfMemory; }
+    let lens: *i64 = _zag_malloc(table_bytes) as *i64;
+    if (lens == null as *i64) {
+        _zag_free(ptrs as *i8);
+        return error.OutOfMemory;
+    }
+    let aligns: *i64 = _zag_malloc(table_bytes) as *i64;
+    if (aligns == null as *i64) {
+        _zag_free(ptrs as *i8);
+        _zag_free(lens as *i8);
+        return error.OutOfMemory;
+    }
+    let gens: *i64 = _zag_malloc(table_bytes) as *i64;
+    if (gens == null as *i64) {
+        _zag_free(ptrs as *i8);
+        _zag_free(lens as *i8);
+        _zag_free(aligns as *i8);
+        return error.OutOfMemory;
+    }
+    let states: *i64 = _zag_malloc(table_bytes) as *i64;
+    if (states == null as *i64) {
+        _zag_free(ptrs as *i8);
+        _zag_free(lens as *i8);
+        _zag_free(aligns as *i8);
+        _zag_free(gens as *i8);
+        return error.OutOfMemory;
+    }
+    unsafe {
+        let i: i64 = 0;
+        while (i < max_slots) {
+            ptrs[i] = 0;
+            lens[i] = 0;
+            aligns[i] = 0;
+            gens[i] = 0;
+            states[i] = 0;
+            i = i + 1;
+        }
+    }
+    return DebugAllocator{
+        .allocator_id = allocator_id,
+        .slot_capacity = max_slots,
+        .next_generation = 1,
+        .live_count = 0,
+        .live_bytes = 0,
+        .peak_live_bytes = 0,
+        .total_allocated_bytes = 0,
+        .total_freed_bytes = 0,
+        .total_allocations = 0,
+        .total_frees = 0,
+        .double_free_rejections = 0,
+        .foreign_handle_rejections = 0,
+        .initialized = 1,
+        .slot_ptrs = ptrs,
+        .slot_lens = lens,
+        .slot_aligns = aligns,
+        .slot_gens = gens,
+        .slot_states = states,
+    };
+}
+
+// Internal helper: find an unused (0) or previously freed (2) slot, or -1.
+fn _debug_allocator_find_slot(alloc: *DebugAllocator) i64 {
+    let i: i64 = 0;
+    while (i < alloc.*.slot_capacity) {
+        if (alloc.*.slot_states[i] == 0 || alloc.*.slot_states[i] == 2) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Allocate `bytes` with power-of-two `alignment` in {1, 2, 4, 8}.
+fn debug_allocator_allocate(alloc: *DebugAllocator, bytes: i64, alignment: i64) !DebugAllocation @alloc {
+    if (alloc.*.initialized != 1) { return error.InvalidAllocator; }
+    if (bytes < 0) { return error.InvalidSize; }
+    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) {
+        return error.InvalidAlignment;
+    }
+    let slot: i64 = _debug_allocator_find_slot(alloc);
+    if (slot < 0) { return error.CapacityExceeded; }
+
+    let backing_bytes: i64 = bytes;
+    if (backing_bytes == 0) { backing_bytes = 1; }
+    let ptr: *u8 = _zag_malloc(backing_bytes);
+    if (ptr == null as *u8) { return error.OutOfMemory; }
+
+    let gen: i64 = alloc.*.next_generation;
+    alloc.*.next_generation = gen + 1;
+    unsafe {
+        alloc.*.slot_ptrs[slot] = ptr as i64;
+        alloc.*.slot_lens[slot] = bytes;
+        alloc.*.slot_aligns[slot] = alignment;
+        alloc.*.slot_gens[slot] = gen;
+        alloc.*.slot_states[slot] = 1;
+    }
+    alloc.*.live_count = alloc.*.live_count + 1;
+    alloc.*.live_bytes = alloc.*.live_bytes + bytes;
+    if (alloc.*.live_bytes > alloc.*.peak_live_bytes) {
+        alloc.*.peak_live_bytes = alloc.*.live_bytes;
+    }
+    alloc.*.total_allocated_bytes = alloc.*.total_allocated_bytes + bytes;
+    alloc.*.total_allocations = alloc.*.total_allocations + 1;
+
+    return DebugAllocation{
+        .allocator_id = alloc.*.allocator_id,
+        .slot = slot,
+        .generation = gen,
+        .len = bytes,
+        .alignment = alignment,
+    };
+}
+
+// Allocate and zero-initialize every requested byte.
+fn debug_allocator_allocate_zeroed(alloc: *DebugAllocator, bytes: i64, alignment: i64) !DebugAllocation @alloc {
+    let handle: DebugAllocation = try debug_allocator_allocate(alloc, bytes, alignment);
+    unsafe {
+        let ptr: *u8 = alloc.*.slot_ptrs[handle.slot] as *u8;
+        let i: i64 = 0;
+        while (i < bytes) {
+            ptr[i] = 0;
+            i = i + 1;
+        }
+    }
+    return handle;
+}
+
+// Validate a handle for live access or resize (does not mutate counters except
+// foreign_handle_rejections on foreign/forged handles).
+fn _debug_allocator_validate_live(alloc: *DebugAllocator, handle: DebugAllocation) !void {
+    if (alloc.*.initialized != 1) { return error.InvalidAllocator; }
+    if (handle.allocator_id != alloc.*.allocator_id) {
+        alloc.*.foreign_handle_rejections = alloc.*.foreign_handle_rejections + 1;
+        return error.ForeignHandle;
+    }
+    if (handle.slot < 0 || handle.slot >= alloc.*.slot_capacity) {
+        alloc.*.foreign_handle_rejections = alloc.*.foreign_handle_rejections + 1;
+        return error.ForeignHandle;
+    }
+    let state: i64 = alloc.*.slot_states[handle.slot];
+    if (state == 0) {
+        alloc.*.foreign_handle_rejections = alloc.*.foreign_handle_rejections + 1;
+        return error.ForeignHandle;
+    }
+    if (state == 2) {
+        return error.UseAfterFree;
+    }
+    if (alloc.*.slot_gens[handle.slot] != handle.generation) {
+        return error.UseAfterFree;
+    }
+    if (alloc.*.slot_lens[handle.slot] != handle.len ||
+        alloc.*.slot_aligns[handle.slot] != handle.alignment) {
+        alloc.*.foreign_handle_rejections = alloc.*.foreign_handle_rejections + 1;
+        return error.ForeignHandle;
+    }
+    return;
+}
+
+// Resize a live allocation. Allocates the replacement before releasing the old
+// backing buffer so any fallible path leaves the original handle intact. On
+// success, bumps the slot generation so copies of the old handle fail closed
+// on subsequent access or deallocation. Peak live bytes reflects post-resize
+// live byte accounting.
+fn debug_allocator_resize(alloc: *DebugAllocator, handle: DebugAllocation, new_bytes: i64, alignment: i64) !DebugAllocation @alloc {
+    try _debug_allocator_validate_live(alloc, handle);
+    if (new_bytes < 0) { return error.InvalidSize; }
+    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) {
+        return error.InvalidAlignment;
+    }
+
+    let backing_bytes: i64 = new_bytes;
+    if (backing_bytes == 0) { backing_bytes = 1; }
+    let new_ptr: *u8 = _zag_malloc(backing_bytes);
+    if (new_ptr == null as *u8) { return error.OutOfMemory; }
+
+    let old_len: i64 = alloc.*.slot_lens[handle.slot];
+    let copy_len: i64 = old_len;
+    if (new_bytes < copy_len) { copy_len = new_bytes; }
+
+    unsafe {
+        let old_ptr: *u8 = alloc.*.slot_ptrs[handle.slot] as *u8;
+        let i: i64 = 0;
+        while (i < copy_len) {
+            new_ptr[i] = old_ptr[i];
+            i = i + 1;
+        }
+        _zag_free(old_ptr as *i8);
+    }
+
+    let new_gen: i64 = alloc.*.next_generation;
+    alloc.*.next_generation = new_gen + 1;
+    unsafe {
+        alloc.*.slot_ptrs[handle.slot] = new_ptr as i64;
+        alloc.*.slot_lens[handle.slot] = new_bytes;
+        alloc.*.slot_aligns[handle.slot] = alignment;
+        alloc.*.slot_gens[handle.slot] = new_gen;
+        alloc.*.slot_states[handle.slot] = 1;
+    }
+
+    alloc.*.total_allocated_bytes = alloc.*.total_allocated_bytes + new_bytes;
+    alloc.*.total_freed_bytes = alloc.*.total_freed_bytes + old_len;
+    alloc.*.total_allocations = alloc.*.total_allocations + 1;
+    alloc.*.total_frees = alloc.*.total_frees + 1;
+    alloc.*.live_bytes = alloc.*.live_bytes - old_len + new_bytes;
+    if (alloc.*.live_bytes > alloc.*.peak_live_bytes) {
+        alloc.*.peak_live_bytes = alloc.*.live_bytes;
+    }
+
+    return DebugAllocation{
+        .allocator_id = alloc.*.allocator_id,
+        .slot = handle.slot,
+        .generation = new_gen,
+        .len = new_bytes,
+        .alignment = alignment,
+    };
+}
+
+// Reclaim a live allocation. Rejects foreign handles (mismatched allocator_id,
+// out-of-range/unused slot, tampered metadata) with `error.ForeignHandle` and
+// rejects double-frees (freed slot or stale ABA generation) with
+// `error.DoubleFree` before touching backing memory.
+fn debug_allocator_deallocate(alloc: *DebugAllocator, handle: DebugAllocation) !void @alloc {
+    if (alloc.*.initialized != 1) { return error.InvalidAllocator; }
+    if (handle.allocator_id != alloc.*.allocator_id) {
+        alloc.*.foreign_handle_rejections = alloc.*.foreign_handle_rejections + 1;
+        return error.ForeignHandle;
+    }
+    if (handle.slot < 0 || handle.slot >= alloc.*.slot_capacity) {
+        alloc.*.foreign_handle_rejections = alloc.*.foreign_handle_rejections + 1;
+        return error.ForeignHandle;
+    }
+    let state: i64 = alloc.*.slot_states[handle.slot];
+    if (state == 0) {
+        alloc.*.foreign_handle_rejections = alloc.*.foreign_handle_rejections + 1;
+        return error.ForeignHandle;
+    }
+    if (state == 2) {
+        alloc.*.double_free_rejections = alloc.*.double_free_rejections + 1;
+        return error.DoubleFree;
+    }
+    if (alloc.*.slot_gens[handle.slot] != handle.generation) {
+        alloc.*.double_free_rejections = alloc.*.double_free_rejections + 1;
+        return error.DoubleFree;
+    }
+    if (alloc.*.slot_lens[handle.slot] != handle.len ||
+        alloc.*.slot_aligns[handle.slot] != handle.alignment) {
+        alloc.*.foreign_handle_rejections = alloc.*.foreign_handle_rejections + 1;
+        return error.ForeignHandle;
+    }
+
+    let old_len: i64 = alloc.*.slot_lens[handle.slot];
+    unsafe {
+        let old_ptr: *u8 = alloc.*.slot_ptrs[handle.slot] as *u8;
+        _zag_free(old_ptr as *i8);
+        alloc.*.slot_ptrs[handle.slot] = 0;
+        alloc.*.slot_states[handle.slot] = 2;
+    }
+    alloc.*.live_count = alloc.*.live_count - 1;
+    alloc.*.live_bytes = alloc.*.live_bytes - old_len;
+    alloc.*.total_freed_bytes = alloc.*.total_freed_bytes + old_len;
+    alloc.*.total_frees = alloc.*.total_frees + 1;
+    return;
+}
+
+// Checked byte read/write through a validated live DebugAllocation handle.
+fn debug_allocator_read_u8(alloc: *DebugAllocator, handle: DebugAllocation, index: i64) !u8 {
+    try _debug_allocator_validate_live(alloc, handle);
+    if (index < 0 || index >= handle.len) { return error.OutOfBounds; }
+    unsafe {
+        let ptr: *u8 = alloc.*.slot_ptrs[handle.slot] as *u8;
+        return ptr[index];
+    }
+}
+
+fn debug_allocator_write_u8(alloc: *DebugAllocator, handle: DebugAllocation, index: i64, value: u8) !void {
+    try _debug_allocator_validate_live(alloc, handle);
+    if (index < 0 || index >= handle.len) { return error.OutOfBounds; }
+    unsafe {
+        let ptr: *u8 = alloc.*.slot_ptrs[handle.slot] as *u8;
+        ptr[index] = value;
+    }
+    return;
+}
+
+// Explicit leak check returning the exact number of currently live (unfreed)
+// allocations. Pure read-only inspection (no allocation, no unsafe access).
+fn debug_allocator_check_leaks(alloc: *DebugAllocator) i64 {
+    return alloc.*.live_count;
+}
+
+// Snapshot full accounting telemetry without allocating.
+fn debug_allocator_telemetry(alloc: *DebugAllocator) DebugAllocatorTelemetry {
+    return DebugAllocatorTelemetry{
+        .live_count = alloc.*.live_count,
+        .live_bytes = alloc.*.live_bytes,
+        .peak_live_bytes = alloc.*.peak_live_bytes,
+        .total_allocated_bytes = alloc.*.total_allocated_bytes,
+        .total_freed_bytes = alloc.*.total_freed_bytes,
+        .total_allocations = alloc.*.total_allocations,
+        .total_frees = alloc.*.total_frees,
+        .double_free_rejections = alloc.*.double_free_rejections,
+        .foreign_handle_rejections = alloc.*.foreign_handle_rejections,
+        .slot_capacity = alloc.*.slot_capacity,
+    };
+}
+
+// Tear down the DebugAllocator, reclaiming all metadata tables and any leaked
+// backing buffers. Fails closed with `error.LeaksDetected` if any live
+// allocations remained at deinit time.
+fn debug_allocator_deinit(alloc: *DebugAllocator) !void @alloc {
+    if (alloc.*.initialized != 1) { return error.InvalidAllocator; }
+    let leaks: i64 = alloc.*.live_count;
+    unsafe {
+        let i: i64 = 0;
+        while (i < alloc.*.slot_capacity) {
+            if (alloc.*.slot_states[i] == 1) {
+                let ptr: *u8 = alloc.*.slot_ptrs[i] as *u8;
+                if (ptr != null as *u8) {
+                    _zag_free(ptr as *i8);
+                }
+                alloc.*.slot_ptrs[i] = 0;
+                alloc.*.slot_states[i] = 2;
+            }
+            i = i + 1;
+        }
+        _zag_free(alloc.*.slot_ptrs as *i8);
+        _zag_free(alloc.*.slot_lens as *i8);
+        _zag_free(alloc.*.slot_aligns as *i8);
+        _zag_free(alloc.*.slot_gens as *i8);
+        _zag_free(alloc.*.slot_states as *i8);
+    }
+    alloc.*.slot_ptrs = null as *i64;
+    alloc.*.slot_lens = null as *i64;
+    alloc.*.slot_aligns = null as *i64;
+    alloc.*.slot_gens = null as *i64;
+    alloc.*.slot_states = null as *i64;
+    alloc.*.slot_capacity = 0;
+    alloc.*.initialized = 0;
+    if (leaks > 0) { return error.LeaksDetected; }
+    return;
+}
+
+// ── Method surface on *DebugAllocator ────────────────────────────────────────
+
+fn (self: *DebugAllocator) allocate(bytes: i64, alignment: i64) !DebugAllocation @alloc {
+    return debug_allocator_allocate(self, bytes, alignment);
+}
+
+fn (self: *DebugAllocator) allocate_zeroed(bytes: i64, alignment: i64) !DebugAllocation @alloc {
+    return debug_allocator_allocate_zeroed(self, bytes, alignment);
+}
+
+fn (self: *DebugAllocator) resize(handle: DebugAllocation, new_bytes: i64, alignment: i64) !DebugAllocation @alloc {
+    return debug_allocator_resize(self, handle, new_bytes, alignment);
+}
+
+fn (self: *DebugAllocator) deallocate(handle: DebugAllocation) !void @alloc {
+    return debug_allocator_deallocate(self, handle);
+}
+
+fn (self: *DebugAllocator) check_leaks() i64 {
+    return debug_allocator_check_leaks(self);
+}
+
+fn (self: *DebugAllocator) telemetry() DebugAllocatorTelemetry {
+    return debug_allocator_telemetry(self);
+}
+
+fn (self: *DebugAllocator) deinit() !void @alloc {
+    return debug_allocator_deinit(self);
+}
