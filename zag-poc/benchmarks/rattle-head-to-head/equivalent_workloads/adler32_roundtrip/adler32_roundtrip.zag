@@ -1,0 +1,494 @@
+// adler32_roundtrip.zag — Equivalent Workload 1 (Pure Zag, zero imports)
+// Verified RFC 1950 Adler-32 + RFC 1951 Stored-Block Round-Trip
+//
+// CLI:
+//   --verify        Run the 4 verification obligations only (isolated verification timing)
+//   --bench <iters> Run <iters> x 65536-byte deterministic corpus iterations (default: 64)
+
+fn parse_i64(s: []u8) i64 {
+    let n: i32 = s.len;
+    let i: i32 = 0;
+    let acc: i64 = 0;
+    while (i < n) {
+        let ch: i64 = (s[i] as i64) & 255;
+        if (ch >= 48 && ch <= 57) {
+            acc = acc * 10 + (ch - 48);
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+// Fast folded Barrett reduction mod 65521 using 65536 == 65521 + 15.
+// Exact for all x in [0, 4294967295].
+fn barrett_mod65521(x: i64) i64 {
+    let t1: i64 = (x & 65535) + ((x >> 16) * 15);
+    let t2: i64 = (t1 & 65535) + ((t1 >> 16) * 15);
+    if (t2 >= 65521) {
+        t2 = t2 - 65521;
+    }
+    return t2;
+}
+
+// Per-byte reference RFC 1950 Adler-32 (used as specification oracle in --verify).
+fn adler32_ref(buf: *u8, n: i32) i64 {
+    let s1: i64 = 1;
+    let s2: i64 = 0;
+    let i: i32 = 0;
+    unsafe {
+        while (i < n) {
+            let b: i64 = (buf[i] as i64) & 255;
+            s1 = (s1 + b) % 65521;
+            s2 = (s2 + s1) % 65521;
+            i = i + 1;
+        }
+    }
+    return (s2 << 16) | s1;
+}
+
+// Deferred chunked RFC 1950 Adler-32 (NMAX = 5552) with Barrett reduction.
+// Takes packed state `(s2 << 16) | s1` and returns updated packed state.
+fn adler32_update_fast(state: i64, buf: *u8, n: i32) i64 {
+    let s1: i64 = state & 65535;
+    let s2: i64 = (state >> 16) & 65535;
+    let i: i32 = 0;
+    unsafe {
+        while (i < n) {
+            let end: i32 = i + 5552;
+            if (end > n) {
+                end = n;
+            }
+            while (i < end) {
+                let b: i64 = (buf[i] as i64) & 255;
+                s1 = s1 + b;
+                s2 = s2 + s1;
+                i = i + 1;
+            }
+            s1 = barrett_mod65521(s1);
+            s2 = barrett_mod65521(s2);
+        }
+    }
+    return (s2 << 16) | s1;
+}
+
+// Advance LCG PRNG to fill `buf[0..n-1]`, returning next 32-bit PRNG state.
+fn fill_corpus_block(seed_in: i64, buf: *u8, n: i32) i64 {
+    let s: i64 = seed_in;
+    let i: i32 = 0;
+    unsafe {
+        while (i < n) {
+            s = (s * 1664525 + 1013904223) & 4294967295;
+            buf[i] = ((s >> 16) & 255) as u8;
+            i = i + 1;
+        }
+    }
+    return s;
+}
+
+// Encode `buf[0..n-1]` into a valid RFC 1950 / RFC 1951 zlib stored-block stream.
+// Returns encoded byte length, or 0 - 1 on insufficient capacity.
+fn encode_zlib_stored(buf: *u8, n: i32, out: *u8, out_cap: i32) i32 {
+    if (out_cap < 11) {
+        return 0 - 1;
+    }
+    let op: i32 = 0;
+    unsafe {
+        // RFC 1950 header: CMF = 0x78 (120), FLG = 0x01 (1)
+        out[op] = 120 as u8;
+        op = op + 1;
+        out[op] = 1 as u8;
+        op = op + 1;
+
+        if (n == 0) {
+            out[op] = 1 as u8;
+            out[op + 1] = 0 as u8;
+            out[op + 2] = 0 as u8;
+            out[op + 3] = 255 as u8;
+            out[op + 4] = 255 as u8;
+            op = op + 5;
+        } else {
+            let pos: i32 = 0;
+            while (pos < n) {
+                let rem: i32 = n - pos;
+                let blen: i32 = rem;
+                if (blen > 16384) {
+                    blen = 16384;
+                }
+                if (op + 5 + blen + 4 > out_cap) {
+                    return 0 - 1;
+                }
+                let bfinal: i32 = 0;
+                if (pos + blen == n) {
+                    bfinal = 1;
+                }
+                let nlen: i32 = blen ^ 65535;
+                out[op] = bfinal as u8;
+                out[op + 1] = (blen & 255) as u8;
+                out[op + 2] = ((blen >> 8) & 255) as u8;
+                out[op + 3] = (nlen & 255) as u8;
+                out[op + 4] = ((nlen >> 8) & 255) as u8;
+                op = op + 5;
+
+                let k: i32 = 0;
+                while (k < blen) {
+                    out[op + k] = buf[pos + k];
+                    k = k + 1;
+                }
+                op = op + blen;
+                pos = pos + blen;
+            }
+        }
+
+        if (op + 4 > out_cap) {
+            return 0 - 1;
+        }
+        let adler: i64 = adler32_update_fast(1, buf, n);
+        out[op] = ((adler >> 24) & 255) as u8;
+        out[op + 1] = ((adler >> 16) & 255) as u8;
+        out[op + 2] = ((adler >> 8) & 255) as u8;
+        out[op + 3] = (adler & 255) as u8;
+        op = op + 4;
+    }
+    return op;
+}
+
+// Decode a valid RFC 1950 / RFC 1951 zlib stored-block stream into `dec[0..dec_cap-1]`.
+// Validates zlib header checksum, stored-block NLEN complement, bounds, and Adler-32 trailer.
+// Returns decoded byte length, or 0 - 1 on any contract violation.
+fn decode_zlib_stored(enc: *u8, enc_len: i32, dec: *u8, dec_cap: i32) i32 {
+    if (enc_len < 6) {
+        return 0 - 1;
+    }
+    let dp: i32 = 0;
+    unsafe {
+        let cmf: i64 = (enc[0] as i64) & 255;
+        let flg: i64 = (enc[1] as i64) & 255;
+        if ((cmf & 15) != 8) {
+            return 0 - 1;
+        }
+        if (((cmf * 256 + flg) % 31) != 0) {
+            return 0 - 1;
+        }
+        if ((flg & 32) != 0) {
+            return 0 - 1;
+        }
+
+        let pos: i32 = 2;
+        let end_blocks: i32 = enc_len - 4;
+        let done: i32 = 0;
+        while (done == 0) {
+            if (pos + 5 > end_blocks) {
+                return 0 - 1;
+            }
+            let hdr: i64 = (enc[pos] as i64) & 255;
+            let bfinal: i64 = hdr & 1;
+            let btype: i64 = (hdr >> 1) & 3;
+            if (btype != 0) {
+                return 0 - 1;
+            }
+            let blen: i32 = (((enc[pos + 1] as i64) & 255) | (((enc[pos + 2] as i64) & 255) << 8)) as i32;
+            let nlen: i32 = (((enc[pos + 3] as i64) & 255) | (((enc[pos + 4] as i64) & 255) << 8)) as i32;
+            if ((blen ^ nlen) != 65535) {
+                return 0 - 1;
+            }
+            pos = pos + 5;
+            if (pos + blen > end_blocks) {
+                return 0 - 1;
+            }
+            if (dp + blen > dec_cap) {
+                return 0 - 1;
+            }
+            let k: i32 = 0;
+            while (k < blen) {
+                dec[dp + k] = enc[pos + k];
+                k = k + 1;
+            }
+            dp = dp + blen;
+            pos = pos + blen;
+            if (bfinal == 1) {
+                done = 1;
+            }
+        }
+        if (pos != end_blocks) {
+            return 0 - 1;
+        }
+
+        let b0: i64 = (enc[pos] as i64) & 255;
+        let b1: i64 = (enc[pos + 1] as i64) & 255;
+        let b2: i64 = (enc[pos + 2] as i64) & 255;
+        let b3: i64 = (enc[pos + 3] as i64) & 255;
+        let trailer: i64 = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+        let actual: i64 = adler32_update_fast(1, dec, dp);
+        if (actual != trailer) {
+            return 0 - 1;
+        }
+    }
+    return dp;
+}
+
+fn buffers_equal(a: *u8, b: *u8, n: i32) i32 {
+    let i: i32 = 0;
+    unsafe {
+        while (i < n) {
+            if (a[i] != b[i]) {
+                return 0;
+            }
+            i = i + 1;
+        }
+    }
+    return 1;
+}
+
+// Obligation 1: Bounds safety of buffer slicing, headers, and trailer for N = 65536.
+fn verify_obligation_bounds() i32 {
+    let n: i32 = 65536;
+    let enc_cap: i32 = 65600;
+    let op: i32 = 2;
+    let pos: i32 = 0;
+    while (pos < n) {
+        let rem: i32 = n - pos;
+        let blen: i32 = rem;
+        if (blen > 16384) {
+            blen = 16384;
+        }
+        if (pos < 0 || pos + blen > n) {
+            return 0;
+        }
+        if (op < 0 || op + 5 + blen + 4 > enc_cap) {
+            return 0;
+        }
+        op = op + 5 + blen;
+        pos = pos + blen;
+    }
+    if (pos != n) {
+        return 0;
+    }
+    let total_enc: i32 = op + 4;
+    if (total_enc != 65562 || total_enc > enc_cap) {
+        return 0;
+    }
+    return 1;
+}
+
+// Obligation 2: Modular invariant 0 <= s1 < 65521 && 0 <= s2 < 65521.
+fn verify_obligation_modular_invariant() i32 {
+    let s1: i64 = 1;
+    let s2: i64 = 0;
+    if (s1 < 0 || s1 >= 65521 || s2 < 0 || s2 >= 65521) {
+        return 0;
+    }
+    // Check worst-case single chunk (NMAX = 5552 bytes of 255) from max state (65520, 65520).
+    let w1: i64 = 65520;
+    let w2: i64 = 65520;
+    let k: i32 = 0;
+    while (k < 5552) {
+        w1 = w1 + 255;
+        w2 = w2 + w1;
+        k = k + 1;
+    }
+    if (w1 != 1481280) {
+        return 0;
+    }
+    if (w2 >= 4294967296) {
+        return 0;
+    }
+    let r1: i64 = barrett_mod65521(w1);
+    let r2: i64 = barrett_mod65521(w2);
+    if (r1 < 0 || r1 >= 65521 || r2 < 0 || r2 >= 65521) {
+        return 0;
+    }
+    if (r1 != (w1 % 65521) || r2 != (w2 % 65521)) {
+        return 0;
+    }
+    return 1;
+}
+
+// Obligation 3: Exact equivalence of Barrett reduction and deferred chunked Adler-32
+// with per-byte `% 65521`.
+fn verify_obligation_barrett_equiv(buf: *u8) i32 {
+    // Exhaustive proof over the entire NMAX=5552 s1 accumulator domain [0, 1481280].
+    let x: i64 = 0;
+    while (x <= 1481280) {
+        let r: i64 = barrett_mod65521(x);
+        if (r != (x % 65521) || r < 0 || r >= 65521) {
+            return 0;
+        }
+        x = x + 1;
+    }
+    // Check high 32-bit boundary region near 2^32 - 1 (covers max s2).
+    let hi: i64 = 4294900000;
+    while (hi <= 4294967295) {
+        let r: i64 = barrett_mod65521(hi);
+        if (r != (hi % 65521) || r < 0 || r >= 65521) {
+            return 0;
+        }
+        hi = hi + 1;
+    }
+    // Verify deferred chunked Adler-32 == per-byte reference across boundary sizes.
+    let s_after: i64 = fill_corpus_block(305419896, buf, 65536);
+    if (s_after < 0) {
+        return 0;
+    }
+    if (adler32_update_fast(1, buf, 0) != adler32_ref(buf, 0)) { return 0; }
+    if (adler32_update_fast(1, buf, 1) != adler32_ref(buf, 1)) { return 0; }
+    if (adler32_update_fast(1, buf, 5551) != adler32_ref(buf, 5551)) { return 0; }
+    if (adler32_update_fast(1, buf, 5552) != adler32_ref(buf, 5552)) { return 0; }
+    if (adler32_update_fast(1, buf, 5553) != adler32_ref(buf, 5553)) { return 0; }
+    let fast64k: i64 = adler32_update_fast(1, buf, 65536);
+    let ref64k: i64 = adler32_ref(buf, 65536);
+    if (fast64k != ref64k || fast64k != 2040763344) {
+        return 0;
+    }
+    return 1;
+}
+
+// Obligation 4: Lossless round-trip decode(encode(x)) == x + corruption rejection.
+fn verify_obligation_roundtrip(buf: *u8, enc: *u8, dec: *u8) i32 {
+    let s_after: i64 = fill_corpus_block(305419896, buf, 65536);
+    if (s_after < 0) {
+        return 0;
+    }
+
+    // Boundary lengths: 0, 1, 16383, 16384, 16385, 65536
+    let t: i32 = 0;
+    while (t < 6) {
+        let len: i32 = 0;
+        if (t == 0) { len = 0; }
+        if (t == 1) { len = 1; }
+        if (t == 2) { len = 16383; }
+        if (t == 3) { len = 16384; }
+        if (t == 4) { len = 16385; }
+        if (t == 5) { len = 65536; }
+        let elen: i32 = encode_zlib_stored(buf, len, enc, 65600);
+        if (elen < 11) {
+            return 0;
+        }
+        let dlen: i32 = decode_zlib_stored(enc, elen, dec, 65536);
+        if (dlen != len) {
+            return 0;
+        }
+        if (buffers_equal(buf, dec, len) == 0) {
+            return 0;
+        }
+        t = t + 1;
+    }
+
+    // Negative check: corrupting NLEN or Adler-32 trailer MUST be rejected.
+    let elen64: i32 = encode_zlib_stored(buf, 65536, enc, 65600);
+    if (elen64 != 65562) {
+        return 0;
+    }
+    unsafe {
+        let orig_nlen: u8 = enc[5];
+        enc[5] = (((orig_nlen as i64) ^ 1) & 255) as u8;
+        if (decode_zlib_stored(enc, elen64, dec, 65536) != (0 - 1)) {
+            return 0;
+        }
+        enc[5] = orig_nlen;
+
+        let orig_tr: u8 = enc[elen64 - 1];
+        enc[elen64 - 1] = (((orig_tr as i64) ^ 1) & 255) as u8;
+        if (decode_zlib_stored(enc, elen64, dec, 65536) != (0 - 1)) {
+            return 0;
+        }
+        enc[elen64 - 1] = orig_tr;
+    }
+    return 1;
+}
+
+fn run_verify_mode() i32 {
+    let ok: i32 = 1;
+    unsafe {
+        let buf: *u8 = _zag_malloc(65536) as *u8;
+        let enc: *u8 = _zag_malloc(65600) as *u8;
+        let dec: *u8 = _zag_malloc(65536) as *u8;
+        if (verify_obligation_bounds() == 0) { ok = 0; }
+        if (verify_obligation_modular_invariant() == 0) { ok = 0; }
+        if (verify_obligation_barrett_equiv(buf) == 0) { ok = 0; }
+        if (verify_obligation_roundtrip(buf, enc, dec) == 0) { ok = 0; }
+        _zag_free(buf as *i8);
+        _zag_free(enc as *i8);
+        _zag_free(dec as *i8);
+    }
+    if (ok == 0) {
+        _zag_println("WORKLOAD=adler32_roundtrip MODE=verify VERIFIED=0");
+        return 1;
+    }
+    _zag_println("WORKLOAD=adler32_roundtrip MODE=verify OBLIGATIONS=4/4 VERIFIED=1");
+    return 0;
+}
+
+fn run_bench_mode(iters: i64) i32 {
+    if (iters < 1) {
+        return 2;
+    }
+    let state: i64 = 1;
+    let seed: i64 = 305419896;
+    let ok: i32 = 1;
+    unsafe {
+        let buf: *u8 = _zag_malloc(65536) as *u8;
+        let enc: *u8 = _zag_malloc(65600) as *u8;
+        let dec: *u8 = _zag_malloc(65536) as *u8;
+        let it: i64 = 0;
+        while (it < iters) {
+            seed = fill_corpus_block(seed, buf, 65536);
+            let elen: i32 = encode_zlib_stored(buf, 65536, enc, 65600);
+            if (elen != 65562) {
+                ok = 0;
+            }
+            let dlen: i32 = decode_zlib_stored(enc, elen, dec, 65536);
+            if (dlen != 65536) {
+                ok = 0;
+            }
+            if (buffers_equal(buf, dec, 65536) == 0) {
+                ok = 0;
+            }
+            state = adler32_update_fast(state, dec, 65536);
+            if (it == 0 && state != 2040763344) {
+                ok = 0;
+            }
+            it = it + 1;
+        }
+        _zag_free(buf as *i8);
+        _zag_free(enc as *i8);
+        _zag_free(dec as *i8);
+    }
+
+    if (iters == 1 && state != 2040763344) { ok = 0; }
+    if (iters == 8 && state != 1710966212) { ok = 0; }
+    if (iters == 16 && state != 1136594567) { ok = 0; }
+    if (iters == 64 && state != 4167149232) { ok = 0; }
+    if (iters == 128 && state != 50600257) { ok = 0; }
+    if (iters == 256 && state != 1962244330) { ok = 0; }
+
+    if (ok == 0) {
+        _zag_println("WORKLOAD=adler32_roundtrip VERIFIED=0");
+        return 1;
+    }
+
+    let total_bytes: i64 = iters * 65536;
+    let l1: []u8 = _zag_str_concat("WORKLOAD=adler32_roundtrip CHECKSUM=", _zag_i64_to_str(state));
+    let l2: []u8 = _zag_str_concat(l1, " BYTES=");
+    let l3: []u8 = _zag_str_concat(l2, _zag_i64_to_str(total_bytes));
+    let l4: []u8 = _zag_str_concat(l3, " VERIFIED=1");
+    _zag_println(l4);
+    return 0;
+}
+
+fn main() i32 {
+    let argc: i32 = _zag_argc();
+    if (argc >= 2) {
+        let mode: []u8 = _zag_arg(1);
+        if (@strEq(mode, "--verify")) {
+            return run_verify_mode();
+        }
+        if (@strEq(mode, "--bench")) {
+            let iters: i64 = 64;
+            if (argc >= 3) {
+                iters = parse_i64(_zag_arg(2));
+            }
+            return run_bench_mode(iters);
+        }
+    }
+    return run_bench_mode(64);
+}

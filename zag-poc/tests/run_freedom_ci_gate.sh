@@ -404,6 +404,26 @@ check_wave9a_integration() {
     ZNC="$ZNC" bash tests/run_freedom_integration.sh
 }
 
+
+# ── Wave 10A/10B/10C: Autonomous Discovery, Unified Synergy & Equiv Rattle ───
+
+check_wave10a_ablation() {
+    [ -f docs/WAVE10_KNOWLEDGE_AUDIT.md ] || { echo "missing docs/WAVE10_KNOWLEDGE_AUDIT.md"; return 1; }
+    [ -f selfhost/freedom_ablation_discover.zag ] || { echo "missing selfhost/freedom_ablation_discover.zag"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave10_ablation.sh
+}
+
+check_wave10b_synergy() {
+    [ -f docs/WAVE10_UNIFIED_SYNERGY.md ] || { echo "missing docs/WAVE10_UNIFIED_SYNERGY.md"; return 1; }
+    [ -f selfhost/freedom_unified_synergy.zag ] || { echo "missing selfhost/freedom_unified_synergy.zag"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave10_synergy.sh
+}
+
+check_wave10c_equiv_rattle() {
+    [ -f docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md ] || { echo "missing docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md"; return 1; }
+    bash benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh         --znc "$ZNC" --runs 3 --out "$WORK/wave10c_equiv_report.md"
+}
+
 # ═════════════════════════════════════════════════════════════════════════════
 # Execute Full Freedom-Space & Wave 5–8 CI Scorecard
 # ═════════════════════════════════════════════════════════════════════════════
@@ -450,6 +470,17 @@ elif [ "${ZAG_REQUIRE_FREEDOM_INTEGRATION:-0}" = "1" ]; then
 else
     echo "  --  Wave 9A: tests/run_freedom_integration.sh not present yet (auto-enabled once Wave 9A lands)"
     SKIP=$((SKIP + 1))
+fi
+
+
+if [ -f tests/run_wave10_ablation.sh ]; then
+    run_component "Wave 10A: Knowledge Audit, Progressive Ablation & Novel Discovery" check_wave10a_ablation
+fi
+if [ -f tests/run_wave10_synergy.sh ]; then
+    run_component "Wave 10B: Unified 5-Pillar Synergy & 3 Integrated Programs" check_wave10b_synergy
+fi
+if [ -f benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh ]; then
+    run_component "Wave 10C: Equivalent-Workload Rattle vs. Zag Competition" check_wave10c_equiv_rattle
 fi
 
 echo "════ freedom-ci-gate pass=$PASS fail=$FAIL skip=$SKIP ════"

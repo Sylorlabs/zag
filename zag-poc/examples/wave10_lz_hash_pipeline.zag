@@ -1,0 +1,520 @@
+// examples/wave10_lz_hash_pipeline.zag
+//
+// Wave 10B Integrated Program #3:
+//   LZ77 Hash-Chain Lossless Compressor + Decompressor + Adler-32 Integrity Pipeline
+//
+// Demonstrates ALL FIVE Unified Synergy Pillars working together in one real
+// end-to-end systems pipeline:
+//   - Pillar 1 (Freedom)   : Hash-chain ring buffer over caller-owned workspace.
+//   - Pillar 2 (Microarch) : Eliminates O(window) scan, `imul`, and `%` divisions.
+//   - Pillar 3 (Effects)   : `@noalloc @realtime` hot match-finder & decoder.
+//   - Pillar 4 (Synthesis) : Derived Lemma #3 — exact shift-add multiplication by
+//                            65599 (`(k << 16) + (k << 6) - k`) + `& 4095` mask.
+//   - Pillar 5 (Reuse)     : Automatically REUSES Lemma #1 (Barrett mod-65521 from
+//                            Program #1) for frame integrity AND Lemma #2 (branchless
+//                            min from Program #2) for match-length clamping!
+//
+// Token format (byte-aligned, 100% lossless):
+//   - Header byte h < 128 : literal run of (h + 1) raw bytes (1..128)
+//   - Header byte h >= 128: back-reference match of length (h - 128) + 3 (3..130),
+//                           followed by 2-byte big-endian distance (1..2048).
+//
+// CLI modes:
+//   --mode verify  (default) : Verify lossless round-trip & Adler-32 match for both kernels
+//   --mode naive             : Benchmark naive O(window) + `% 4093` pipeline (20 x 32 KiB)
+//   --mode unified           : Benchmark unified shift-add + reused Barrett pipeline (20 x 32 KiB)
+
+@import("../std/list.zag")
+
+// ── Reused Lemma #1 (from Program #1): Exact Barrett mod-65521 ───────────────
+fn lz_barrett_mod_65521(x: i64) i64 @pure @noalloc @realtime {
+    let q: i64 = (x * 1073987640) >> 46;
+    let r: i64 = x - (q * 65521);
+    if (r >= 65521) {
+        r = r - 65521;
+    }
+    return r;
+}
+
+// ── Reused Lemma #2 (from Program #2): Branchless Signed Min ─────────────────
+fn lz_bmin_i32(a: i32, b: i32) i32 @pure @noalloc @realtime {
+    let aa: i64 = a as i64;
+    let bb: i64 = b as i64;
+    let d: i64 = aa - bb;
+    let mask: i64 = d >> 63;
+    return (bb + (d & mask)) as i32;
+}
+
+// ── Derived Lemma #3: Shift-Add Constant Multiply (C = 65599) + Pow2 Mask ────
+// Exact identity: k * 65599 === (k << 16) + (k << 6) - k  (zero imul, zero div!)
+fn lz_shiftadd_hash3(b0: u8, b1: u8, b2: u8) i32 @pure @noalloc @realtime {
+    let k: i64 = ((b0 as i64) << 16) | ((b1 as i64) << 8) | (b2 as i64);
+    let t: i64 = (k << 16) + (k << 6) - k;
+    return (((t ^ (t >> 12)) + (t << 3)) & 4095) as i32;
+}
+
+// ── Reused Integrity Checksum: Barrett Adler-32 (@noalloc @realtime) ─────────
+fn lz_adler32_unified(buf: *u8, n: i32) i64 @noalloc @realtime {
+    let s1: i64 = 1;
+    let s2: i64 = 0;
+    let idx: i32 = 0;
+    while (idx < n) {
+        let chunk: i32 = n - idx;
+        if (chunk > 5552) { chunk = 5552; }
+        let end: i32 = idx + chunk;
+        while (idx < end) {
+            s1 = s1 + (buf[idx] as i64);
+            s2 = s2 + s1;
+            idx = idx + 1;
+        }
+        s1 = lz_barrett_mod_65521(s1);
+        s2 = lz_barrett_mod_65521(s2);
+    }
+    return ((s2 << 16) | s1) & 4294967295;
+}
+
+fn lz_adler32_naive(buf: *u8, n: i32) i64 @noalloc @realtime {
+    let s1: i64 = 1;
+    let s2: i64 = 0;
+    let i: i32 = 0;
+    while (i < n) {
+        s1 = (s1 + (buf[i] as i64)) % 65521;
+        s2 = (s2 + s1) % 65521;
+        i = i + 1;
+    }
+    return ((s2 << 16) | s1) & 4294967295;
+}
+
+// ── Naive Compressor: O(window) Linear Scan + `% 4093` Prime Modulo Hashing ──
+fn lz_compress_naive(src: *u8, n: i32, out: *u8, prime_tbl: *i64) i32 @noalloc {
+    let window: i32 = 2048;
+    let max_match: i32 = 130;
+    let out_pos: i32 = 0;
+    let lit_start: i32 = 0;
+    let lit_len: i32 = 0;
+
+    let ti: i32 = 0;
+    while (ti < 4093) {
+        prime_tbl[ti] = (0 - 1) as i64;
+        ti = ti + 1;
+    }
+
+    let i: i32 = 0;
+    while (i < n) {
+        let best_len: i32 = 0;
+        let best_dist: i32 = 0;
+
+        if ((i + 3) <= n) {
+            // Naive prime-modulo hash probe (% 4093 triggers hardware idiv every byte!)
+            let h_naive: i64 = (((src[i] as i64) * 65599) + ((src[i + 1] as i64) * 257) + (src[i + 2] as i64)) % 4093;
+            prime_tbl[h_naive as i32] = i as i64;
+
+            let start: i32 = i - window;
+            if (start < 0) { start = 0; }
+            let cand: i32 = i - 1;
+            while (cand >= start) {
+                if (src[cand] == src[i] && src[cand + 1] == src[i + 1] && src[cand + 2] == src[i + 2]) {
+                    let ml: i32 = 3;
+                    let limit: i32 = n - i;
+                    if (limit > max_match) { limit = max_match; }
+                    while (ml < limit && src[cand + ml] == src[i + ml]) {
+                        ml = ml + 1;
+                    }
+                    if (ml > best_len) {
+                        best_len = ml;
+                        best_dist = i - cand;
+                        if (best_len == max_match) {
+                            cand = start;
+                        }
+                    }
+                }
+                cand = cand - 1;
+            }
+        }
+
+        if (best_len >= 3) {
+            if (lit_len > 0) {
+                out[out_pos] = (lit_len - 1) as u8;
+                out_pos = out_pos + 1;
+                let li: i32 = 0;
+                while (li < lit_len) {
+                    out[out_pos] = src[lit_start + li];
+                    out_pos = out_pos + 1;
+                    li = li + 1;
+                }
+                lit_len = 0;
+            }
+            out[out_pos] = (128 + (best_len - 3)) as u8;
+            out[out_pos + 1] = ((best_dist >> 8) & 255) as u8;
+            out[out_pos + 2] = (best_dist & 255) as u8;
+            out_pos = out_pos + 3;
+            i = i + best_len;
+        } else {
+            if (lit_len == 0) { lit_start = i; }
+            lit_len = lit_len + 1;
+            if (lit_len == 128) {
+                out[out_pos] = 127 as u8;
+                out_pos = out_pos + 1;
+                let li: i32 = 0;
+                while (li < 128) {
+                    out[out_pos] = src[lit_start + li];
+                    out_pos = out_pos + 1;
+                    li = li + 1;
+                }
+                lit_len = 0;
+            }
+            i = i + 1;
+        }
+    }
+
+    if (lit_len > 0) {
+        out[out_pos] = (lit_len - 1) as u8;
+        out_pos = out_pos + 1;
+        let li: i32 = 0;
+        while (li < lit_len) {
+            out[out_pos] = src[lit_start + li];
+            out_pos = out_pos + 1;
+            li = li + 1;
+        }
+    }
+    return out_pos;
+}
+
+// ── Unified 5-Pillar Compressor: Shift-Add Hash + Pow2 Mask + Ring Buffer ────
+fn lz_compress_unified(src: *u8, n: i32, out: *u8, head: *i64, prev: *i64) i32 @noalloc @realtime {
+    let window: i32 = 2048;
+    let max_match: i32 = 130;
+    let out_pos: i32 = 0;
+    let lit_start: i32 = 0;
+    let lit_len: i32 = 0;
+
+    let hi: i32 = 0;
+    while (hi < 4096) {
+        head[hi] = (0 - 1) as i64;
+        hi = hi + 1;
+    }
+    let pi: i32 = 0;
+    while (pi < 2048) {
+        prev[pi] = (0 - 1) as i64;
+        pi = pi + 1;
+    }
+
+    let i: i32 = 0;
+    while (i < n) {
+        let best_len: i32 = 0;
+        let best_dist: i32 = 0;
+
+        if ((i + 3) <= n) {
+            let h: i32 = lz_shiftadd_hash3(src[i], src[i + 1], src[i + 2]);
+            let cand: i32 = head[h] as i32;
+            prev[i & 2047] = cand as i64;
+            head[h] = i as i64;
+
+            // Reuses Lemma #2 (branchless min) for match-length clamping!
+            let limit: i32 = lz_bmin_i32(n - i, max_match);
+            let steps: i32 = 0;
+            while (cand >= 0 && (i - cand) <= window && steps < 16) {
+                if (src[cand] == src[i] && src[cand + 1] == src[i + 1] && src[cand + 2] == src[i + 2]) {
+                    let ml: i32 = 3;
+                    while (ml < limit && src[cand + ml] == src[i + ml]) {
+                        ml = ml + 1;
+                    }
+                    if (ml > best_len) {
+                        best_len = ml;
+                        best_dist = i - cand;
+                        if (best_len == limit) {
+                            steps = 16;
+                        }
+                    }
+                }
+                let nxt: i32 = prev[cand & 2047] as i32;
+                if (nxt >= cand) {
+                    cand = 0 - 1;
+                } else {
+                    cand = nxt;
+                }
+                steps = steps + 1;
+            }
+        }
+
+        if (best_len >= 3) {
+            if (lit_len > 0) {
+                out[out_pos] = (lit_len - 1) as u8;
+                out_pos = out_pos + 1;
+                let li: i32 = 0;
+                while (li < lit_len) {
+                    out[out_pos] = src[lit_start + li];
+                    out_pos = out_pos + 1;
+                    li = li + 1;
+                }
+                lit_len = 0;
+            }
+            out[out_pos] = (128 + (best_len - 3)) as u8;
+            out[out_pos + 1] = ((best_dist >> 8) & 255) as u8;
+            out[out_pos + 2] = (best_dist & 255) as u8;
+            out_pos = out_pos + 3;
+
+            let k: i32 = 1;
+            while (k < best_len && (i + k + 3) <= n) {
+                let hk: i32 = lz_shiftadd_hash3(src[i + k], src[i + k + 1], src[i + k + 2]);
+                prev[(i + k) & 2047] = head[hk];
+                head[hk] = (i + k) as i64;
+                k = k + 1;
+            }
+            i = i + best_len;
+        } else {
+            if (lit_len == 0) { lit_start = i; }
+            lit_len = lit_len + 1;
+            if (lit_len == 128) {
+                out[out_pos] = 127 as u8;
+                out_pos = out_pos + 1;
+                let li: i32 = 0;
+                while (li < 128) {
+                    out[out_pos] = src[lit_start + li];
+                    out_pos = out_pos + 1;
+                    li = li + 1;
+                }
+                lit_len = 0;
+            }
+            i = i + 1;
+        }
+    }
+
+    if (lit_len > 0) {
+        out[out_pos] = (lit_len - 1) as u8;
+        out_pos = out_pos + 1;
+        let li: i32 = 0;
+        while (li < lit_len) {
+            out[out_pos] = src[lit_start + li];
+            out_pos = out_pos + 1;
+            li = li + 1;
+        }
+    }
+    return out_pos;
+}
+
+// ── Zero-Allocation Lossless LZ77 Decompressor (@noalloc @realtime) ──────────
+fn lz_decompress(comp: *u8, comp_len: i32, dst: *u8, max_dst: i32) i32 @noalloc @realtime {
+    let p: i32 = 0;
+    let dp: i32 = 0;
+    while (p < comp_len) {
+        let hdr: i32 = comp[p] as i32;
+        p = p + 1;
+        if (hdr < 128) {
+            let cnt: i32 = hdr + 1;
+            let k: i32 = 0;
+            while (k < cnt && dp < max_dst && p < comp_len) {
+                dst[dp] = comp[p];
+                dp = dp + 1;
+                p = p + 1;
+                k = k + 1;
+            }
+        } else {
+            let ml: i32 = (hdr - 128) + 3;
+            if ((p + 1) >= comp_len) { return 0 - 1; }
+            let dist: i32 = ((comp[p] as i32) << 8) | (comp[p + 1] as i32);
+            p = p + 2;
+            if (dist <= 0 || dist > dp) { return 0 - 1; }
+            let k: i32 = 0;
+            while (k < ml && dp < max_dst) {
+                dst[dp] = dst[dp - dist];
+                dp = dp + 1;
+                k = k + 1;
+            }
+        }
+    }
+    return dp;
+}
+
+fn lz_buffers_equal(a: *u8, b: *u8, n: i32) i32 @pure @noalloc @realtime {
+    let i: i32 = 0;
+    while (i < n) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ── Deterministic 32 KiB Structured Telemetry Payload Generator ──────────────
+fn lz_write_slice(dst: *u8, pos: *i32, limit: i32, s: []u8) void @noalloc @realtime {
+    let i: i32 = 0;
+    while (i < s.len && pos.* < limit) {
+        dst[pos.*] = s[i];
+        pos.* = pos.* + 1;
+        i = i + 1;
+    }
+}
+
+fn lz_write_digits(dst: *u8, pos: *i32, limit: i32, val: i32, width: i32) void @noalloc @realtime {
+    let div: i32 = 1;
+    let w: i32 = 1;
+    while (w < width) {
+        div = div * 10;
+        w = w + 1;
+    }
+    while (div >= 1 && pos.* < limit) {
+        let d: i32 = (val / div) % 10;
+        dst[pos.*] = (48 + d) as u8;
+        pos.* = pos.* + 1;
+        div = div / 10;
+    }
+}
+
+fn lz_fill_telemetry(buf: *u8, n: i32) void @noalloc @realtime {
+    let tmpl: []u8 = "{\"node\":\"zag-rt-04\",\"sensor\":\"imu_accel\",\"status\":\"OK\",\"crc\":\"barrett65521\",\"seq\":";
+    let mid: []u8 = ",\"val\":";
+    let tail: []u8 = "}\n";
+    let pos: i32 = 0;
+    let frame: i32 = 0;
+    while (pos < n) {
+        lz_write_slice(buf, &pos, n, tmpl);
+        lz_write_digits(buf, &pos, n, frame, 4);
+        lz_write_slice(buf, &pos, n, mid);
+        let sensor_val: i32 = ((frame * 37) + 13) % 997;
+        lz_write_digits(buf, &pos, n, sensor_val, 3);
+        lz_write_slice(buf, &pos, n, tail);
+        frame = frame + 1;
+    }
+}
+
+fn lz_parse_cli_mode() i32 {
+    let mode: i32 = 0;
+    let argc: i32 = _zag_argc();
+    let i: i32 = 1;
+    while (i < argc) {
+        let a: []u8 = _zag_arg(i);
+        if (@strEq(a, "--mode") && (i + 1) < argc) {
+            let v: []u8 = _zag_arg(i + 1);
+            if (@strEq(v, "naive")) { mode = 1; }
+            else if (@strEq(v, "unified")) { mode = 2; }
+            else if (@strEq(v, "verify")) { mode = 0; }
+            i = i + 1;
+        } else if (@strEq(a, "--mode=naive")) {
+            mode = 1;
+        } else if (@strEq(a, "--mode=unified")) {
+            mode = 2;
+        } else if (@strEq(a, "--mode=verify")) {
+            mode = 0;
+        }
+        i = i + 1;
+    }
+    return mode;
+}
+
+fn main() i32 {
+    let mode: i32 = lz_parse_cli_mode();
+    let src_len: i32 = 32768;
+    let max_comp: i32 = 40960;
+    let bench_iters: i32 = 20;
+
+    let raw_src: *i8 = _zag_malloc(src_len);
+    let raw_comp_n: *i8 = _zag_malloc(max_comp);
+    let raw_comp_u: *i8 = _zag_malloc(max_comp);
+    let raw_dec: *i8 = _zag_malloc(src_len);
+    let raw_head: *i8 = _zag_malloc(4096 * @sizeOf[i64]());
+    let raw_prev: *i8 = _zag_malloc(2048 * @sizeOf[i64]());
+    let raw_prime: *i8 = _zag_malloc(4093 * @sizeOf[i64]());
+
+    let src: *u8 = raw_src as *u8;
+    let comp_n: *u8 = raw_comp_n as *u8;
+    let comp_u: *u8 = raw_comp_u as *u8;
+    let dec: *u8 = raw_dec as *u8;
+    let head: *i64 = raw_head as *i64;
+    let prev: *i64 = raw_prev as *i64;
+    let prime_tbl: *i64 = raw_prime as *i64;
+
+    lz_fill_telemetry(src, src_len);
+
+    if (mode == 0) {
+        let fail: i32 = 0;
+        let src_adler: i64 = lz_adler32_unified(src, src_len);
+        let src_adler_n: i64 = lz_adler32_naive(src, src_len);
+        if (src_adler != src_adler_n || src_adler != 868675876) {
+            fail = fail + 1;
+        }
+
+        let cn_len: i32 = lz_compress_naive(src, src_len, comp_n, prime_tbl);
+        let dn_len: i32 = lz_decompress(comp_n, cn_len, dec, src_len);
+        if (dn_len != src_len || lz_buffers_equal(src, dec, src_len) != 1) {
+            fail = fail + 1;
+        }
+        let dn_adler: i64 = lz_adler32_naive(dec, dn_len);
+        if (dn_adler != src_adler) {
+            fail = fail + 1;
+        }
+
+        let cu_len: i32 = lz_compress_unified(src, src_len, comp_u, head, prev);
+        let du_len: i32 = lz_decompress(comp_u, cu_len, dec, src_len);
+        if (du_len != src_len || lz_buffers_equal(src, dec, src_len) != 1) {
+            fail = fail + 1;
+        }
+        let du_adler: i64 = lz_adler32_unified(dec, du_len);
+        if (du_adler != src_adler) {
+            fail = fail + 1;
+        }
+
+        _zag_print("lz77-verify: raw_bytes=");
+        _zag_print(_zag_i64_to_str(src_len as i64));
+        _zag_print(" naive_comp=");
+        _zag_print(_zag_i64_to_str(cn_len as i64));
+        _zag_print(" unified_comp=");
+        _zag_print(_zag_i64_to_str(cu_len as i64));
+        _zag_print(" adler32=");
+        _zag_print(_zag_i64_to_str(du_adler));
+        _zag_print(" fail=");
+        _zag_println(_zag_i64_to_str(fail as i64));
+
+        _zag_free(raw_prime);
+        _zag_free(raw_prev);
+        _zag_free(raw_head);
+        _zag_free(raw_dec);
+        _zag_free(raw_comp_u);
+        _zag_free(raw_comp_n);
+        _zag_free(raw_src);
+        if (fail == 0) { return 0; }
+        return 1;
+    }
+
+    let total_raw: i64 = 0;
+    let total_comp: i64 = 0;
+    let last_adler: i64 = 0;
+    let it: i32 = 0;
+    while (it < bench_iters) {
+        let clen: i32 = 0;
+        let dlen: i32 = 0;
+        let csum: i64 = 0;
+        if (mode == 2) {
+            clen = lz_compress_unified(src, src_len, comp_u, head, prev);
+            dlen = lz_decompress(comp_u, clen, dec, src_len);
+            csum = lz_adler32_unified(dec, dlen);
+        } else {
+            clen = lz_compress_naive(src, src_len, comp_n, prime_tbl);
+            dlen = lz_decompress(comp_n, clen, dec, src_len);
+            csum = lz_adler32_naive(dec, dlen);
+        }
+        total_raw = total_raw + (src_len as i64);
+        total_comp = total_comp + (clen as i64);
+        last_adler = csum;
+        it = it + 1;
+    }
+
+    if (mode == 2) {
+        _zag_print("lz77-unified: raw_bytes=");
+    } else {
+        _zag_print("lz77-naive: raw_bytes=");
+    }
+    _zag_print(_zag_i64_to_str(total_raw));
+    _zag_print(" comp_bytes=");
+    _zag_print(_zag_i64_to_str(total_comp));
+    _zag_print(" adler32=");
+    _zag_println(_zag_i64_to_str(last_adler));
+
+    _zag_free(raw_prime);
+    _zag_free(raw_prev);
+    _zag_free(raw_head);
+    _zag_free(raw_dec);
+    _zag_free(raw_comp_u);
+    _zag_free(raw_comp_n);
+    _zag_free(raw_src);
+    return 0;
+}

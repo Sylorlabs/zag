@@ -1,0 +1,372 @@
+// examples/wave10_branchless_ray_packet.zag
+//
+// Wave 10B Integrated Program #2:
+//   3D Ray-AABB & Ray-Sphere Packet Intersection Engine
+//
+// Demonstrates the Unified 5-Pillar Optimization result in a real native binary:
+//   - Hard programmer contract: @noalloc @realtime on all ray-tracing kernels.
+//   - Fixed-point exact reciprocal geometry with SCALE = 720720 = LCM(1..16):
+//     every ray direction component divides SCALE with zero remainder, so
+//     `((b - o) * SCALE) / d === (b - o) * (SCALE / d)` with 100% bit-exact
+//     equivalence and zero floating-point rounding drift!
+//   - Naive kernel (`ray_trace_packet_naive`): 6 hardware `idiv` + 9 data-dependent
+//     branches per AABB test + per-object `dot(d,d)` recomputation.
+//   - Unified-derived kernel (`ray_trace_packet_unified`): hoists exact reciprocals
+//     & `dot(d,d)` once per ray + applies derived Lemma #2 (branchless signed i64
+//     `min`/`max` via arithmetic right shift `>> 63`) to prune AABB slabs without
+//     branch mispredicts.
+//
+// CLI modes:
+//   --mode verify  (default) : Verify bit-exact hit count & distance hash (32,768 rays x 16 objects)
+//   --mode naive             : Benchmark naive kernel over 8 packets (262,144 rays, 4.19M tests)
+//   --mode unified           : Benchmark unified kernel over 8 packets (262,144 rays, 4.19M tests)
+
+@import("../std/list.zag")
+
+struct RaySphere {
+    cx: i64,
+    cy: i64,
+    cz: i64,
+    r_sq: i64,
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+    min_z: i64,
+    max_z: i64,
+}
+
+// ── Derived Lemma #2: Branchless Signed i64 Min / Max ────────────────────────
+fn ray_bmin_i64(a: i64, b: i64) i64 @pure @noalloc @realtime {
+    let d: i64 = a - b;
+    let mask: i64 = d >> 63;
+    return b + (d & mask);
+}
+
+fn ray_bmax_i64(a: i64, b: i64) i64 @pure @noalloc @realtime {
+    let d: i64 = a - b;
+    let mask: i64 = d >> 63;
+    return a - (d & mask);
+}
+
+fn ray_hash_step(h: i64, v: i64) i64 @pure @noalloc @realtime {
+    let masked: i64 = v & 2147483647;
+    return (((h ^ masked) * 131) + 17) & 2147483647;
+}
+
+// ── Scene & Ray Direction Initialization (Zero Heap Alloc) ───────────────────
+fn ray_init_dirs(dirs: *i64) void @noalloc @realtime {
+    let i: i32 = 0;
+    while (i < 16) {
+        dirs[i] = (i as i64) - 16;         // -16 .. -1
+        dirs[i + 16] = (i as i64) + 1;     // +1 .. +16
+        i = i + 1;
+    }
+}
+
+fn ray_init_spheres(spheres: *RaySphere, n: i32) void @noalloc @realtime {
+    let i: i32 = 0;
+    while (i < n) {
+        let ii: i64 = i as i64;
+        let cx: i64 = ((ii % 4) * 240) - 360;
+        let cy: i64 = (((ii / 4) % 4) * 240) - 360;
+        let cz: i64 = 600 + (ii * 45);
+        let r: i64 = 70 + ((ii % 5) * 18);
+        spheres[i] = RaySphere{
+            .cx = cx,
+            .cy = cy,
+            .cz = cz,
+            .r_sq = r * r,
+            .min_x = cx - r,
+            .max_x = cx + r,
+            .min_y = cy - r,
+            .max_y = cy + r,
+            .min_z = cz - r,
+            .max_z = cz + r,
+        };
+        i = i + 1;
+    }
+}
+
+// ── Naive Kernel: Per-AABB Divisions + Branching Slab Tests ──────────────────
+fn ray_trace_packet_naive(
+    spheres: *RaySphere,
+    n_spheres: i32,
+    dirs: *i64,
+    out_hits: *i64,
+    out_hash: *i64
+) void @noalloc @realtime {
+    let scale: i64 = 720720;
+    let hits: i64 = 0;
+    let dist_hash: i64 = 1234567;
+
+    let pz: i32 = 0;
+    while (pz < 8) {
+        let py: i32 = 0;
+        while (py < 64) {
+            let px: i32 = 0;
+            while (px < 64) {
+                let ox: i64 = (((px as i64) - 32) * 8) + ((pz as i64) * 3);
+                let oy: i64 = (((py as i64) - 32) * 8) - ((pz as i64) * 2);
+                let oz: i64 = 0;
+                let dx: i64 = dirs[(px + (pz * 3)) & 31];
+                let dy: i64 = dirs[(py + (pz * 5)) & 31];
+                let dz: i64 = 1 + (((px + py + pz) & 15) as i64);
+
+                let best_t: i64 = 2000000000000;
+                let hit_any: i32 = 0;
+
+                let si: i32 = 0;
+                while (si < n_spheres) {
+                    let s: RaySphere = spheres[si];
+
+                    // 6 hardware divisions + 3 swap branches + 4 min/max branches per AABB
+                    let t0x: i64 = ((s.min_x - ox) * scale) / dx;
+                    let t1x: i64 = ((s.max_x - ox) * scale) / dx;
+                    if (t0x > t1x) {
+                        let tmp: i64 = t0x;
+                        t0x = t1x;
+                        t1x = tmp;
+                    }
+                    let t0y: i64 = ((s.min_y - oy) * scale) / dy;
+                    let t1y: i64 = ((s.max_y - oy) * scale) / dy;
+                    if (t0y > t1y) {
+                        let tmp: i64 = t0y;
+                        t0y = t1y;
+                        t1y = tmp;
+                    }
+                    let t0z: i64 = ((s.min_z - oz) * scale) / dz;
+                    let t1z: i64 = ((s.max_z - oz) * scale) / dz;
+                    if (t0z > t1z) {
+                        let tmp: i64 = t0z;
+                        t0z = t1z;
+                        t1z = tmp;
+                    }
+
+                    let tmin: i64 = t0x;
+                    if (t0y > tmin) { tmin = t0y; }
+                    if (t0z > tmin) { tmin = t0z; }
+                    let tmax: i64 = t1x;
+                    if (t1y < tmax) { tmax = t1y; }
+                    if (t1z < tmax) { tmax = t1z; }
+
+                    if (tmax >= tmin && tmax >= 0) {
+                        let ocx: i64 = ox - s.cx;
+                        let ocy: i64 = oy - s.cy;
+                        let ocz: i64 = oz - s.cz;
+                        let a: i64 = (dx * dx) + (dy * dy) + (dz * dz);
+                        let b: i64 = (ocx * dx) + (ocy * dy) + (ocz * dz);
+                        let c: i64 = (ocx * ocx) + (ocy * ocy) + (ocz * ocz) - s.r_sq;
+                        let disc: i64 = (b * b) - (a * c);
+                        if (disc >= 0 && b < 0) {
+                            let t_approx: i64 = ((0 - b) * scale) / a;
+                            if (t_approx < best_t) {
+                                best_t = t_approx;
+                                hit_any = 1;
+                            }
+                        }
+                    }
+                    si = si + 1;
+                }
+
+                if (hit_any == 1) {
+                    hits = hits + 1;
+                    dist_hash = ray_hash_step(dist_hash, best_t);
+                }
+                px = px + 1;
+            }
+            py = py + 1;
+        }
+        pz = pz + 1;
+    }
+
+    out_hits.* = hits;
+    out_hash.* = dist_hash;
+}
+
+// ── Unified 5-Pillar Kernel: Hoisted Exact Reciprocal + Branchless Slab Min/Max ──
+fn ray_trace_packet_unified(
+    spheres: *RaySphere,
+    n_spheres: i32,
+    dirs: *i64,
+    out_hits: *i64,
+    out_hash: *i64
+) void @noalloc @realtime {
+    let scale: i64 = 720720;
+    let hits: i64 = 0;
+    let dist_hash: i64 = 1234567;
+
+    let pz: i32 = 0;
+    while (pz < 8) {
+        let py: i32 = 0;
+        while (py < 64) {
+            let px: i32 = 0;
+            while (px < 64) {
+                let ox: i64 = (((px as i64) - 32) * 8) + ((pz as i64) * 3);
+                let oy: i64 = (((py as i64) - 32) * 8) - ((pz as i64) * 2);
+                let oz: i64 = 0;
+                let dx: i64 = dirs[(px + (pz * 3)) & 31];
+                let dy: i64 = dirs[(py + (pz * 5)) & 31];
+                let dz: i64 = 1 + (((px + py + pz) & 15) as i64);
+
+                // Hoist exact reciprocals and dot(d, d) ONCE per ray (32x fewer divisions)
+                let inv_dx: i64 = scale / dx;
+                let inv_dy: i64 = scale / dy;
+                let inv_dz: i64 = scale / dz;
+                let a: i64 = (dx * dx) + (dy * dy) + (dz * dz);
+
+                let best_t: i64 = 2000000000000;
+                let hit_any: i32 = 0;
+
+                let si: i32 = 0;
+                while (si < n_spheres) {
+                    let s: RaySphere = spheres[si];
+
+                    let tx0: i64 = (s.min_x - ox) * inv_dx;
+                    let tx1: i64 = (s.max_x - ox) * inv_dx;
+                    let ty0: i64 = (s.min_y - oy) * inv_dy;
+                    let ty1: i64 = (s.max_y - oy) * inv_dy;
+                    let tz0: i64 = (s.min_z - oz) * inv_dz;
+                    let tz1: i64 = (s.max_z - oz) * inv_dz;
+
+                    // Derived Lemma #2: 100% branchless slab min/max
+                    let tmin: i64 = ray_bmax_i64(
+                        ray_bmax_i64(ray_bmin_i64(tx0, tx1), ray_bmin_i64(ty0, ty1)),
+                        ray_bmin_i64(tz0, tz1)
+                    );
+                    let tmax: i64 = ray_bmin_i64(
+                        ray_bmin_i64(ray_bmax_i64(tx0, tx1), ray_bmax_i64(ty0, ty1)),
+                        ray_bmax_i64(tz0, tz1)
+                    );
+
+                    if (tmax >= tmin && tmax >= 0) {
+                        let ocx: i64 = ox - s.cx;
+                        let ocy: i64 = oy - s.cy;
+                        let ocz: i64 = oz - s.cz;
+                        let b: i64 = (ocx * dx) + (ocy * dy) + (ocz * dz);
+                        let c: i64 = (ocx * ocx) + (ocy * ocy) + (ocz * ocz) - s.r_sq;
+                        let disc: i64 = (b * b) - (a * c);
+                        if (disc >= 0 && b < 0) {
+                            let t_approx: i64 = ((0 - b) * scale) / a;
+                            best_t = ray_bmin_i64(best_t, t_approx);
+                            hit_any = 1;
+                        }
+                    }
+                    si = si + 1;
+                }
+
+                if (hit_any == 1) {
+                    hits = hits + 1;
+                    dist_hash = ray_hash_step(dist_hash, best_t);
+                }
+                px = px + 1;
+            }
+            py = py + 1;
+        }
+        pz = pz + 1;
+    }
+
+    out_hits.* = hits;
+    out_hash.* = dist_hash;
+}
+
+fn ray_parse_cli_mode() i32 {
+    let mode: i32 = 0;
+    let argc: i32 = _zag_argc();
+    let i: i32 = 1;
+    while (i < argc) {
+        let a: []u8 = _zag_arg(i);
+        if (@strEq(a, "--mode") && (i + 1) < argc) {
+            let v: []u8 = _zag_arg(i + 1);
+            if (@strEq(v, "naive")) { mode = 1; }
+            else if (@strEq(v, "unified")) { mode = 2; }
+            else if (@strEq(v, "verify")) { mode = 0; }
+            i = i + 1;
+        } else if (@strEq(a, "--mode=naive")) {
+            mode = 1;
+        } else if (@strEq(a, "--mode=unified")) {
+            mode = 2;
+        } else if (@strEq(a, "--mode=verify")) {
+            mode = 0;
+        }
+        i = i + 1;
+    }
+    return mode;
+}
+
+fn main() i32 {
+    let mode: i32 = ray_parse_cli_mode();
+    let n_spheres: i32 = 16;
+    let bench_packets: i32 = 8; // 8 * 32,768 = 262,144 rays (4,194,304 tests)
+
+    let raw_dirs: *i8 = _zag_malloc(32 * @sizeOf[i64]());
+    let dirs: *i64 = raw_dirs as *i64;
+    let raw_spheres: *i8 = _zag_malloc(n_spheres * @sizeOf[RaySphere]());
+    let spheres: *RaySphere = raw_spheres as *RaySphere;
+
+    ray_init_dirs(dirs);
+    ray_init_spheres(spheres, n_spheres);
+
+    if (mode == 0) {
+        let nhits: i64 = 0;
+        let nhash: i64 = 0;
+        let uhits: i64 = 0;
+        let uhash: i64 = 0;
+
+        ray_trace_packet_naive(spheres, n_spheres, dirs, &nhits, &nhash);
+        ray_trace_packet_unified(spheres, n_spheres, dirs, &uhits, &uhash);
+
+        let fail: i32 = 0;
+        if (nhits != uhits || nhash != uhash || uhits != 2098) {
+            fail = 1;
+        }
+
+        _zag_print("ray-packet-verify: rays=32768 objects=16 naive_hits=");
+        _zag_print(_zag_i64_to_str(nhits));
+        _zag_print(" unified_hits=");
+        _zag_print(_zag_i64_to_str(uhits));
+        _zag_print(" naive_hash=");
+        _zag_print(_zag_i64_to_str(nhash));
+        _zag_print(" unified_hash=");
+        _zag_print(_zag_i64_to_str(uhash));
+        _zag_print(" fail=");
+        _zag_println(_zag_i64_to_str(fail as i64));
+
+        _zag_free(raw_spheres);
+        _zag_free(raw_dirs);
+        return fail;
+    }
+
+    let total_rays: i64 = 0;
+    let total_hits: i64 = 0;
+    let last_hash: i64 = 0;
+    let it: i32 = 0;
+    while (it < bench_packets) {
+        let phits: i64 = 0;
+        let phash: i64 = 0;
+        if (mode == 2) {
+            ray_trace_packet_unified(spheres, n_spheres, dirs, &phits, &phash);
+        } else {
+            ray_trace_packet_naive(spheres, n_spheres, dirs, &phits, &phash);
+        }
+        total_rays = total_rays + 32768;
+        total_hits = total_hits + phits;
+        last_hash = phash;
+        it = it + 1;
+    }
+
+    if (mode == 2) {
+        _zag_print("ray-packet-unified: rays=");
+    } else {
+        _zag_print("ray-packet-naive: rays=");
+    }
+    _zag_print(_zag_i64_to_str(total_rays));
+    _zag_print(" hits=");
+    _zag_print(_zag_i64_to_str(total_hits));
+    _zag_print(" dist_hash=");
+    _zag_println(_zag_i64_to_str(last_hash));
+
+    _zag_free(raw_spheres);
+    _zag_free(raw_dirs);
+    return 0;
+}
