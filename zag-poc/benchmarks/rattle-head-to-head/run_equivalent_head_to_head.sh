@@ -148,7 +148,7 @@ for d in "$RATTLE_BIN_DIR" \
     fi
 done
 
-UNMEASURED_RATTLE_MSG="UNMEASURED (Rattle binary not built on this runner; run build_rattle_from_source.sh on a 16+ GiB online Linux host)"
+UNMEASURED_RATTLE_MSG="UNMEASURED (matching Rattle workload executable unavailable; supply --rattle-bin-dir with equivalent workload binaries)"
 
 # ── Timing & Measurement Helpers ──────────────────────────────────────────────
 now_ns() {
