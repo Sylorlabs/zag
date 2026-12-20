@@ -11,7 +11,11 @@ cat > "$D/bin/compiler" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "$1" = --version ]; then echo "fixture compiler"; exit 0; fi
-wl=$(basename "$1"); wl=$(printf '%s' "$wl" | cut -d. -f1)
+wl=""
+for a in "$@"; do
+  case "$a" in *.zag|*.cpp) wl=$(basename "$a"); wl=${wl%.*};; esac
+done
+test -n "$wl"
 out=""
 cold=0
 for a in "$@"; do [ "$a" != --no-foreground-cache ] || cold=1; done
@@ -67,4 +71,10 @@ awk -F '\t' '$2=="rattle_source_build" && $3 ~ /^UNMEASURED/ {n++} END {exit !(n
 if run comparison --require-comparison; then echo "missing Rattle workloads accepted" >&2; exit 1; fi
 test -s "$D/comparison.tsv"
 grep -q 'NO COMPLETE HEAD-TO-HEAD COMPARISON' "$D/comparison.md"
-echo "PASS: warm failure and absent Rattle rows rejected; smoke report explicit."
+for wl in adler32_roundtrip ray_tracer equiv_verify; do
+  "$D/bin/g++" "$wl.cpp" -o "$D/rattle/${wl}_rattle"
+done
+run matched --require-comparison
+grep -q "MATCHED RUNTIME ROWS COMPLETE" "$D/matched.md"
+awk -F '\t' '$2=="rattle_source_build" && $3=="MEASURED" {n++} END {exit !(n==3)}' "$D/matched.tsv"
+echo "PASS: failed warm compile and absent Rattle rows rejected; smoke explicit; matched fixture complete."
