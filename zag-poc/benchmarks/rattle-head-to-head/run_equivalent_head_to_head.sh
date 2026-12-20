@@ -26,6 +26,7 @@ WORKLOAD_ROOT="$SCRIPT_DIR/equivalent_workloads"
 
 OUT_MD="/tmp/zag_equiv_h2h_report.md"
 OUT_TSV=""
+REQUIRE_COMPARISON=0
 ZNC_BIN="${ZNC:-}"
 RATTLE_BIN_DIR="${RATTLE_BIN_DIR:-}"
 RATTLE_SOURCE_DIR="${RATTLE_SOURCE_DIR:-}"
@@ -39,6 +40,7 @@ usage() {
 Usage: run_equivalent_head_to_head.sh [options]
   --out <path>               Markdown report output path (default: /tmp/zag_equiv_h2h_report.md)
   --tsv <path>               TSV summary output path (default: <out without .md>.tsv)
+  --require-comparison       Exit nonzero unless all Zag/Rattle runtime rows are measured
   --znc <path>               Path to Zag native compiler znc (auto-detected if omitted)
   --rattle-bin-dir <path>    Directory containing real source-built Rattle/AnTT binaries
   --rattle-source-dir <path> Path to checked-out anthropics/rattle source tree (for antt/lib)
@@ -55,6 +57,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --out) [ "$#" -ge 2 ] || usage; OUT_MD="$2"; shift 2 ;;
         --tsv) [ "$#" -ge 2 ] || usage; OUT_TSV="$2"; shift 2 ;;
+        --require-comparison) REQUIRE_COMPARISON=1; shift ;;
         --znc) [ "$#" -ge 2 ] || usage; ZNC_BIN="$2"; shift 2 ;;
         --rattle-bin-dir) [ "$#" -ge 2 ] || usage; RATTLE_BIN_DIR="$2"; shift 2 ;;
         --rattle-source-dir) [ "$#" -ge 2 ] || usage; RATTLE_SOURCE_DIR="$2"; shift 2 ;;
@@ -145,7 +148,7 @@ for d in "$RATTLE_BIN_DIR" \
     fi
 done
 
-UNMEASURED_RATTLE_MSG="UNMEASURED (Rattle binary not built on this runner; run build_rattle_from_source.sh on a 16+ GiB online Linux host)"
+UNMEASURED_RATTLE_MSG="UNMEASURED (matching Rattle workload executable unavailable; supply --rattle-bin-dir with equivalent workload binaries)"
 
 # ── Timing & Measurement Helpers ──────────────────────────────────────────────
 now_ns() {
@@ -435,6 +438,8 @@ for wl in "${WORKLOADS[@]}"; do
 
     # 1. Zag (--no-freedom) & Zag (Freedom-ON)
     if [ "$HAS_ZNC" -eq 1 ]; then
+        nf_ok=0
+        fr_ok=0
         bin_nofree="$TMPDIR_WORK/${wl}_zag_nofreedom"
         bin_free="$TMPDIR_WORK/${wl}_zag_freedom"
         c_out="$TMPDIR_WORK/${wl}_znc.out"
@@ -450,8 +455,16 @@ for wl in "${WORKLOADS[@]}"; do
             nf_rss="$LAST_RSS_KB"
             # Incremental / warm compile pass
             measure_cmd "$c_out" "$c_err" "$ZNC_BIN" "$zag_src" -o "$bin_nofree" --no-freedom --no-zagd --no-analyze
-            nf_warm_ms="$LAST_MS"
-            run_binary_measurements "$wl" "zag_no_freedom" "$bin_nofree" "$nf_cold_ms" "$nf_warm_ms" "$nf_rss"
+            if [ "$LAST_RC" -ne 0 ] || [ ! -x "$bin_nofree" ]; then
+                echo "WARN: zag_no_freedom warm compile failed for $wl (rc=$LAST_RC); rejecting retained output" >&2
+                cat "$c_err" >&2 || true
+                cp "$c_err" "${OUT_TSV}.$wl.zag_no_freedom.warm.stderr"
+                record_row "$wl" "zag_no_freedom" "FAILED_WARM_COMPILE" "$nf_cold_ms" "N/A" "$nf_rss" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "warm_rc=$LAST_RC"
+            else
+                nf_warm_ms="$LAST_MS"
+                run_binary_measurements "$wl" "zag_no_freedom" "$bin_nofree" "$nf_cold_ms" "$nf_warm_ms" "$nf_rss"
+                nf_ok=1
+            fi
         fi
 
         # Cold compile (Freedom-ON, default)
@@ -463,11 +476,19 @@ for wl in "${WORKLOADS[@]}"; do
             fr_cold_ms="$LAST_MS"
             fr_rss="$LAST_RSS_KB"
             measure_cmd "$c_out" "$c_err" "$ZNC_BIN" "$zag_src" -o "$bin_free" --no-zagd --no-analyze
-            fr_warm_ms="$LAST_MS"
-            run_binary_measurements "$wl" "zag_freedom_on" "$bin_free" "$fr_cold_ms" "$fr_warm_ms" "$fr_rss"
+            if [ "$LAST_RC" -ne 0 ] || [ ! -x "$bin_free" ]; then
+                echo "WARN: zag_freedom_on warm compile failed for $wl (rc=$LAST_RC); rejecting retained output" >&2
+                cat "$c_err" >&2 || true
+                cp "$c_err" "${OUT_TSV}.$wl.zag_freedom_on.warm.stderr"
+                record_row "$wl" "zag_freedom_on" "FAILED_WARM_COMPILE" "$fr_cold_ms" "N/A" "$fr_rss" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "warm_rc=$LAST_RC"
+            else
+                fr_warm_ms="$LAST_MS"
+                run_binary_measurements "$wl" "zag_freedom_on" "$bin_free" "$fr_cold_ms" "$fr_warm_ms" "$fr_rss"
+                fr_ok=1
+            fi
         fi
 
-        if [ -x "$bin_nofree" ] && [ -x "$bin_free" ]; then
+        if [ "$nf_ok" -eq 1 ] && [ "$fr_ok" -eq 1 ]; then
             sz_nf=$(file_size_bytes "$bin_nofree")
             sz_fr=$(file_size_bytes "$bin_free")
             sha_nf=$(file_sha256 "$bin_nofree")
@@ -544,6 +565,7 @@ JSONEOF
                 record_row "$wl" "rattle_antt_verify" "FAILED_ADAPTER (antt exited $LAST_RC; see stderr log; verify syntax against pinned commit 3237c149)" \
                            "N/A" "N/A" "N/A" "N/A" "$LAST_MS" "$LAST_RSS_KB" "N/A" "N/A" "N/A" "antt_rc=$LAST_RC"
             fi
+            record_row "$wl" "rattle_source_build" "$UNMEASURED_RATTLE_MSG" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A"
         else
             record_row "$wl" "rattle_source_build" "$UNMEASURED_RATTLE_MSG" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A"
         fi
@@ -551,6 +573,17 @@ JSONEOF
 done
 
 cp "$TSV_TMP" "$OUT_TSV"
+
+# Only actual matched runtime rows count. AnTT proof checks and tool detection
+# are not equivalent runtime measurements; warm failures never qualify.
+COMPARISON_COMPLETE=1
+for wl in "${WORKLOADS[@]}"; do
+    for impl in zag_no_freedom zag_freedom_on rattle_source_build; do
+        if ! awk -F '\t' -v w="$wl" -v i="$impl" '$1 == w && $2 == i && $3 == "MEASURED" && $8 != "N/A" && $10 != "N/A" {found=1} END {exit !found}' "$OUT_TSV"; then
+            COMPARISON_COMPLETE=0
+        fi
+    done
+done
 
 # ── Generate Honest Markdown Summary Report ───────────────────────────────────
 CPU_MODEL=$(LC_ALL=C lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1 || true)
@@ -603,10 +636,10 @@ TIMESTAMP_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
     fi
     echo "## Head-to-Head Verdict Policy (No Fabrication)"
     echo ""
-    if [ "$HAS_ZNC" -eq 1 ] && [ -n "$RATTLE_BIN" ]; then
-        echo "Both Zag and Rattle binaries were detected on this runner. Inspect the table above for direct per-phase measurements (verification, compilation, optimization overhead, and runtime throughput)."
+    if [ "$COMPARISON_COMPLETE" -eq 1 ]; then
+        echo "**MATCHED RUNTIME ROWS COMPLETE.** All three workloads have witnessed Zag and Rattle runtime measurements. Compilation and proof axes remain separate; no overall victory is implied."
     else
-        echo "**NO HEAD-TO-HEAD VICTORY CLAIMED.** One or both competitors (\`znc\` and/or source-built \`rattle\`/\`antt\`) were not present on this runner. Unmeasured cells are explicitly labeled \`UNMEASURED\` and are never substituted with README targets or synthetic estimates."
+        echo "**NO COMPLETE HEAD-TO-HEAD COMPARISON.** Smoke report only: one or more matching runtime rows failed or are UNMEASURED. Tool detection and proof-only rows do not count."
     fi
     echo ""
     echo "Raw TSV data saved to \`$OUT_TSV\`."
@@ -614,3 +647,13 @@ TIMESTAMP_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 
 echo "Report written to: $OUT_MD"
 echo "TSV written to:    $OUT_TSV"
+
+if [ "$REQUIRE_COMPARISON" -eq 1 ] && [ "$COMPARISON_COMPLETE" -ne 1 ]; then
+    echo "Comparison incomplete; see retained report and TSV." >&2
+    exit 1
+fi
+
+if awk -F '\t' '$2 ~ /^zag_/ && $3 ~ /^FAILED_/ {bad=1} END {exit !bad}' "$OUT_TSV"; then
+    echo "Zag compile failure; see retained report and TSV." >&2
+    exit 1
+fi

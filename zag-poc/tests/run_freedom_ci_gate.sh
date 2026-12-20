@@ -421,7 +421,14 @@ check_wave10b_synergy() {
 
 check_wave10c_equiv_rattle() {
     [ -f docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md ] || { echo "missing docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md"; return 1; }
-    bash benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh         --znc "$ZNC" --runs 3 --out "$WORK/wave10c_equiv_report.md"
+    local report_dir="${WAVE10C_REPORT_DIR:-}"
+    if [ -z "$report_dir" ]; then
+        report_dir=$(mktemp -d "${TMPDIR:-/tmp}/zag-wave10c-report.XXXXXX")
+    fi
+    mkdir -p "$report_dir"
+    echo "Wave 10C smoke report (retained): $report_dir"
+    bash tests/test_wave10c_reporting.sh || return 1
+    bash benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh --znc "$ZNC" --runs 3 --out "$report_dir/wave10c_equiv_report.md"
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -480,7 +487,7 @@ if [ -f tests/run_wave10_synergy.sh ]; then
     run_component "Wave 10B: Unified 5-Pillar Synergy & 3 Integrated Programs" check_wave10b_synergy
 fi
 if [ -f benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh ]; then
-    run_component "Wave 10C: Equivalent-Workload Rattle vs. Zag Competition" check_wave10c_equiv_rattle
+    run_component "Wave 10C: Equivalent-Workload Smoke (not a comparison verdict)" check_wave10c_equiv_rattle
 fi
 
 echo "════ freedom-ci-gate pass=$PASS fail=$FAIL skip=$SKIP ════"
