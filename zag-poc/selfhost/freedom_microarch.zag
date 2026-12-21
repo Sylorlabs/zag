@@ -1,0 +1,1571 @@
+// selfhost/freedom_microarch.zag — Wave 8C: Microarchitectural Performance-First
+// Hardware Cost & Execution-Schedule Evaluator for Zag's Unified Freedom-Space.
+//
+// Replaces naive additive fixed-cycle tables with a deterministic, pure-Zag
+// out-of-order superscalar CPU and Vulkan GPU hardware evaluator covering:
+//   1. Multi-target microarchitecture profiles:
+//        - ARCH_X86_ZEN5         (AMD Zen 5, 6 ALU, 2 MUL, 4 AVX-512, 14 GPR)
+//        - ARCH_X86_GOLDEN_COVE  (Intel Golden Cove, 5 ALU, 1 MUL, 3 AVX, 14 GPR)
+//        - ARCH_ARM64_NEOVERSE_V2 (ARM64 Neoverse V2, 6 ALU, 2 MUL, 4 NEON, 28 GPR)
+//        - ARCH_VULKAN_IGPU      (Unified-memory Vulkan iGPU, wave32)
+//        - ARCH_VULKAN_DGPU      (Discrete Vulkan dGPU, wave64, PCIe H2D/D2H)
+//   2. Full DAG evaluation:
+//        - Topological longest-path critical latency (L_cp) with forwarding bypass
+//        - Per-port execution throughput & contention (T_ports) + issue bound (T_issue)
+//        - Cycle-accurate finite-port OoO list-scheduling simulation (T_list)
+//        - Register liveness peak & spill-cliff modeling (+L1 stack fwd + AGU uops)
+//        - Cache hierarchy (L1d/L2/L3/DRAM) + hardware prefetcher stride model + BW roofline
+//        - Expected branch misprediction vs. branchless cmov/SIMD blend
+//        - CPU SIMD vs. GPU offload (T_launch + T_h2d + T_kernel + T_sync + T_d2h)
+//   3. Multi-objective candidate selection:
+//        - OBJ_PERF_FIRST (default: cycles first, efficiency tie-breaker within 2% band)
+//        - OBJ_SIZE_FIRST
+//        - OBJ_ENERGY_FIRST
+//        - OBJ_REALTIME_WCET (100% branch misprediction + DRAM cold miss for @realtime)
+//   4. Empirical prediction-accuracy calibration (MAPE, Max Error, Pairwise Rank Agreement)
+//
+// All arithmetic is exact 64-bit integer fixed-point (millicycles: 1 cycle = 1000 mcyc;
+// basis points: 100% = 10000 bps) for bit-exact determinism across x86-64 and ARM64.
+
+@import("../std/list.zag")
+
+// ── fixed-point scales ───────────────────────────────────────────────────────
+fn MA_CYCLE_SCALE() i64 { return 1000; }
+fn MA_BPS_SCALE() i64 { return 10000; }
+fn MA_DEFAULT_PERF_TOL_BPS() i32 { return 200; } // 2.00% tolerance band for efficiency tie-breaker
+
+// ── target architecture IDs ──────────────────────────────────────────────────
+fn ARCH_X86_ZEN5() i32 { return 1; }
+fn ARCH_X86_GOLDEN_COVE() i32 { return 2; }
+fn ARCH_ARM64_NEOVERSE_V2() i32 { return 3; }
+fn ARCH_VULKAN_IGPU() i32 { return 4; }
+fn ARCH_VULKAN_DGPU() i32 { return 5; }
+
+// ── execution port masks ─────────────────────────────────────────────────────
+fn PORT_NONE() i32 { return 0; }
+fn PORT_ALU() i32 { return 1; }
+fn PORT_MUL() i32 { return 2; }
+fn PORT_SHF() i32 { return 4; }
+fn PORT_LOAD() i32 { return 8; }
+fn PORT_STORE() i32 { return 16; }
+fn PORT_SIMD() i32 { return 32; }
+fn PORT_DIV() i32 { return 64; }
+fn PORT_BRANCH() i32 { return 128; }
+
+// ── DAG opcodes ──────────────────────────────────────────────────────────────
+fn MA_OP_CONST() i32 { return 0; }
+fn MA_OP_ADD() i32 { return 1; }
+fn MA_OP_BITWISE() i32 { return 2; }
+fn MA_OP_SHF() i32 { return 3; }
+fn MA_OP_MUL() i32 { return 4; }
+fn MA_OP_DIV() i32 { return 5; }
+fn MA_OP_CMP() i32 { return 6; }
+fn MA_OP_CMOV() i32 { return 7; }
+fn MA_OP_BRANCH() i32 { return 8; }
+fn MA_OP_LOAD() i32 { return 9; }
+fn MA_OP_STORE() i32 { return 10; }
+fn MA_OP_SIMD_ADD() i32 { return 11; }
+fn MA_OP_SIMD_MUL() i32 { return 12; }
+fn MA_OP_SIMD_FMA() i32 { return 13; }
+fn MA_OP_SIMD_BLEND() i32 { return 14; }
+fn MA_OP_SIMD_LOAD() i32 { return 15; }
+fn MA_OP_SIMD_STORE() i32 { return 16; }
+fn MA_OP_FADD() i32 { return 17; }
+fn MA_OP_FMUL() i32 { return 18; }
+fn MA_OP_SYNC() i32 { return 19; }
+fn MA_OP_INPUT() i32 { return 20; }
+
+// ── memory stride classes ────────────────────────────────────────────────────
+fn MA_STRIDE_UNIT() i32 { return 0; }    // contiguous unit stride (hardware prefetcher hit)
+fn MA_STRIDE_CONST() i32 { return 1; }   // strided regular access (partial prefetch)
+fn MA_STRIDE_RANDOM() i32 { return 2; }  // indirect gather/scatter (0% prefetch, 64B line amp)
+
+// ── register classes ─────────────────────────────────────────────────────────
+fn MA_REG_NONE() i32 { return 0; }
+fn MA_REG_GPR() i32 { return 1; }
+fn MA_REG_VEC() i32 { return 2; }
+
+// ── cache hierarchy tiers ────────────────────────────────────────────────────
+fn MA_TIER_L1() i32 { return 0; }
+fn MA_TIER_L2() i32 { return 1; }
+fn MA_TIER_L3() i32 { return 2; }
+fn MA_TIER_DRAM() i32 { return 3; }
+
+// ── optimization objectives ──────────────────────────────────────────────────
+fn OBJ_PERF_FIRST() i32 { return 0; }
+fn OBJ_SIZE_FIRST() i32 { return 1; }
+fn OBJ_ENERGY_FIRST() i32 { return 2; }
+fn OBJ_REALTIME_WCET() i32 { return 3; }
+
+// ── data structures ──────────────────────────────────────────────────────────
+
+struct MicroarchProfile {
+    arch_id: i32,
+    is_gpu: i32,
+    clock_mhz: i64,
+    issue_width: i32,
+    rob_entries: i32,
+    ports_alu: i32,
+    ports_mul: i32,
+    ports_shf: i32,
+    ports_load: i32,
+    ports_store: i32,
+    ports_simd: i32,
+    ports_div: i32,
+    ports_branch: i32,
+    simd_width_bits: i32,
+    gpr_total: i32,
+    gpr_allocatable: i32,
+    vec_allocatable: i32,
+    l1d_bytes: i64,
+    l1d_lat: i32,
+    l2_bytes: i64,
+    l2_lat: i32,
+    l3_bytes: i64,
+    l3_lat: i32,
+    dram_lat: i32,
+    l1_bw_mb_s: i64,
+    l2_bw_mb_s: i64,
+    l3_bw_mb_s: i64,
+    dram_bw_mb_s: i64,
+    branch_mispredict_lat: i32,
+    spill_store_load_fwd_lat: i32,
+    div_blocking_cycles: i32,
+    warp_width: i32,
+    compute_units: i32,
+    gpu_launch_cycles: i64,
+    pcie_bw_mb_s: i64,
+    gpu_sync_barrier_cycles: i64,
+    pj_per_alu_op: i64,
+    pj_per_simd_op: i64,
+    pj_per_dram_byte: i64,
+}
+
+struct MaNode {
+    id: i32,
+    opcode: i32,
+    op0: i32,
+    op1: i32,
+    op2: i32,
+    width_bits: i32,
+    mem_bytes: i64,
+    stride_kind: i32,
+    mispred_bps: i32,
+    is_output: i32,
+    reg_class: i32,
+    bypass_bonus: i32,
+}
+
+struct MaDag {
+    nodes: ArrayList[MaNode],
+    working_set_bytes: i64,
+    trip_count: i64,
+    parallel_items: i64,
+    h2d_bytes: i64,
+    d2h_bytes: i64,
+    thread_count: i32,
+    sync_count: i32,
+    is_loop_carried: i32,
+}
+
+struct MaEvalResult {
+    valid: i32,
+    arch_id: i32,
+    objective: i32,
+    node_count: i32,
+    total_uops: i32,
+    // Cycle components in millicycles (1000 = 1.000 cycle)
+    critical_path_mcyc: i64,
+    port_bound_mcyc: i64,
+    issue_bound_mcyc: i64,
+    mem_bw_bound_mcyc: i64,
+    list_sched_mcyc: i64,
+    spill_penalty_mcyc: i64,
+    branch_penalty_mcyc: i64,
+    exec_mcyc: i64,
+    wall_ps: i64,               // wall-clock time in picoseconds = exec_mcyc * 1000 / clock_mhz
+    ilp_x1000: i64,             // effective IPC * 1000
+    // Resource & memory diagnostics
+    bottleneck_port: i32,
+    cache_tier: i32,
+    peak_live_gpr: i32,
+    peak_live_vec: i32,
+    gpr_spills: i32,
+    vec_spills: i32,
+    spill_uops: i32,
+    // GPU offload breakdown (0 on CPU targets)
+    gpu_launch_mcyc: i64,
+    gpu_h2d_mcyc: i64,
+    gpu_kernel_mcyc: i64,
+    gpu_sync_mcyc: i64,
+    gpu_d2h_mcyc: i64,
+    // Efficiency-second metrics
+    code_bytes: i64,
+    mem_footprint_bytes: i64,
+    energy_pj: i64,
+    efficiency_score: i64,
+}
+
+struct MaCalibSample {
+    predicted_mcyc: i64,
+    measured_mcyc: i64,
+}
+
+struct MaCalibration {
+    samples: ArrayList[MaCalibSample],
+}
+
+struct MaCalibReport {
+    sample_count: i32,
+    mape_bps: i64,
+    max_err_bps: i64,
+    pairwise_total: i64,
+    pairwise_agreed: i64,
+    rank_agreement_bps: i64,
+    bias_bps: i64,
+}
+
+// ── integer math helpers (overflow-safe, deterministic) ──────────────────────
+
+fn ma_max_i64(a: i64, b: i64) i64 {
+    if (a > b) { return a; }
+    return b;
+}
+
+fn ma_min_i64(a: i64, b: i64) i64 {
+    if (a < b) { return a; }
+    return b;
+}
+
+fn ma_max_i32(a: i32, b: i32) i32 {
+    if (a > b) { return a; }
+    return b;
+}
+
+fn ma_abs_i64(x: i64) i64 {
+    if (x < 0) { return 0 - x; }
+    return x;
+}
+
+fn ma_ceil_div_i64(num: i64, den: i64) i64 {
+    if (num <= 0) { return 0; }
+    if (den <= 1) { return num; }
+    return (num + den - 1) / den;
+}
+
+// Overflow-safe bandwidth transfer time in millicycles:
+//   ceil(bytes * clock_mhz * 1000 / bw_mb_s)
+fn ma_bw_mcyc(bytes: i64, clock_mhz: i64, bw_mb_s: i64) i64 {
+    if (bytes <= 0) { return 0; }
+    if (bw_mb_s <= 0) { return 0; }
+    let whole: i64 = bytes / bw_mb_s;
+    let rem: i64 = bytes % bw_mb_s;
+    let part_whole: i64 = whole * clock_mhz * MA_CYCLE_SCALE();
+    let part_rem: i64 = ma_ceil_div_i64(rem * clock_mhz * MA_CYCLE_SCALE(), bw_mb_s);
+    return part_whole + part_rem;
+}
+
+// ── microarchitecture profile constructors ───────────────────────────────────
+
+fn ma_profile_zen5() MicroarchProfile {
+    return MicroarchProfile{
+        .arch_id = ARCH_X86_ZEN5(),
+        .is_gpu = 0,
+        .clock_mhz = 4500,
+        .issue_width = 8,
+        .rob_entries = 448,
+        .ports_alu = 6,
+        .ports_mul = 2,
+        .ports_shf = 2,
+        .ports_load = 3,
+        .ports_store = 2,
+        .ports_simd = 4,
+        .ports_div = 1,
+        .ports_branch = 2,
+        .simd_width_bits = 512,
+        .gpr_total = 16,
+        .gpr_allocatable = 14,
+        .vec_allocatable = 32,
+        .l1d_bytes = 49152,
+        .l1d_lat = 4,
+        .l2_bytes = 1048576,
+        .l2_lat = 14,
+        .l3_bytes = 33554432,
+        .l3_lat = 46,
+        .dram_lat = 180,
+        .l1_bw_mb_s = 720000,
+        .l2_bw_mb_s = 288000,
+        .l3_bw_mb_s = 144000,
+        .dram_bw_mb_s = 60000,
+        .branch_mispredict_lat = 14,
+        .spill_store_load_fwd_lat = 5,
+        .div_blocking_cycles = 6,
+        .warp_width = 1,
+        .compute_units = 1,
+        .gpu_launch_cycles = 0,
+        .pcie_bw_mb_s = 0,
+        .gpu_sync_barrier_cycles = 0,
+        .pj_per_alu_op = 12,
+        .pj_per_simd_op = 45,
+        .pj_per_dram_byte = 80,
+    };
+}
+
+fn ma_profile_golden_cove() MicroarchProfile {
+    return MicroarchProfile{
+        .arch_id = ARCH_X86_GOLDEN_COVE(),
+        .is_gpu = 0,
+        .clock_mhz = 4200,
+        .issue_width = 6,
+        .rob_entries = 512,
+        .ports_alu = 5,
+        .ports_mul = 1,
+        .ports_shf = 2,
+        .ports_load = 3,
+        .ports_store = 2,
+        .ports_simd = 3,
+        .ports_div = 1,
+        .ports_branch = 2,
+        .simd_width_bits = 512,
+        .gpr_total = 16,
+        .gpr_allocatable = 14,
+        .vec_allocatable = 32,
+        .l1d_bytes = 49152,
+        .l1d_lat = 5,
+        .l2_bytes = 1310720,
+        .l2_lat = 14,
+        .l3_bytes = 50331648,
+        .l3_lat = 50,
+        .dram_lat = 195,
+        .l1_bw_mb_s = 672000,
+        .l2_bw_mb_s = 268000,
+        .l3_bw_mb_s = 134000,
+        .dram_bw_mb_s = 55000,
+        .branch_mispredict_lat = 16,
+        .spill_store_load_fwd_lat = 5,
+        .div_blocking_cycles = 8,
+        .warp_width = 1,
+        .compute_units = 1,
+        .gpu_launch_cycles = 0,
+        .pcie_bw_mb_s = 0,
+        .gpu_sync_barrier_cycles = 0,
+        .pj_per_alu_op = 15,
+        .pj_per_simd_op = 55,
+        .pj_per_dram_byte = 85,
+    };
+}
+
+fn ma_profile_neoverse_v2() MicroarchProfile {
+    return MicroarchProfile{
+        .arch_id = ARCH_ARM64_NEOVERSE_V2(),
+        .is_gpu = 0,
+        .clock_mhz = 3600,
+        .issue_width = 8,
+        .rob_entries = 320,
+        .ports_alu = 6,
+        .ports_mul = 2,
+        .ports_shf = 2,
+        .ports_load = 3,
+        .ports_store = 2,
+        .ports_simd = 4,
+        .ports_div = 1,
+        .ports_branch = 2,
+        .simd_width_bits = 128,
+        .gpr_total = 31,
+        .gpr_allocatable = 28,
+        .vec_allocatable = 32,
+        .l1d_bytes = 65536,
+        .l1d_lat = 4,
+        .l2_bytes = 1048576,
+        .l2_lat = 11,
+        .l3_bytes = 33554432,
+        .l3_lat = 38,
+        .dram_lat = 160,
+        .l1_bw_mb_s = 576000,
+        .l2_bw_mb_s = 230000,
+        .l3_bw_mb_s = 120000,
+        .dram_bw_mb_s = 68000,
+        .branch_mispredict_lat = 13,
+        .spill_store_load_fwd_lat = 5,
+        .div_blocking_cycles = 6,
+        .warp_width = 1,
+        .compute_units = 1,
+        .gpu_launch_cycles = 0,
+        .pcie_bw_mb_s = 0,
+        .gpu_sync_barrier_cycles = 0,
+        .pj_per_alu_op = 8,
+        .pj_per_simd_op = 28,
+        .pj_per_dram_byte = 70,
+    };
+}
+
+fn ma_profile_vulkan_igpu() MicroarchProfile {
+    return MicroarchProfile{
+        .arch_id = ARCH_VULKAN_IGPU(),
+        .is_gpu = 1,
+        .clock_mhz = 4500,
+        .issue_width = 4,
+        .rob_entries = 64,
+        .ports_alu = 4,
+        .ports_mul = 4,
+        .ports_shf = 4,
+        .ports_load = 2,
+        .ports_store = 2,
+        .ports_simd = 4,
+        .ports_div = 1,
+        .ports_branch = 1,
+        .simd_width_bits = 1024,
+        .gpr_total = 64,
+        .gpr_allocatable = 64,
+        .vec_allocatable = 64,
+        .l1d_bytes = 131072,
+        .l1d_lat = 28,
+        .l2_bytes = 4194304,
+        .l2_lat = 90,
+        .l3_bytes = 16777216,
+        .l3_lat = 160,
+        .dram_lat = 260,
+        .l1_bw_mb_s = 800000,
+        .l2_bw_mb_s = 320000,
+        .l3_bw_mb_s = 120000,
+        .dram_bw_mb_s = 80000,
+        .branch_mispredict_lat = 24,
+        .spill_store_load_fwd_lat = 28,
+        .div_blocking_cycles = 12,
+        .warp_width = 32,
+        .compute_units = 12,
+        .gpu_launch_cycles = 45000,
+        .pcie_bw_mb_s = 80000,
+        .gpu_sync_barrier_cycles = 18000,
+        .pj_per_alu_op = 6,
+        .pj_per_simd_op = 18,
+        .pj_per_dram_byte = 65,
+    };
+}
+
+fn ma_profile_vulkan_dgpu() MicroarchProfile {
+    return MicroarchProfile{
+        .arch_id = ARCH_VULKAN_DGPU(),
+        .is_gpu = 1,
+        .clock_mhz = 4500,
+        .issue_width = 4,
+        .rob_entries = 64,
+        .ports_alu = 4,
+        .ports_mul = 4,
+        .ports_shf = 4,
+        .ports_load = 2,
+        .ports_store = 2,
+        .ports_simd = 4,
+        .ports_div = 1,
+        .ports_branch = 1,
+        .simd_width_bits = 2048,
+        .gpr_total = 128,
+        .gpr_allocatable = 128,
+        .vec_allocatable = 128,
+        .l1d_bytes = 262144,
+        .l1d_lat = 30,
+        .l2_bytes = 67108864,
+        .l2_lat = 120,
+        .l3_bytes = 67108864,
+        .l3_lat = 120,
+        .dram_lat = 300,
+        .l1_bw_mb_s = 4000000,
+        .l2_bw_mb_s = 2000000,
+        .l3_bw_mb_s = 1000000,
+        .dram_bw_mb_s = 800000,
+        .branch_mispredict_lat = 32,
+        .spill_store_load_fwd_lat = 30,
+        .div_blocking_cycles = 14,
+        .warp_width = 64,
+        .compute_units = 64,
+        .gpu_launch_cycles = 112500,
+        .pcie_bw_mb_s = 25000,
+        .gpu_sync_barrier_cycles = 36000,
+        .pj_per_alu_op = 4,
+        .pj_per_simd_op = 12,
+        .pj_per_dram_byte = 45,
+    };
+}
+
+fn ma_profile_for(arch_id: i32) MicroarchProfile {
+    if (arch_id == ARCH_X86_ZEN5()) { return ma_profile_zen5(); }
+    if (arch_id == ARCH_X86_GOLDEN_COVE()) { return ma_profile_golden_cove(); }
+    if (arch_id == ARCH_ARM64_NEOVERSE_V2()) { return ma_profile_neoverse_v2(); }
+    if (arch_id == ARCH_VULKAN_IGPU()) { return ma_profile_vulkan_igpu(); }
+    if (arch_id == ARCH_VULKAN_DGPU()) { return ma_profile_vulkan_dgpu(); }
+    return ma_profile_zen5();
+}
+
+// ── DAG construction helpers ─────────────────────────────────────────────────
+
+fn ma_dag_new(working_set_bytes: i64, trip_count: i64) MaDag {
+    let tc: i64 = trip_count;
+    if (tc < 1) { tc = 1; }
+    return MaDag{
+        .nodes = make[MaNode](16),
+        .working_set_bytes = working_set_bytes,
+        .trip_count = tc,
+        .parallel_items = 1,
+        .h2d_bytes = 0,
+        .d2h_bytes = 0,
+        .thread_count = 1,
+        .sync_count = 0,
+        .is_loop_carried = 0,
+    };
+}
+
+fn ma_dag_free(dag: *MaDag) void {
+    free[MaNode](&dag.*.nodes);
+}
+
+fn ma_default_reg_class(opcode: i32) i32 {
+    if (opcode == MA_OP_STORE() || opcode == MA_OP_SIMD_STORE() ||
+        opcode == MA_OP_BRANCH() || opcode == MA_OP_SYNC()) {
+        return MA_REG_NONE();
+    }
+    if (opcode == MA_OP_SIMD_ADD() || opcode == MA_OP_SIMD_MUL() ||
+        opcode == MA_OP_SIMD_FMA() || opcode == MA_OP_SIMD_BLEND() ||
+        opcode == MA_OP_SIMD_LOAD() || opcode == MA_OP_FADD() ||
+        opcode == MA_OP_FMUL()) {
+        return MA_REG_VEC();
+    }
+    return MA_REG_GPR();
+}
+
+fn ma_dag_add_node(
+    dag: *MaDag,
+    opcode: i32,
+    op0: i32,
+    op1: i32,
+    op2: i32,
+    width_bits: i32,
+    mem_bytes: i64,
+    stride_kind: i32,
+    mispred_bps: i32,
+    is_output: i32,
+) i32 {
+    let id: i32 = dag.*.nodes.len;
+    let rc: i32 = ma_default_reg_class(opcode);
+    if (opcode == MA_OP_INPUT() && width_bits >= 128) {
+        rc = MA_REG_VEC();
+    }
+    let nd: MaNode = MaNode{
+        .id = id,
+        .opcode = opcode,
+        .op0 = op0,
+        .op1 = op1,
+        .op2 = op2,
+        .width_bits = width_bits,
+        .mem_bytes = mem_bytes,
+        .stride_kind = stride_kind,
+        .mispred_bps = mispred_bps,
+        .is_output = is_output,
+        .reg_class = rc,
+        .bypass_bonus = 0,
+    };
+    push[MaNode](&dag.*.nodes, nd);
+    return id;
+}
+
+fn ma_dag_add_input(dag: *MaDag, width_bits: i32) i32 {
+    return ma_dag_add_node(dag, MA_OP_INPUT(), 0 - 1, 0 - 1, 0 - 1, width_bits, 0, MA_STRIDE_UNIT(), 0, 0);
+}
+
+fn ma_dag_add_op(dag: *MaDag, opcode: i32, op0: i32, op1: i32, width_bits: i32, is_output: i32) i32 {
+    return ma_dag_add_node(dag, opcode, op0, op1, 0 - 1, width_bits, 0, MA_STRIDE_UNIT(), 0, is_output);
+}
+
+fn ma_dag_add_op3(dag: *MaDag, opcode: i32, op0: i32, op1: i32, op2: i32, width_bits: i32, is_output: i32) i32 {
+    return ma_dag_add_node(dag, opcode, op0, op1, op2, width_bits, 0, MA_STRIDE_UNIT(), 0, is_output);
+}
+
+fn ma_dag_add_load(dag: *MaDag, addr_op: i32, width_bits: i32, mem_bytes: i64, stride_kind: i32, is_simd: i32) i32 {
+    let opc: i32 = MA_OP_LOAD();
+    if (is_simd == 1) { opc = MA_OP_SIMD_LOAD(); }
+    return ma_dag_add_node(dag, opc, addr_op, 0 - 1, 0 - 1, width_bits, mem_bytes, stride_kind, 0, 0);
+}
+
+fn ma_dag_add_store(dag: *MaDag, val_op: i32, addr_op: i32, width_bits: i32, mem_bytes: i64, stride_kind: i32, is_simd: i32) i32 {
+    let opc: i32 = MA_OP_STORE();
+    if (is_simd == 1) { opc = MA_OP_SIMD_STORE(); }
+    return ma_dag_add_node(dag, opc, val_op, addr_op, 0 - 1, width_bits, mem_bytes, stride_kind, 0, 1);
+}
+
+fn ma_dag_add_branch(dag: *MaDag, cond_op: i32, mispred_bps: i32) i32 {
+    return ma_dag_add_node(dag, MA_OP_BRANCH(), cond_op, 0 - 1, 0 - 1, 32, 0, MA_STRIDE_UNIT(), mispred_bps, 0);
+}
+
+// ── opcode metadata (port, uop count, latency, code size) ────────────────────
+
+fn ma_op_port(opcode: i32) i32 {
+    if (opcode == MA_OP_INPUT()) { return PORT_NONE(); }
+    if (opcode == MA_OP_CONST() || opcode == MA_OP_ADD() || opcode == MA_OP_BITWISE() ||
+        opcode == MA_OP_CMP() || opcode == MA_OP_CMOV()) {
+        return PORT_ALU();
+    }
+    if (opcode == MA_OP_SHF()) { return PORT_SHF(); }
+    if (opcode == MA_OP_MUL()) { return PORT_MUL(); }
+    if (opcode == MA_OP_DIV()) { return PORT_DIV(); }
+    if (opcode == MA_OP_BRANCH()) { return PORT_BRANCH(); }
+    if (opcode == MA_OP_LOAD() || opcode == MA_OP_SIMD_LOAD()) { return PORT_LOAD(); }
+    if (opcode == MA_OP_STORE() || opcode == MA_OP_SIMD_STORE() || opcode == MA_OP_SYNC()) {
+        return PORT_STORE();
+    }
+    return PORT_SIMD();
+}
+
+fn ma_op_uops(opcode: i32) i32 {
+    if (opcode == MA_OP_INPUT()) { return 0; }
+    if (opcode == MA_OP_DIV()) { return 2; }
+    if (opcode == MA_OP_SYNC()) { return 2; }
+    return 1;
+}
+
+fn ma_op_code_bytes(opcode: i32, arch_id: i32) i64 {
+    if (opcode == MA_OP_INPUT()) { return 0; }
+    if (arch_id == ARCH_ARM64_NEOVERSE_V2()) {
+        return 4; // Fixed 32-bit AArch64 instruction encoding
+    }
+    if (opcode == MA_OP_CONST()) { return 5; }
+    if (opcode == MA_OP_ADD() || opcode == MA_OP_BITWISE() ||
+        opcode == MA_OP_SHF() || opcode == MA_OP_CMP()) {
+        return 3;
+    }
+    if (opcode == MA_OP_MUL() || opcode == MA_OP_DIV() ||
+        opcode == MA_OP_CMOV() || opcode == MA_OP_LOAD() || opcode == MA_OP_STORE()) {
+        return 4;
+    }
+    if (opcode == MA_OP_BRANCH()) { return 6; }
+    if (opcode == MA_OP_SIMD_ADD() || opcode == MA_OP_SIMD_MUL() ||
+        opcode == MA_OP_SIMD_FMA() || opcode == MA_OP_SIMD_BLEND() ||
+        opcode == MA_OP_SIMD_LOAD() || opcode == MA_OP_SIMD_STORE()) {
+        return 6;
+    }
+    return 5;
+}
+
+fn ma_cache_tier(ws_bytes: i64, arch: MicroarchProfile) i32 {
+    if (ws_bytes <= arch.l1d_bytes) { return MA_TIER_L1(); }
+    if (ws_bytes <= arch.l2_bytes) { return MA_TIER_L2(); }
+    if (ws_bytes <= arch.l3_bytes) { return MA_TIER_L3(); }
+    return MA_TIER_DRAM();
+}
+
+fn ma_tier_lat(tier: i32, arch: MicroarchProfile) i32 {
+    if (tier == MA_TIER_L1()) { return arch.l1d_lat; }
+    if (tier == MA_TIER_L2()) { return arch.l2_lat; }
+    if (tier == MA_TIER_L3()) { return arch.l3_lat; }
+    return arch.dram_lat;
+}
+
+fn ma_tier_bw(tier: i32, arch: MicroarchProfile) i64 {
+    if (tier == MA_TIER_L1()) { return arch.l1_bw_mb_s; }
+    if (tier == MA_TIER_L2()) { return arch.l2_bw_mb_s; }
+    if (tier == MA_TIER_L3()) { return arch.l3_bw_mb_s; }
+    return arch.dram_bw_mb_s;
+}
+
+// Effective load latency in millicycles accounting for cache tier, stride prefetch,
+// and @realtime WCET cold-miss assumption.
+fn ma_effective_load_lat_mcyc(stride_kind: i32, tier: i32, arch: MicroarchProfile, objective: i32, is_simd: i32) i64 {
+    let base_lat: i64 = ma_tier_lat(tier, arch) as i64;
+    let l1_lat: i64 = arch.l1d_lat as i64;
+    let eff_mcyc: i64 = base_lat * MA_CYCLE_SCALE();
+    if (objective == OBJ_REALTIME_WCET()) {
+        // Worst-case cold miss to DRAM with zero hardware prefetcher credit.
+        eff_mcyc = (arch.dram_lat as i64) * MA_CYCLE_SCALE();
+    } else if (base_lat > l1_lat) {
+        let excess: i64 = (base_lat - l1_lat) * MA_CYCLE_SCALE();
+        if (stride_kind == MA_STRIDE_UNIT()) {
+            // Stream prefetcher hides 85% of excess latency above L1d
+            eff_mcyc = l1_lat * MA_CYCLE_SCALE() + (excess * 15 + 99) / 100;
+        } else if (stride_kind == MA_STRIDE_CONST()) {
+            // Stride prefetcher hides 50% of excess latency above L1d
+            eff_mcyc = l1_lat * MA_CYCLE_SCALE() + (excess * 50 + 99) / 100;
+        }
+        // MA_STRIDE_RANDOM gets 0% prefetcher hiding -> full tier latency
+    }
+    if (is_simd == 1) {
+        eff_mcyc = eff_mcyc + 1000; // +1c vector load-to-use alignment/bypass
+    }
+    return eff_mcyc;
+}
+
+fn ma_node_lat_mcyc(nd: MaNode, tier: i32, arch: MicroarchProfile, objective: i32) i64 {
+    let op: i32 = nd.opcode;
+    if (op == MA_OP_INPUT()) { return 0; }
+    if (op == MA_OP_LOAD()) {
+        return ma_effective_load_lat_mcyc(nd.stride_kind, tier, arch, objective, 0);
+    }
+    if (op == MA_OP_SIMD_LOAD()) {
+        return ma_effective_load_lat_mcyc(nd.stride_kind, tier, arch, objective, 1);
+    }
+    if (op == MA_OP_BRANCH()) {
+        let p_bps: i64 = nd.mispred_bps as i64;
+        if (objective == OBJ_REALTIME_WCET()) {
+            p_bps = MA_BPS_SCALE(); // 100% misprediction under WCET
+        }
+        if (p_bps < 0) { p_bps = 0; }
+        if (p_bps > MA_BPS_SCALE()) { p_bps = MA_BPS_SCALE(); }
+        let mispred_mcyc: i64 = (p_bps * (arch.branch_mispredict_lat as i64) * MA_CYCLE_SCALE()) / MA_BPS_SCALE();
+        return MA_CYCLE_SCALE() + mispred_mcyc;
+    }
+    if (op == MA_OP_SYNC()) {
+        if (arch.is_gpu == 1) { return 2000 * MA_CYCLE_SCALE(); }
+        return 24 * MA_CYCLE_SCALE();
+    }
+    let lat: i64 = 1;
+    if (op == MA_OP_MUL()) { lat = 3; }
+    else if (op == MA_OP_DIV()) {
+        if (arch.arch_id == ARCH_X86_GOLDEN_COVE()) { lat = 16; }
+        else if (arch.arch_id == ARCH_ARM64_NEOVERSE_V2()) { lat = 12; }
+        else if (arch.is_gpu == 1) { lat = 24; }
+        else { lat = 14; }
+    } else if (op == MA_OP_SIMD_ADD() || op == MA_OP_SIMD_BLEND()) {
+        if (arch.arch_id == ARCH_ARM64_NEOVERSE_V2()) { lat = 2; }
+        else { lat = 1; }
+    } else if (op == MA_OP_SIMD_MUL() || op == MA_OP_FMUL()) {
+        if (arch.arch_id == ARCH_X86_GOLDEN_COVE()) { lat = 4; }
+        else { lat = 3; }
+    } else if (op == MA_OP_SIMD_FMA()) {
+        lat = 4;
+    } else if (op == MA_OP_FADD()) {
+        if (arch.arch_id == ARCH_X86_GOLDEN_COVE()) { lat = 4; }
+        else if (arch.arch_id == ARCH_ARM64_NEOVERSE_V2()) { lat = 2; }
+        else { lat = 3; }
+    }
+    let eff: i64 = lat - (nd.bypass_bonus as i64);
+    if (eff < 1) { eff = 1; }
+    return eff * MA_CYCLE_SCALE();
+}
+
+fn ma_invalid_result(arch_id: i32, objective: i32) MaEvalResult {
+    return MaEvalResult{
+        .valid = 0,
+        .arch_id = arch_id,
+        .objective = objective,
+        .node_count = 0,
+        .total_uops = 0,
+        .critical_path_mcyc = 0,
+        .port_bound_mcyc = 0,
+        .issue_bound_mcyc = 0,
+        .mem_bw_bound_mcyc = 0,
+        .list_sched_mcyc = 0,
+        .spill_penalty_mcyc = 0,
+        .branch_penalty_mcyc = 0,
+        .exec_mcyc = 0,
+        .wall_ps = 0,
+        .ilp_x1000 = 0,
+        .bottleneck_port = PORT_NONE(),
+        .cache_tier = MA_TIER_L1(),
+        .peak_live_gpr = 0,
+        .peak_live_vec = 0,
+        .gpr_spills = 0,
+        .vec_spills = 0,
+        .spill_uops = 0,
+        .gpu_launch_mcyc = 0,
+        .gpu_h2d_mcyc = 0,
+        .gpu_kernel_mcyc = 0,
+        .gpu_sync_mcyc = 0,
+        .gpu_d2h_mcyc = 0,
+        .code_bytes = 0,
+        .mem_footprint_bytes = 0,
+        .energy_pj = 0,
+        .efficiency_score = 0,
+    };
+}
+
+// ── helper: check if node `pred` is an operand of `nd` ───────────────────────
+
+fn ma_is_operand_of(pred: i32, nd: MaNode) i32 {
+    if (nd.op0 == pred || nd.op1 == pred || nd.op2 == pred) { return 1; }
+    return 0;
+}
+
+fn ma_pred_count(nd: MaNode, n: i32) i32 {
+    let c: i32 = 0;
+    if (nd.op0 >= 0 && nd.op0 < n) { c = c + 1; }
+    if (nd.op1 >= 0 && nd.op1 < n && nd.op1 != nd.op0) { c = c + 1; }
+    if (nd.op2 >= 0 && nd.op2 < n && nd.op2 != nd.op0 && nd.op2 != nd.op1) { c = c + 1; }
+    return c;
+}
+
+// ── core DAG hardware evaluator ──────────────────────────────────────────────
+
+fn ma_evaluate_dag(dag: MaDag, arch: MicroarchProfile, objective: i32) MaEvalResult {
+    let n: i32 = dag.nodes.len;
+    if (n <= 0) {
+        return ma_invalid_result(arch.arch_id, objective);
+    }
+
+    // 1. Validate operand indices and build Kahn topological order
+    let indeg: ArrayList[i32] = make[i32](n);
+    let topo: ArrayList[i32] = make[i32](n);
+    let visited: ArrayList[i32] = make[i32](n);
+    let i: i32 = 0;
+    while (i < n) {
+        let nd: MaNode = dag.nodes.data[i];
+        if (nd.op0 >= n || nd.op1 >= n || nd.op2 >= n) {
+            free[i32](&indeg);
+            free[i32](&topo);
+            free[i32](&visited);
+            return ma_invalid_result(arch.arch_id, objective);
+        }
+        push[i32](&indeg, ma_pred_count(nd, n));
+        push[i32](&visited, 0);
+        i = i + 1;
+    }
+
+    let placed: i32 = 0;
+    while (placed < n) {
+        let chosen: i32 = 0 - 1;
+        let scan: i32 = 0;
+        while (scan < n) {
+            if (visited.data[scan] == 0 && indeg.data[scan] == 0) {
+                chosen = scan;
+                scan = n;
+            }
+            scan = scan + 1;
+        }
+        if (chosen < 0) {
+            // Cycle detected -> fail closed
+            free[i32](&indeg);
+            free[i32](&topo);
+            free[i32](&visited);
+            return ma_invalid_result(arch.arch_id, objective);
+        }
+        visited.data[chosen] = 1;
+        push[i32](&topo, chosen);
+        placed = placed + 1;
+        let succ: i32 = 0;
+        while (succ < n) {
+            if (visited.data[succ] == 0 && ma_is_operand_of(chosen, dag.nodes.data[succ]) == 1) {
+                indeg.data[succ] = indeg.data[succ] - 1;
+            }
+            succ = succ + 1;
+        }
+    }
+    free[i32](&indeg);
+    free[i32](&visited);
+
+    // 2. Cache hierarchy classification & per-node effective latencies
+    let tier: i32 = ma_cache_tier(dag.working_set_bytes, arch);
+    let tier_bw: i64 = ma_tier_bw(tier, arch);
+    if (objective == OBJ_REALTIME_WCET()) {
+        tier = MA_TIER_DRAM();
+        tier_bw = arch.dram_bw_mb_s;
+    }
+
+    let node_lat: ArrayList[i64] = make[i64](n);
+    let es: ArrayList[i64] = make[i64](n);
+    let ef: ArrayList[i64] = make[i64](n);
+    let ls: ArrayList[i64] = make[i64](n);
+    let lf: ArrayList[i64] = make[i64](n);
+    let branch_pen_mcyc: i64 = 0;
+    let has_random_mem: i32 = 0;
+    let has_const_mem: i32 = 0;
+
+    i = 0;
+    while (i < n) {
+        let nd: MaNode = dag.nodes.data[i];
+        let lat_m: i64 = ma_node_lat_mcyc(nd, tier, arch, objective);
+        push[i64](&node_lat, lat_m);
+        push[i64](&es, 0);
+        push[i64](&ef, 0);
+        push[i64](&ls, 0);
+        push[i64](&lf, 0);
+        if (nd.opcode == MA_OP_BRANCH()) {
+            let bp: i64 = lat_m - MA_CYCLE_SCALE();
+            if (bp > 0) { branch_pen_mcyc = branch_pen_mcyc + bp; }
+        }
+        if (nd.opcode == MA_OP_LOAD() || nd.opcode == MA_OP_SIMD_LOAD() ||
+            nd.opcode == MA_OP_STORE() || nd.opcode == MA_OP_SIMD_STORE()) {
+            if (nd.stride_kind == MA_STRIDE_RANDOM()) { has_random_mem = 1; }
+            else if (nd.stride_kind == MA_STRIDE_CONST()) { has_const_mem = 1; }
+        }
+        i = i + 1;
+    }
+
+    // 3. Forward longest-path DP (Critical-Path Latency L_cp)
+    let cp_mcyc: i64 = 0;
+    let ti: i32 = 0;
+    while (ti < n) {
+        let u: i32 = topo.data[ti];
+        let nd: MaNode = dag.nodes.data[u];
+        let start: i64 = 0;
+        if (nd.op0 >= 0 && ef.data[nd.op0] > start) { start = ef.data[nd.op0]; }
+        if (nd.op1 >= 0 && ef.data[nd.op1] > start) { start = ef.data[nd.op1]; }
+        if (nd.op2 >= 0 && ef.data[nd.op2] > start) { start = ef.data[nd.op2]; }
+        es.data[u] = start;
+        let fin: i64 = start + node_lat.data[u];
+        ef.data[u] = fin;
+        if (fin > cp_mcyc) { cp_mcyc = fin; }
+        ti = ti + 1;
+    }
+
+    // Backward ALAP pass for critical-path-first list scheduling priority
+    i = 0;
+    while (i < n) {
+        lf.data[i] = cp_mcyc;
+        ls.data[i] = cp_mcyc - node_lat.data[i];
+        i = i + 1;
+    }
+    ti = n - 1;
+    while (ti >= 0) {
+        let u: i32 = topo.data[ti];
+        let min_succ: i64 = cp_mcyc;
+        let v: i32 = 0;
+        while (v < n) {
+            if (ma_is_operand_of(u, dag.nodes.data[v]) == 1) {
+                if (ls.data[v] < min_succ) { min_succ = ls.data[v]; }
+            }
+            v = v + 1;
+        }
+        lf.data[u] = min_succ;
+        ls.data[u] = min_succ - node_lat.data[u];
+        ti = ti - 1;
+    }
+
+    // 4. Register pressure & spill-cliff computation over topological schedule
+    let pos: ArrayList[i32] = make[i32](n);
+    let last_use: ArrayList[i32] = make[i32](n);
+    i = 0;
+    while (i < n) {
+        push[i32](&pos, 0);
+        push[i32](&last_use, 0);
+        i = i + 1;
+    }
+    ti = 0;
+    while (ti < n) {
+        pos.data[topo.data[ti]] = ti;
+        ti = ti + 1;
+    }
+    i = 0;
+    while (i < n) {
+        let nd: MaNode = dag.nodes.data[i];
+        let lu: i32 = pos.data[i];
+        if (nd.is_output == 1) { lu = n; }
+        let v: i32 = 0;
+        while (v < n) {
+            if (ma_is_operand_of(i, dag.nodes.data[v]) == 1) {
+                if (pos.data[v] > lu) { lu = pos.data[v]; }
+            }
+            v = v + 1;
+        }
+        last_use.data[i] = lu;
+        i = i + 1;
+    }
+
+    let peak_gpr: i32 = 0;
+    let peak_vec: i32 = 0;
+    ti = 0;
+    while (ti < n) {
+        let live_g: i32 = 0;
+        let live_v: i32 = 0;
+        let u: i32 = 0;
+        while (u < n) {
+            let nd: MaNode = dag.nodes.data[u];
+            if (nd.reg_class != MA_REG_NONE()) {
+                let def_p: i32 = pos.data[u];
+                if (nd.opcode == MA_OP_INPUT()) { def_p = 0; }
+                let lu_p: i32 = last_use.data[u];
+                if (def_p <= ti && (lu_p > ti || (def_p == ti && lu_p >= ti) || nd.is_output == 1)) {
+                    if (nd.reg_class == MA_REG_GPR()) { live_g = live_g + 1; }
+                    else if (nd.reg_class == MA_REG_VEC()) { live_v = live_v + 1; }
+                }
+            }
+            u = u + 1;
+        }
+        if (live_g > peak_gpr) { peak_gpr = live_g; }
+        if (live_v > peak_vec) { peak_vec = live_v; }
+        ti = ti + 1;
+    }
+    free[i32](&pos);
+    free[i32](&last_use);
+
+    let gpr_spills: i32 = 0;
+    if (peak_gpr > arch.gpr_allocatable) {
+        gpr_spills = peak_gpr - arch.gpr_allocatable;
+    }
+    let vec_spills: i32 = 0;
+    if (peak_vec > arch.vec_allocatable) {
+        vec_spills = peak_vec - arch.vec_allocatable;
+    }
+    let total_spills: i32 = gpr_spills + vec_spills;
+    let spill_stores: i32 = total_spills;
+    let spill_reloads: i32 = total_spills + (total_spills / 2);
+    let spill_uops: i32 = spill_stores + spill_reloads;
+    let spill_pen_mcyc: i64 = 0;
+    if (total_spills > 0) {
+        // L1 stack store-to-load forwarding latency along critical spill chain,
+        // overlapping up to min(ports_load, ports_store) parallel spill pairs.
+        let par_spill: i64 = arch.ports_store as i64;
+        if (arch.ports_load < arch.ports_store) { par_spill = arch.ports_load as i64; }
+        if (par_spill < 1) { par_spill = 1; }
+        let spill_waves: i64 = ma_ceil_div_i64(total_spills as i64, par_spill);
+        spill_pen_mcyc = spill_waves * (arch.spill_store_load_fwd_lat as i64) * MA_CYCLE_SCALE()
+            + ((total_spills as i64) * 500);
+    }
+
+    // 5. Execution-port demand, issue width, memory traffic & efficiency proxies
+    let dem_alu: i64 = 0;
+    let dem_mul: i64 = 0;
+    let dem_shf: i64 = 0;
+    let dem_load: i64 = spill_reloads as i64;
+    let dem_store: i64 = spill_stores as i64;
+    let dem_simd: i64 = 0;
+    let dem_div: i64 = 0;
+    let dem_branch: i64 = 0;
+    let total_uops: i32 = spill_uops;
+    let code_bytes: i64 = (spill_uops as i64) * 5;
+    let iter_mem_bytes: i64 = (spill_uops as i64) * 8;
+    let alu_ops_cnt: i64 = 0;
+    let simd_ops_cnt: i64 = 0;
+
+    i = 0;
+    while (i < n) {
+        let nd: MaNode = dag.nodes.data[i];
+        let uops: i32 = ma_op_uops(nd.opcode);
+        total_uops = total_uops + uops;
+        code_bytes = code_bytes + ma_op_code_bytes(nd.opcode, arch.arch_id);
+        let p: i32 = ma_op_port(nd.opcode);
+        if (p == PORT_ALU()) { dem_alu = dem_alu + (uops as i64); alu_ops_cnt = alu_ops_cnt + 1; }
+        else if (p == PORT_MUL()) { dem_mul = dem_mul + (uops as i64); alu_ops_cnt = alu_ops_cnt + 1; }
+        else if (p == PORT_SHF()) { dem_shf = dem_shf + (uops as i64); alu_ops_cnt = alu_ops_cnt + 1; }
+        else if (p == PORT_LOAD()) { dem_load = dem_load + (uops as i64); alu_ops_cnt = alu_ops_cnt + 1; }
+        else if (p == PORT_STORE()) { dem_store = dem_store + (uops as i64); alu_ops_cnt = alu_ops_cnt + 1; }
+        else if (p == PORT_SIMD()) { dem_simd = dem_simd + (uops as i64); simd_ops_cnt = simd_ops_cnt + 1; }
+        else if (p == PORT_DIV()) {
+            // Non-pipelined divider occupancy blocks PORT_DIV for div_blocking_cycles
+            dem_div = dem_div + (arch.div_blocking_cycles as i64);
+            alu_ops_cnt = alu_ops_cnt + 2;
+        } else if (p == PORT_BRANCH()) {
+            dem_branch = dem_branch + (uops as i64);
+            alu_ops_cnt = alu_ops_cnt + 1;
+        }
+        if (nd.mem_bytes > 0) {
+            let eff_b: i64 = nd.mem_bytes;
+            if (nd.stride_kind == MA_STRIDE_RANDOM() && eff_b < 64) {
+                eff_b = 64; // Random gather fetches whole 64B cache line
+            }
+            iter_mem_bytes = iter_mem_bytes + eff_b;
+        }
+        i = i + 1;
+    }
+
+    let t_alu: i64 = ma_ceil_div_i64(dem_alu * MA_CYCLE_SCALE(), arch.ports_alu as i64);
+    let t_mul: i64 = ma_ceil_div_i64(dem_mul * MA_CYCLE_SCALE(), arch.ports_mul as i64);
+    let t_shf: i64 = ma_ceil_div_i64(dem_shf * MA_CYCLE_SCALE(), arch.ports_shf as i64);
+    let t_load: i64 = ma_ceil_div_i64(dem_load * MA_CYCLE_SCALE(), arch.ports_load as i64);
+    let t_store: i64 = ma_ceil_div_i64(dem_store * MA_CYCLE_SCALE(), arch.ports_store as i64);
+    let t_simd: i64 = ma_ceil_div_i64(dem_simd * MA_CYCLE_SCALE(), arch.ports_simd as i64);
+    let t_div: i64 = ma_ceil_div_i64(dem_div * MA_CYCLE_SCALE(), arch.ports_div as i64);
+    let t_branch: i64 = ma_ceil_div_i64(dem_branch * MA_CYCLE_SCALE(), arch.ports_branch as i64);
+
+    let port_bound: i64 = t_alu;
+    let bport: i32 = PORT_ALU();
+    if (t_mul > port_bound) { port_bound = t_mul; bport = PORT_MUL(); }
+    if (t_shf > port_bound) { port_bound = t_shf; bport = PORT_SHF(); }
+    if (t_load > port_bound) { port_bound = t_load; bport = PORT_LOAD(); }
+    if (t_store > port_bound) { port_bound = t_store; bport = PORT_STORE(); }
+    if (t_simd > port_bound) { port_bound = t_simd; bport = PORT_SIMD(); }
+    if (t_div > port_bound) { port_bound = t_div; bport = PORT_DIV(); }
+    if (t_branch > port_bound) { port_bound = t_branch; bport = PORT_BRANCH(); }
+    if (port_bound == 0) { bport = PORT_NONE(); }
+
+    let issue_bound: i64 = ma_ceil_div_i64((total_uops as i64) * MA_CYCLE_SCALE(), arch.issue_width as i64);
+
+    // 6. Finite-port cycle-accurate OoO list-scheduling simulator
+    let done: ArrayList[i32] = make[i32](n);
+    let ready_c: ArrayList[i64] = make[i64](n);
+    let fin_m: ArrayList[i64] = make[i64](n);
+    i = 0;
+    while (i < n) {
+        push[i32](&done, 0);
+        push[i64](&ready_c, 0);
+        push[i64](&fin_m, 0);
+        i = i + 1;
+    }
+
+    let scheduled: i32 = 0;
+    // Immediately retire zero-cost INPUT nodes at cycle 0
+    i = 0;
+    while (i < n) {
+        if (dag.nodes.data[i].opcode == MA_OP_INPUT()) {
+            done.data[i] = 1;
+            fin_m.data[i] = 0;
+            scheduled = scheduled + 1;
+        }
+        i = i + 1;
+    }
+
+    let cyc: i64 = 0;
+    let div_free_cyc: i64 = 0;
+    let list_mcyc: i64 = 0;
+
+    while (scheduled < n) {
+        // Compute earliest ready cycle among unscheduled nodes with all preds done
+        let any_ready_now: i32 = 0;
+        let next_wake: i64 = 0 - 1;
+        i = 0;
+        while (i < n) {
+            if (done.data[i] == 0) {
+                let nd: MaNode = dag.nodes.data[i];
+                let preds_ok: i32 = 1;
+                let r_m: i64 = 0;
+                if (nd.op0 >= 0) {
+                    if (done.data[nd.op0] == 0) { preds_ok = 0; }
+                    else if (fin_m.data[nd.op0] > r_m) { r_m = fin_m.data[nd.op0]; }
+                }
+                if (nd.op1 >= 0) {
+                    if (done.data[nd.op1] == 0) { preds_ok = 0; }
+                    else if (fin_m.data[nd.op1] > r_m) { r_m = fin_m.data[nd.op1]; }
+                }
+                if (nd.op2 >= 0) {
+                    if (done.data[nd.op2] == 0) { preds_ok = 0; }
+                    else if (fin_m.data[nd.op2] > r_m) { r_m = fin_m.data[nd.op2]; }
+                }
+                if (preds_ok == 1) {
+                    let rc_cyc: i64 = r_m / MA_CYCLE_SCALE();
+                    if (nd.opcode == MA_OP_DIV() && div_free_cyc > rc_cyc) {
+                        rc_cyc = div_free_cyc;
+                    }
+                    ready_c.data[i] = rc_cyc;
+                    if (rc_cyc <= cyc) {
+                        any_ready_now = 1;
+                    } else if (next_wake < 0 || rc_cyc < next_wake) {
+                        next_wake = rc_cyc;
+                    }
+                } else {
+                    ready_c.data[i] = 0 - 1;
+                }
+            }
+            i = i + 1;
+        }
+
+        if (any_ready_now == 0) {
+            if (next_wake > cyc) {
+                cyc = next_wake;
+            } else {
+                cyc = cyc + 1;
+            }
+        } else {
+            // Finite per-cycle issue and execution port slots
+            let rem_iss: i32 = arch.issue_width;
+            let rem_alu: i32 = arch.ports_alu;
+            let rem_mul: i32 = arch.ports_mul;
+            let rem_shf: i32 = arch.ports_shf;
+            let rem_ld: i32 = arch.ports_load;
+            let rem_st: i32 = arch.ports_store;
+            let rem_simd: i32 = arch.ports_simd;
+            let rem_div: i32 = arch.ports_div;
+            let rem_br: i32 = arch.ports_branch;
+
+            let issued_any: i32 = 1;
+            while (issued_any == 1 && rem_iss > 0) {
+                issued_any = 0;
+                // Pick highest-priority (smallest latest_start) ready node that fits a port
+                let best: i32 = 0 - 1;
+                let best_ls: i64 = 0;
+                i = 0;
+                while (i < n) {
+                    if (done.data[i] == 0 && ready_c.data[i] >= 0 && ready_c.data[i] <= cyc) {
+                        let nd: MaNode = dag.nodes.data[i];
+                        let uops: i32 = ma_op_uops(nd.opcode);
+                        let p: i32 = ma_op_port(nd.opcode);
+                        let can_fit: i32 = 0;
+                        if (rem_iss >= uops) {
+                            if (p == PORT_ALU() && rem_alu > 0) { can_fit = 1; }
+                            else if (p == PORT_MUL() && rem_mul > 0) { can_fit = 1; }
+                            else if (p == PORT_SHF() && rem_shf > 0) { can_fit = 1; }
+                            else if (p == PORT_LOAD() && rem_ld > 0) { can_fit = 1; }
+                            else if (p == PORT_STORE() && rem_st > 0) { can_fit = 1; }
+                            else if (p == PORT_SIMD() && rem_simd > 0) { can_fit = 1; }
+                            else if (p == PORT_DIV() && rem_div > 0 && cyc >= div_free_cyc) { can_fit = 1; }
+                            else if (p == PORT_BRANCH() && rem_br > 0) { can_fit = 1; }
+                        }
+                        if (can_fit == 1) {
+                            if (best < 0 || ls.data[i] < best_ls) {
+                                best = i;
+                                best_ls = ls.data[i];
+                            }
+                        }
+                    }
+                    i = i + 1;
+                }
+                if (best >= 0) {
+                    let bnd: MaNode = dag.nodes.data[best];
+                    let bp: i32 = ma_op_port(bnd.opcode);
+                    let buops: i32 = ma_op_uops(bnd.opcode);
+                    rem_iss = rem_iss - buops;
+                    if (bp == PORT_ALU()) { rem_alu = rem_alu - 1; }
+                    else if (bp == PORT_MUL()) { rem_mul = rem_mul - 1; }
+                    else if (bp == PORT_SHF()) { rem_shf = rem_shf - 1; }
+                    else if (bp == PORT_LOAD()) { rem_ld = rem_ld - 1; }
+                    else if (bp == PORT_STORE()) { rem_st = rem_st - 1; }
+                    else if (bp == PORT_SIMD()) { rem_simd = rem_simd - 1; }
+                    else if (bp == PORT_DIV()) {
+                        rem_div = rem_div - 1;
+                        div_free_cyc = cyc + (arch.div_blocking_cycles as i64);
+                    } else if (bp == PORT_BRANCH()) { rem_br = rem_br - 1; }
+
+                    // Preserve exact sub-cycle start if predecessor finished mid-cycle
+                    let start_m: i64 = cyc * MA_CYCLE_SCALE();
+                    if (bnd.op0 >= 0 && fin_m.data[bnd.op0] > start_m) { start_m = fin_m.data[bnd.op0]; }
+                    if (bnd.op1 >= 0 && fin_m.data[bnd.op1] > start_m) { start_m = fin_m.data[bnd.op1]; }
+                    if (bnd.op2 >= 0 && fin_m.data[bnd.op2] > start_m) { start_m = fin_m.data[bnd.op2]; }
+                    let fm: i64 = start_m + node_lat.data[best];
+                    fin_m.data[best] = fm;
+                    if (fm > list_mcyc) { list_mcyc = fm; }
+                    done.data[best] = 1;
+                    scheduled = scheduled + 1;
+                    issued_any = 1;
+                }
+            }
+            cyc = cyc + 1;
+        }
+    }
+
+    free[i32](&done);
+    free[i64](&ready_c);
+    free[i64](&fin_m);
+    free[i64](&node_lat);
+    free[i64](&es);
+    free[i64](&ef);
+    free[i64](&ls);
+    free[i64](&lf);
+    free[i32](&topo);
+
+    let eff_cp_mcyc: i64 = cp_mcyc + spill_pen_mcyc;
+    let eff_list_mcyc: i64 = list_mcyc + spill_pen_mcyc;
+
+    // 7. Memory bandwidth roofline & multi-iteration / CPU vs GPU scaling
+    let eff_bw: i64 = tier_bw;
+    if (has_random_mem == 1) {
+        eff_bw = (tier_bw * 40) / 100;
+    } else if (has_const_mem == 1) {
+        eff_bw = (tier_bw * 75) / 100;
+    }
+    if (eff_bw < 1) { eff_bw = 1; }
+
+    let tc: i64 = dag.trip_count;
+    if (tc < 1) { tc = 1; }
+    let threads: i64 = dag.thread_count as i64;
+    if (threads < 1) { threads = 1; }
+
+    let total_mem_bytes: i64 = iter_mem_bytes * ma_max_i64(tc, dag.parallel_items);
+    let mem_bw_mcyc: i64 = ma_bw_mcyc(total_mem_bytes, arch.clock_mhz, eff_bw);
+
+    let exec_mcyc: i64 = 0;
+    let dyn_exec_units: i64 = tc;
+    let gpu_launch_m: i64 = 0;
+    let gpu_h2d_m: i64 = 0;
+    let gpu_kernel_m: i64 = 0;
+    let gpu_sync_m: i64 = 0;
+    let gpu_d2h_m: i64 = 0;
+
+    if (arch.is_gpu == 1) {
+        gpu_launch_m = arch.gpu_launch_cycles * MA_CYCLE_SCALE();
+        gpu_h2d_m = ma_bw_mcyc(dag.h2d_bytes, arch.clock_mhz, arch.pcie_bw_mb_s);
+        gpu_d2h_m = ma_bw_mcyc(dag.d2h_bytes, arch.clock_mhz, arch.pcie_bw_mb_s);
+        gpu_sync_m = (arch.gpu_sync_barrier_cycles + (dag.sync_count as i64) * 2000) * MA_CYCLE_SCALE();
+
+        let items: i64 = ma_max_i64(dag.parallel_items, tc);
+        let warps: i64 = ma_ceil_div_i64(items, arch.warp_width as i64);
+        dyn_exec_units = warps;
+        let rounds: i64 = ma_ceil_div_i64(warps, arch.compute_units as i64);
+        let per_warp_thru: i64 = ma_max_i64(port_bound, issue_bound);
+        if (per_warp_thru < MA_CYCLE_SCALE()) { per_warp_thru = MA_CYCLE_SCALE(); }
+        let compute_m: i64 = rounds * per_warp_thru;
+        if (dag.is_loop_carried == 1) {
+            compute_m = rounds * ma_max_i64(eff_cp_mcyc, eff_list_mcyc);
+        }
+        gpu_kernel_m = ma_max_i64(eff_list_mcyc, ma_max_i64(compute_m, mem_bw_mcyc));
+        exec_mcyc = gpu_launch_m + gpu_h2d_m + gpu_kernel_m + gpu_sync_m + gpu_d2h_m;
+    } else {
+        let single_roofline: i64 = ma_max_i64(
+            ma_max_i64(eff_cp_mcyc, port_bound),
+            ma_max_i64(issue_bound, ma_bw_mcyc(iter_mem_bytes, arch.clock_mhz, eff_bw))
+        );
+        let single_iter: i64 = ma_max_i64(single_roofline, eff_list_mcyc);
+
+        if (tc == 1) {
+            exec_mcyc = ma_max_i64(single_iter, mem_bw_mcyc);
+        } else {
+            let iters_per_thread: i64 = ma_ceil_div_i64(tc, threads);
+            if (dag.is_loop_carried == 1) {
+                // Loop-carried dependency serializes iterations by critical path
+                let carried_m: i64 = single_iter * iters_per_thread;
+                exec_mcyc = ma_max_i64(carried_m, mem_bw_mcyc);
+            } else {
+                // Independent iterations overlap in OoO reservation stations:
+                // prologue latency + steady-state throughput rate
+                let steady_rate: i64 = ma_max_i64(port_bound, issue_bound);
+                if (steady_rate < 500) { steady_rate = 500; }
+                let pipelined_m: i64 = eff_list_mcyc + (iters_per_thread - 1) * steady_rate;
+                exec_mcyc = ma_max_i64(pipelined_m, mem_bw_mcyc);
+            }
+        }
+        if (dag.sync_count > 0 && dag.thread_count > 1) {
+            exec_mcyc = exec_mcyc + (dag.sync_count as i64) * 24 * MA_CYCLE_SCALE();
+        }
+    }
+
+    // Wall-clock time in picoseconds: (exec_mcyc / 1000 cycles) / (clock_mhz * 10^6 cyc/s) * 10^12 ps/s
+    // = exec_mcyc * 1000 / clock_mhz
+    let wall_ps: i64 = ma_ceil_div_i64(exec_mcyc * 1000, arch.clock_mhz);
+
+    // Effective ILP (IPC * 1000)
+    let ilp_x1000: i64 = 0;
+    if (exec_mcyc > 0) {
+        let total_dyn_uops: i64 = (total_uops as i64) * dyn_exec_units;
+        ilp_x1000 = (total_dyn_uops * MA_CYCLE_SCALE() * 1000) / exec_mcyc;
+    }
+
+    // Efficiency-second metrics (code bytes + memory footprint + energy proxy)
+    let mem_footprint: i64 = dag.working_set_bytes + (total_spills as i64) * 8;
+    let dram_bytes: i64 = 0;
+    if (tier == MA_TIER_DRAM() || arch.is_gpu == 1) {
+        dram_bytes = total_mem_bytes + dag.h2d_bytes + dag.d2h_bytes;
+    }
+    let energy_pj: i64 = (alu_ops_cnt * arch.pj_per_alu_op + simd_ops_cnt * arch.pj_per_simd_op) * dyn_exec_units
+        + (spill_uops as i64) * 25 * dyn_exec_units
+        + dram_bytes * arch.pj_per_dram_byte;
+    let eff_score: i64 = code_bytes * 10 + (mem_footprint / 64) * 5 + (energy_pj / 100);
+
+    return MaEvalResult{
+        .valid = 1,
+        .arch_id = arch.arch_id,
+        .objective = objective,
+        .node_count = n,
+        .total_uops = total_uops,
+        .critical_path_mcyc = eff_cp_mcyc,
+        .port_bound_mcyc = port_bound,
+        .issue_bound_mcyc = issue_bound,
+        .mem_bw_bound_mcyc = mem_bw_mcyc,
+        .list_sched_mcyc = eff_list_mcyc,
+        .spill_penalty_mcyc = spill_pen_mcyc,
+        .branch_penalty_mcyc = branch_pen_mcyc,
+        .exec_mcyc = exec_mcyc,
+        .wall_ps = wall_ps,
+        .ilp_x1000 = ilp_x1000,
+        .bottleneck_port = bport,
+        .cache_tier = tier,
+        .peak_live_gpr = peak_gpr,
+        .peak_live_vec = peak_vec,
+        .gpr_spills = gpr_spills,
+        .vec_spills = vec_spills,
+        .spill_uops = spill_uops,
+        .gpu_launch_mcyc = gpu_launch_m,
+        .gpu_h2d_mcyc = gpu_h2d_m,
+        .gpu_kernel_mcyc = gpu_kernel_m,
+        .gpu_sync_mcyc = gpu_sync_m,
+        .gpu_d2h_mcyc = gpu_d2h_m,
+        .code_bytes = code_bytes,
+        .mem_footprint_bytes = mem_footprint,
+        .energy_pj = energy_pj,
+        .efficiency_score = eff_score,
+    };
+}
+
+// ── CPU SIMD vs GPU Offload Workload Evaluator ───────────────────────────────
+// Evaluates a per-element data-parallel kernel DAG over `parallel_items` elements
+// of `elem_bits` width, automatically scaling CPU SIMD lane packing vs. GPU
+// warp dispatch, PCIe transfer, and barrier synchronization.
+
+fn ma_evaluate_parallel_workload(
+    kernel_dag: MaDag,
+    parallel_items: i64,
+    elem_bits: i32,
+    h2d_bytes: i64,
+    d2h_bytes: i64,
+    sync_count: i32,
+    arch: MicroarchProfile,
+    objective: i32,
+) MaEvalResult {
+    let scaled: MaDag = MaDag{
+        .nodes = kernel_dag.nodes,
+        .working_set_bytes = kernel_dag.working_set_bytes,
+        .trip_count = 1,
+        .parallel_items = parallel_items,
+        .h2d_bytes = 0,
+        .d2h_bytes = 0,
+        .thread_count = kernel_dag.thread_count,
+        .sync_count = sync_count,
+        .is_loop_carried = kernel_dag.is_loop_carried,
+    };
+    if (arch.is_gpu == 1) {
+        scaled.trip_count = 1;
+        scaled.parallel_items = parallel_items;
+        scaled.h2d_bytes = h2d_bytes;
+        scaled.d2h_bytes = d2h_bytes;
+    } else {
+        let eb: i32 = elem_bits;
+        if (eb < 8) { eb = 32; }
+        let lanes: i64 = (arch.simd_width_bits / eb) as i64;
+        if (lanes < 1) { lanes = 1; }
+        scaled.trip_count = ma_ceil_div_i64(parallel_items, lanes);
+        scaled.parallel_items = parallel_items;
+    }
+    return ma_evaluate_dag(scaled, arch, objective);
+}
+
+// ── Performance-First, Efficiency-Second Candidate Comparator ────────────────
+// Returns: -1 if `a` wins, 1 if `b` wins, 0 if exact tie.
+// Within `tol_bps` (default 200 bps = 2.00%) of the primary objective, falls back
+// to secondary efficiency / performance tie-breakers.
+
+fn ma_within_tol(va: i64, vb: i64, tol_bps: i32) i32 {
+    let lo: i64 = ma_min_i64(va, vb);
+    let diff: i64 = ma_abs_i64(va - vb);
+    if (lo <= 0) {
+        if (diff == 0) { return 1; }
+        return 0;
+    }
+    if (diff * MA_BPS_SCALE() <= lo * (tol_bps as i64)) { return 1; }
+    return 0;
+}
+
+fn ma_compare_candidates(a: MaEvalResult, b: MaEvalResult, objective: i32, tol_bps: i32) i32 {
+    if (a.valid == 0 && b.valid == 0) { return 0; }
+    if (a.valid == 0) { return 1; }
+    if (b.valid == 0) { return 0 - 1; }
+
+    if (objective == OBJ_SIZE_FIRST()) {
+        if (ma_within_tol(a.code_bytes, b.code_bytes, tol_bps) == 0) {
+            if (a.code_bytes < b.code_bytes) { return 0 - 1; }
+            return 1;
+        }
+        if (a.exec_mcyc < b.exec_mcyc) { return 0 - 1; }
+        if (b.exec_mcyc < a.exec_mcyc) { return 1; }
+        if (a.code_bytes < b.code_bytes) { return 0 - 1; }
+        if (b.code_bytes < a.code_bytes) { return 1; }
+        return 0;
+    }
+
+    if (objective == OBJ_ENERGY_FIRST()) {
+        if (ma_within_tol(a.energy_pj, b.energy_pj, tol_bps) == 0) {
+            if (a.energy_pj < b.energy_pj) { return 0 - 1; }
+            return 1;
+        }
+        if (a.exec_mcyc < b.exec_mcyc) { return 0 - 1; }
+        if (b.exec_mcyc < a.exec_mcyc) { return 1; }
+        if (a.energy_pj < b.energy_pj) { return 0 - 1; }
+        if (b.energy_pj < a.energy_pj) { return 1; }
+        return 0;
+    }
+
+    // OBJ_PERF_FIRST (default) and OBJ_REALTIME_WCET:
+    // Performance FIRST (wall_ps if cross-arch clocks differ, exec_mcyc on same arch),
+    // Efficiency SECOND within tolerance band!
+    let pa: i64 = a.exec_mcyc;
+    let pb: i64 = b.exec_mcyc;
+    if (a.arch_id != b.arch_id) {
+        pa = a.wall_ps;
+        pb = b.wall_ps;
+    }
+    if (ma_within_tol(pa, pb, tol_bps) == 0) {
+        if (pa < pb) { return 0 - 1; }
+        return 1;
+    }
+    // Within performance tolerance band -> efficiency tie-breaker
+    if (a.efficiency_score < b.efficiency_score) { return 0 - 1; }
+    if (b.efficiency_score < a.efficiency_score) { return 1; }
+    if (pa < pb) { return 0 - 1; }
+    if (pb < pa) { return 1; }
+    return 0;
+}
+
+// ── Empirical Prediction-Accuracy Calibration Engine ─────────────────────────
+
+fn ma_calib_new() MaCalibration {
+    return MaCalibration{ .samples = make[MaCalibSample](16) };
+}
+
+fn ma_calib_free(cal: *MaCalibration) void {
+    free[MaCalibSample](&cal.*.samples);
+}
+
+fn ma_calib_add(cal: *MaCalibration, predicted_mcyc: i64, measured_mcyc: i64) void {
+    push[MaCalibSample](&cal.*.samples, MaCalibSample{
+        .predicted_mcyc = predicted_mcyc,
+        .measured_mcyc = measured_mcyc,
+    });
+}
+
+fn ma_calib_report(cal: MaCalibration) MaCalibReport {
+    let n: i32 = cal.samples.len;
+    if (n <= 0) {
+        return MaCalibReport{
+            .sample_count = 0,
+            .mape_bps = 0,
+            .max_err_bps = 0,
+            .pairwise_total = 0,
+            .pairwise_agreed = 0,
+            .rank_agreement_bps = MA_BPS_SCALE(),
+            .bias_bps = 0,
+        };
+    }
+
+    let sum_ape_bps: i64 = 0;
+    let sum_bias_bps: i64 = 0;
+    let max_err_bps: i64 = 0;
+    let valid_n: i64 = 0;
+    let i: i32 = 0;
+    while (i < n) {
+        let s: MaCalibSample = cal.samples.data[i];
+        if (s.measured_mcyc > 0) {
+            let diff: i64 = s.predicted_mcyc - s.measured_mcyc;
+            let adiff: i64 = ma_abs_i64(diff);
+            let ape: i64 = (adiff * MA_BPS_SCALE() + (s.measured_mcyc / 2)) / s.measured_mcyc;
+            let signed_e: i64 = (diff * MA_BPS_SCALE()) / s.measured_mcyc;
+            sum_ape_bps = sum_ape_bps + ape;
+            sum_bias_bps = sum_bias_bps + signed_e;
+            if (ape > max_err_bps) { max_err_bps = ape; }
+            valid_n = valid_n + 1;
+        }
+        i = i + 1;
+    }
+
+    let mape: i64 = 0;
+    let bias: i64 = 0;
+    if (valid_n > 0) {
+        mape = sum_ape_bps / valid_n;
+        bias = sum_bias_bps / valid_n;
+    }
+
+    // Exact pairwise rank agreement across all C(n, 2) pairs
+    let pairs_tot: i64 = 0;
+    let pairs_ok: i64 = 0;
+    i = 0;
+    while (i < n) {
+        let si: MaCalibSample = cal.samples.data[i];
+        let j: i32 = i + 1;
+        while (j < n) {
+            let sj: MaCalibSample = cal.samples.data[j];
+            let dp: i64 = si.predicted_mcyc - sj.predicted_mcyc;
+            let dm: i64 = si.measured_mcyc - sj.measured_mcyc;
+            pairs_tot = pairs_tot + 1;
+            if ((dp == 0 && dm == 0) || (dp < 0 && dm < 0) || (dp > 0 && dm > 0)) {
+                pairs_ok = pairs_ok + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    let rank_bps: i64 = MA_BPS_SCALE();
+    if (pairs_tot > 0) {
+        rank_bps = (pairs_ok * MA_BPS_SCALE()) / pairs_tot;
+    }
+
+    return MaCalibReport{
+        .sample_count = n,
+        .mape_bps = mape,
+        .max_err_bps = max_err_bps,
+        .pairwise_total = pairs_tot,
+        .pairwise_agreed = pairs_ok,
+        .rank_agreement_bps = rank_bps,
+        .bias_bps = bias,
+    };
+}

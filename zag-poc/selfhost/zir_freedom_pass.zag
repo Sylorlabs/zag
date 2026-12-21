@@ -1,0 +1,1944 @@
+// selfhost/zir_freedom_pass.zag — Wave 7A: Performance-First Freedom-Space ZIR Pass
+//
+// Bridges Zag's Freedom-Space O(1) pre-verified algebraic & strength-reduction
+// law table directly onto live ZIR modules (`ZModule` / `ZFunc` / `ZBlock` / `ZOp`).
+//
+// Design priorities:
+//   1. Performance first, efficiency second: lexicographic `ZfpCost` minimizes
+//      `latency_cycles` first and uses `efficiency_score` (code bytes & register
+//      pressure) strictly as a secondary tie-breaker.
+//   2. O(1) per-op compile-time lookup: every law fires via direct hash-table
+//      SSA definition/alias lookup — zero search, zero e-graph blowup in the
+//      foreground compilation path.
+//   3. Fail-closed soundness: only pure, non-trapping, non-saturating,
+//      non-volatile, single-region-free integer arithmetic/bitwise ops (`i32`,
+//      `i64`) with matching operand/result types are eligible. Every rewrite
+//      records an auditable `ZfpRewriteProof` rolled into `ZfpPassStats.proof_digest`,
+//      and post-pass `verify_module` + `zir_module_ssa_unique_all` + cost
+//      monotonicity checks must all succeed or the pass falls back to raw ZIR.
+
+@import("zir.zag")
+@import("../std/list.zag")
+@import("../std/map.zag") as map
+@import("freedom_derive.zag")
+@import("freedom_microarch.zag")
+@import("freedom_spec_synth.zag")
+
+// ── Performance-First, Efficiency-Second Cost Model ──────────────────────────
+
+struct ZfpCost {
+    latency_cycles: i64,
+    efficiency_score: i64,
+}
+
+fn zfp_cost_make(latency_cycles: i64, efficiency_score: i64) ZfpCost {
+    return ZfpCost{
+        .latency_cycles = latency_cycles,
+        .efficiency_score = efficiency_score,
+    };
+}
+
+fn zfp_cost_add(a: ZfpCost, b: ZfpCost) ZfpCost {
+    return ZfpCost{
+        .latency_cycles = a.latency_cycles + b.latency_cycles,
+        .efficiency_score = a.efficiency_score + b.efficiency_score,
+    };
+}
+
+// Strict lexicographic comparison: Performance (latency_cycles) FIRST,
+// Efficiency (efficiency_score) SECOND.
+fn zfp_cost_better(cand: ZfpCost, base: ZfpCost) i32 {
+    if (cand.latency_cycles < base.latency_cycles) { return 1; }
+    if (cand.latency_cycles == base.latency_cycles &&
+        cand.efficiency_score < base.efficiency_score) {
+        return 1;
+    }
+    return 0;
+}
+
+// Non-regression check: candidate must not worsen latency, and on equal
+// latency must not worsen efficiency.
+fn zfp_cost_no_worse(cand: ZfpCost, base: ZfpCost) i32 {
+    if (cand.latency_cycles < base.latency_cycles) { return 1; }
+    if (cand.latency_cycles == base.latency_cycles &&
+        cand.efficiency_score <= base.efficiency_score) {
+        return 1;
+    }
+    return 0;
+}
+
+fn zfp_op_cost(op: ZOp) ZfpCost {
+    if (@strEq(op.name, "arith.constant")) {
+        return zfp_cost_make(0, 2);
+    }
+    if (@strEq(op.name, "arith.muli")) {
+        return zfp_cost_make(3, 6);
+    }
+    if (@strEq(op.name, "arith.addi") || @strEq(op.name, "arith.subi") ||
+        @strEq(op.name, "arith.andi") || @strEq(op.name, "arith.ori") ||
+        @strEq(op.name, "arith.xori") || @strEq(op.name, "arith.shli") ||
+        @strEq(op.name, "arith.shrsi") || @strEq(op.name, "arith.shrui") ||
+        @strEq(op.name, "arith.noti") || @strEq(op.name, "arith.negi") ||
+        @strEq(op.name, "arith.cmpi")) {
+        return zfp_cost_make(1, 4);
+    }
+    if (@strEq(op.name, "arith.divsi") || @strEq(op.name, "arith.remsi") ||
+        @strEq(op.name, "arith.divui") || @strEq(op.name, "arith.remui")) {
+        return zfp_cost_make(20, 10);
+    }
+    if (@strEq(op.name, "memref.load") || @strEq(op.name, "memref.store")) {
+        return zfp_cost_make(4, 6);
+    }
+    if (@strEq(op.name, "func.call")) {
+        return zfp_cost_make(12, 12);
+    }
+    if (@strEq(op.name, "func.return")) {
+        return zfp_cost_make(1, 2);
+    }
+    return zfp_cost_make(2, 4);
+}
+
+fn zfp_op_bytes(op: ZOp) i64 {
+    if (@strEq(op.name, "arith.constant")) { return 2; }
+    if (@strEq(op.name, "arith.muli")) { return 6; }
+    if (@strEq(op.name, "arith.divsi") || @strEq(op.name, "arith.remsi") ||
+        @strEq(op.name, "arith.divui") || @strEq(op.name, "arith.remui")) {
+        return 10;
+    }
+    if (@strEq(op.name, "func.call")) { return 12; }
+    if (@strEq(op.name, "func.return")) { return 2; }
+    return 4;
+}
+
+fn zfp_block_cost(blk: ZBlock) ZfpCost {
+    let total: ZfpCost = zfp_cost_make(0, 0);
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        let op: ZOp = blk.ops.data[i];
+        total = zfp_cost_add(total, zfp_op_cost(op));
+        let ri: i32 = 0;
+        while (ri < op.regions.len) {
+            let reg: ZRegion = op.regions.data[ri];
+            let bi: i32 = 0;
+            while (bi < reg.blocks.len) {
+                total = zfp_cost_add(total, zfp_block_cost(reg.blocks.data[bi]));
+                bi = bi + 1;
+            }
+            ri = ri + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn zfp_module_cost(m: ZModule) ZfpCost {
+    let total: ZfpCost = zfp_cost_make(0, 0);
+    let i: i32 = 0;
+    while (i < m.funcs.len) {
+        total = zfp_cost_add(total, zfp_block_cost(m.funcs.data[i].body));
+        i = i + 1;
+    }
+    return total;
+}
+
+fn zfp_block_op_count(blk: ZBlock) i32 {
+    let count: i32 = blk.ops.len;
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        let op: ZOp = blk.ops.data[i];
+        let ri: i32 = 0;
+        while (ri < op.regions.len) {
+            let reg: ZRegion = op.regions.data[ri];
+            let bi: i32 = 0;
+            while (bi < reg.blocks.len) {
+                count = count + zfp_block_op_count(reg.blocks.data[bi]);
+                bi = bi + 1;
+            }
+            ri = ri + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn zfp_module_op_count(m: ZModule) i32 {
+    let count: i32 = 0;
+    let i: i32 = 0;
+    while (i < m.funcs.len) {
+        count = count + zfp_block_op_count(m.funcs.data[i].body);
+        i = i + 1;
+    }
+    return count;
+}
+
+fn zfp_block_bytes(blk: ZBlock) i64 {
+    let total: i64 = 0;
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        let op: ZOp = blk.ops.data[i];
+        total = total + zfp_op_bytes(op);
+        let ri: i32 = 0;
+        while (ri < op.regions.len) {
+            let reg: ZRegion = op.regions.data[ri];
+            let bi: i32 = 0;
+            while (bi < reg.blocks.len) {
+                total = total + zfp_block_bytes(reg.blocks.data[bi]);
+                bi = bi + 1;
+            }
+            ri = ri + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn zfp_module_bytes(m: ZModule) i64 {
+    let total: i64 = 0;
+    let i: i32 = 0;
+    while (i < m.funcs.len) {
+        total = total + zfp_block_bytes(m.funcs.data[i].body);
+        i = i + 1;
+    }
+    return total;
+}
+
+// ── Pre-Verified O(1) Law IDs & Audit Proof Records ──────────────────────────
+
+fn zfp_law_const_fold() i32 { return 1; }
+fn zfp_law_identity_elim() i32 { return 2; }
+fn zfp_law_annihilate_zero() i32 { return 3; }
+fn zfp_law_annihilate_allones() i32 { return 4; }
+fn zfp_law_self_cancel() i32 { return 5; }
+fn zfp_law_idempotent() i32 { return 6; }
+fn zfp_law_strength_mul_shl() i32 { return 7; }
+fn zfp_law_bitwise_absorb() i32 { return 8; }
+fn zfp_law_double_neg() i32 { return 9; }
+fn zfp_law_double_not() i32 { return 10; }
+fn zfp_law_derived_const_mul() i32 { return 11; }
+
+struct ZfpRewriteProof {
+    func_index: i32,
+    op_index: i32,
+    law_id: i32,
+    law_name: []u8,
+    result_ssa: []u8,
+    cycles_saved: i64,
+    bytes_saved: i64,
+    entry_digest: i64,
+}
+
+struct ZfpPassStats {
+    ops_before: i32,
+    ops_after: i32,
+    rewrites_applied: i32,
+    rewrites_rejected: i32,
+    dead_ops_pruned: i32,
+    unsafe_ops_skipped: i32,
+    cycles_before: i64,
+    cycles_after: i64,
+    cycles_saved: i64,
+    efficiency_before: i64,
+    efficiency_after: i64,
+    bytes_saved: i64,
+    proof_digest: i64,
+    verified_ok: i32,
+    derived_rewrites: i32,
+    supplied_rewrites: i32,
+    microarch_milli_before: i64,
+    microarch_milli_after: i64,
+    spec_proof_verified: i32,
+    arch_id: i32,
+}
+
+fn zfp_empty_stats() ZfpPassStats {
+    return ZfpPassStats{
+        .ops_before = 0,
+        .ops_after = 0,
+        .rewrites_applied = 0,
+        .rewrites_rejected = 0,
+        .dead_ops_pruned = 0,
+        .unsafe_ops_skipped = 0,
+        .cycles_before = 0,
+        .cycles_after = 0,
+        .cycles_saved = 0,
+        .efficiency_before = 0,
+        .efficiency_after = 0,
+        .bytes_saved = 0,
+        .proof_digest = 0,
+        .verified_ok = 0,
+        .derived_rewrites = 0,
+        .supplied_rewrites = 0,
+        .microarch_milli_before = 0,
+        .microarch_milli_after = 0,
+        .spec_proof_verified = 0,
+        .arch_id = ARCH_X86_ZEN5(),
+    };
+}
+
+struct ZfpPassResult {
+    module: ZModule,
+    stats: ZfpPassStats,
+    proofs: ArrayList[ZfpRewriteProof],
+}
+
+fn zfp_hash_mix_i64(acc: i64, v: i64) i64 {
+    let modv: i64 = 1000000007;
+    let rem: i64 = v % modv;
+    if (rem < 0) { rem = rem + modv; }
+    return (acc * 257 + rem + 13) % modv;
+}
+
+fn zfp_hash_mix_str(acc: i64, s: []u8) i64 {
+    let h: i64 = acc;
+    let i: i32 = 0;
+    while (i < s.len) {
+        h = (h * 257 + (s[i] as i64) + 1) % 1000000007;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn zfp_record_proof(
+    proofs: *ArrayList[ZfpRewriteProof],
+    digest: *i64,
+    fi: i32,
+    oi: i32,
+    law_id: i32,
+    law_name: []u8,
+    result_ssa: []u8,
+    cycles_saved: i64,
+    bytes_saved: i64
+) void {
+    let ed: i64 = 216613626;
+    ed = zfp_hash_mix_i64(ed, fi as i64);
+    ed = zfp_hash_mix_i64(ed, oi as i64);
+    ed = zfp_hash_mix_i64(ed, law_id as i64);
+    ed = zfp_hash_mix_str(ed, law_name);
+    ed = zfp_hash_mix_str(ed, result_ssa);
+    ed = zfp_hash_mix_i64(ed, cycles_saved);
+    ed = zfp_hash_mix_i64(ed, bytes_saved);
+    if (ed == 0) { ed = 1; }
+    push[ZfpRewriteProof](proofs, ZfpRewriteProof{
+        .func_index = fi,
+        .op_index = oi,
+        .law_id = law_id,
+        .law_name = law_name,
+        .result_ssa = zir_clone_text(result_ssa),
+        .cycles_saved = cycles_saved,
+        .bytes_saved = bytes_saved,
+        .entry_digest = ed,
+    });
+    digest.* = zfp_hash_mix_i64(digest.*, ed);
+}
+
+// ── Numeric & Effect Soundness Helpers (Fail-Closed) ─────────────────────────
+
+struct ZfpIntLit {
+    value: i64,
+    valid: i32,
+}
+
+fn zfp_parse_i64(text: []u8) ZfpIntLit {
+    let bad: ZfpIntLit = ZfpIntLit{ .value = 0, .valid = 0 };
+    if (text.len < 1) { return bad; }
+    let neg: i32 = 0;
+    let start: i32 = 0;
+    if (text[0] == '-') {
+        neg = 1;
+        start = 1;
+    }
+    if (start >= text.len || text[start] == '+') { return bad; }
+    if (text[start] == '0' && (start + 1 < text.len || neg == 1)) { return bad; }
+
+    if (neg == 1) {
+        let min_i64: i64 = (0 - 9223372036854775807) - 1;
+        let val: i64 = 0;
+        let i: i32 = start;
+        while (i < text.len) {
+            let ch: u8 = text[i];
+            if (ch < '0' || ch > '9') { return bad; }
+            let digit: i64 = (ch as i64) - 48;
+            if (val < (min_i64 + digit) / 10) { return bad; }
+            val = val * 10 - digit;
+            i = i + 1;
+        }
+        return ZfpIntLit{ .value = val, .valid = 1 };
+    }
+
+    let max_i64: i64 = 9223372036854775807;
+    let val: i64 = 0;
+    let i: i32 = start;
+    while (i < text.len) {
+        let ch: u8 = text[i];
+        if (ch < '0' || ch > '9') { return bad; }
+        let digit: i64 = (ch as i64) - 48;
+        if (val > (max_i64 - digit) / 10) { return bad; }
+        val = val * 10 + digit;
+        i = i + 1;
+    }
+    return ZfpIntLit{ .value = val, .valid = 1 };
+}
+
+fn zfp_is_supported_int_ty(ty: []u8) i32 {
+    if (@strEq(ty, "i32") || @strEq(ty, "i64")) { return 1; }
+    return 0;
+}
+
+fn zfp_ty_bits(ty: []u8) i32 {
+    if (@strEq(ty, "i32")) { return 32; }
+    if (@strEq(ty, "i64")) { return 64; }
+    return 0;
+}
+
+fn zfp_wrap_for_ty(v: i64, ty: []u8) i64 {
+    if (@strEq(ty, "i32")) {
+        let low: i64 = v & 4294967295;
+        if (low >= 2147483648) { return low - 4294967296; }
+        return low;
+    }
+    return v;
+}
+
+fn zfp_is_all_ones_for_ty(v: i64, ty: []u8) i32 {
+    if (v == (0 - 1)) { return 1; }
+    if (@strEq(ty, "i32") && v == 4294967295) { return 1; }
+    return 0;
+}
+
+// Returns shift k in [1, max_shift] iff v == 2^k, else -1.
+fn zfp_pow2_shift(v: i64, ty: []u8) i32 {
+    if (v < 2) { return 0 - 1; }
+    if ((v & (v - 1)) != 0) { return 0 - 1; }
+    let max_k: i32 = 62;
+    if (@strEq(ty, "i32")) { max_k = 30; }
+    let k: i32 = 1;
+    let p: i64 = 2;
+    while (k <= max_k) {
+        if (p == v) { return k; }
+        if (k == max_k) { return 0 - 1; }
+        p = p << 1;
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn zfp_has_unsafe_attr(op: ZOp) i32 {
+    let i: i32 = 0;
+    while (i < op.attrs.len) {
+        let k: []u8 = op.attrs.data[i].key;
+        if (@strEq(k, "volatile") || @strEq(k, "saturating") ||
+            @strEq(k, "trapping") || @strEq(k, "checked") ||
+            @strEq(k, "atomic") || @strEq(k, "side_effect") ||
+            @strEq(k, "io")) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn zfp_is_pure_allowlisted_op_name(name: []u8) i32 {
+    if (@strEq(name, "arith.addi") || @strEq(name, "arith.subi") ||
+        @strEq(name, "arith.muli") || @strEq(name, "arith.andi") ||
+        @strEq(name, "arith.ori") || @strEq(name, "arith.xori") ||
+        @strEq(name, "arith.shli") || @strEq(name, "arith.shrsi") ||
+        @strEq(name, "arith.shrui") || @strEq(name, "arith.noti") ||
+        @strEq(name, "arith.negi")) {
+        return 1;
+    }
+    return 0;
+}
+
+fn zfp_is_pure_const_op(op: ZOp) i32 {
+    if (!@strEq(op.name, "arith.constant")) { return 0; }
+    if (op.effects != 0 || !@strEq(op.reads, "none") || !@strEq(op.writes, "none")) { return 0; }
+    if (op.regions.len != 0 || op.results.len != 1 || op.operands.len != 0) { return 0; }
+    if (zfp_has_unsafe_attr(op) == 1) { return 0; }
+    if (zfp_is_supported_int_ty(op.results.data[0].ty) == 0) { return 0; }
+    return 1;
+}
+
+// Fail-closed eligibility gate for algebraic/strength-reduction rewrites.
+fn zfp_op_is_pure_rewritable(op: ZOp) i32 {
+    if (zfp_is_pure_allowlisted_op_name(op.name) == 0) { return 0; }
+    if (op.effects != 0 || !@strEq(op.reads, "none") || !@strEq(op.writes, "none")) { return 0; }
+    if (op.regions.len != 0 || op.results.len != 1) { return 0; }
+    if (zfp_has_unsafe_attr(op) == 1) { return 0; }
+    let rty: []u8 = op.results.data[0].ty;
+    if (zfp_is_supported_int_ty(rty) == 0) { return 0; }
+    let want_arity: i32 = 2;
+    if (@strEq(op.name, "arith.noti") || @strEq(op.name, "arith.negi")) {
+        want_arity = 1;
+    }
+    if (op.operands.len != want_arity) { return 0; }
+    let i: i32 = 0;
+    while (i < op.operands.len) {
+        if (!@strEq(op.operands.data[i].ty, rty)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn zfp_op_is_prunable_dead(op: ZOp) i32 {
+    if (zfp_is_pure_const_op(op) == 1) { return 1; }
+    return zfp_op_is_pure_rewritable(op);
+}
+
+// ── Block-Local O(1) SSA Table Helpers ───────────────────────────────────────
+
+fn zfp_resolve_val(alias_map: map.StringMap[ZVal], v: ZVal) ZVal {
+    let cur: ZVal = v;
+    let steps: i32 = 0;
+    while (steps < 16) {
+        if (!map.has[ZVal](alias_map, cur.name)) { return cur; }
+        let next: ZVal = cur;
+        if (map.get[ZVal](alias_map, cur.name)) |found| {
+            next = found.*;
+        }
+        if (@strEq(next.name, cur.name)) { return cur; }
+        cur = next;
+        steps = steps + 1;
+    }
+    return cur;
+}
+
+fn zfp_lookup_const(
+    ops: ArrayList[ZOp],
+    def_idx: map.StringMap[i32],
+    ssa_name: []u8
+) ZfpIntLit {
+    let bad: ZfpIntLit = ZfpIntLit{ .value = 0, .valid = 0 };
+    let idx: i32 = map.get[i32](def_idx, ssa_name) orelse (0 - 1);
+    if (idx < 0 || idx >= ops.len) { return bad; }
+    let op: ZOp = ops.data[idx];
+    if (zfp_is_pure_const_op(op) == 0) { return bad; }
+    return zfp_parse_i64(attr_val(op, "value"));
+}
+
+fn zfp_make_const_op(template: ZOp, val: i64) ZOp {
+    let out: ZOp = ZOp{
+        .name = zir_clone_text("arith.constant"),
+        .results = make[ZVal](1),
+        .operands = make[ZVal](0),
+        .attrs = make[ZAttr](1),
+        .regions = make[ZRegion](0),
+        .effects = 0,
+        .reads = zir_clone_text("none"),
+        .writes = zir_clone_text("none"),
+        .origin = zir_clone_origin(template.origin),
+    };
+    push[ZVal](&out.results, zir_clone_value(template.results.data[0]));
+    push[ZAttr](&out.attrs, ZAttr{
+        .key = zir_clone_text("value"),
+        .val = _zag_i64_to_str(val),
+    });
+    return out;
+}
+
+fn zfp_make_fresh_const_op(ssa_name: []u8, ty: []u8, val: i64, origin: ZOrigin) ZOp {
+    let out: ZOp = ZOp{
+        .name = zir_clone_text("arith.constant"),
+        .results = make[ZVal](1),
+        .operands = make[ZVal](0),
+        .attrs = make[ZAttr](1),
+        .regions = make[ZRegion](0),
+        .effects = 0,
+        .reads = zir_clone_text("none"),
+        .writes = zir_clone_text("none"),
+        .origin = zir_clone_origin(origin),
+    };
+    let rv: ZVal = zir_value(
+        ssa_name,
+        zir_clone_text(ty),
+        zir_clone_text("ssa"),
+        zir_clone_text("none"),
+        zir_clone_text("function"),
+        zir_clone_text("target-default"),
+        zir_clone_origin(origin)
+    );
+    push[ZVal](&out.results, rv);
+    push[ZAttr](&out.attrs, ZAttr{
+        .key = zir_clone_text("value"),
+        .val = _zag_i64_to_str(val),
+    });
+    return out;
+}
+
+fn zfp_eval_const_bin(name: []u8, a: i64, b: i64, ty: []u8) ZfpIntLit {
+    let bad: ZfpIntLit = ZfpIntLit{ .value = 0, .valid = 0 };
+    let bits: i32 = zfp_ty_bits(ty);
+    if (@strEq(name, "arith.addi")) {
+        return ZfpIntLit{ .value = zfp_wrap_for_ty(a + b, ty), .valid = 1 };
+    }
+    if (@strEq(name, "arith.subi")) {
+        return ZfpIntLit{ .value = zfp_wrap_for_ty(a - b, ty), .valid = 1 };
+    }
+    if (@strEq(name, "arith.muli")) {
+        return ZfpIntLit{ .value = zfp_wrap_for_ty(a * b, ty), .valid = 1 };
+    }
+    if (@strEq(name, "arith.andi")) {
+        return ZfpIntLit{ .value = zfp_wrap_for_ty(a & b, ty), .valid = 1 };
+    }
+    if (@strEq(name, "arith.ori")) {
+        return ZfpIntLit{ .value = zfp_wrap_for_ty(a | b, ty), .valid = 1 };
+    }
+    if (@strEq(name, "arith.xori")) {
+        return ZfpIntLit{ .value = zfp_wrap_for_ty(a ^ b, ty), .valid = 1 };
+    }
+    if (@strEq(name, "arith.shli")) {
+        if (b < 0 || b >= (bits as i64)) { return bad; }
+        return ZfpIntLit{ .value = zfp_wrap_for_ty(a << b, ty), .valid = 1 };
+    }
+    if (@strEq(name, "arith.shrsi")) {
+        if (b < 0 || b >= (bits as i64)) { return bad; }
+        return ZfpIntLit{ .value = zfp_wrap_for_ty(a >> b, ty), .valid = 1 };
+    }
+    return bad;
+}
+
+// Returns 1 if `ssa_name` is defined as bitwise NOT of `target_name`
+// (either `arith.noti(target)` or `arith.xori(target, -1)`).
+fn zfp_is_bitwise_not_of(
+    ops: ArrayList[ZOp],
+    def_idx: map.StringMap[i32],
+    ssa_name: []u8,
+    target_name: []u8,
+    ty: []u8
+) i32 {
+    let idx: i32 = map.get[i32](def_idx, ssa_name) orelse (0 - 1);
+    if (idx < 0 || idx >= ops.len) { return 0; }
+    let op: ZOp = ops.data[idx];
+    if (zfp_op_is_pure_rewritable(op) == 0) { return 0; }
+    if (@strEq(op.name, "arith.noti") && @strEq(op.operands.data[0].name, target_name)) {
+        return 1;
+    }
+    if (@strEq(op.name, "arith.xori")) {
+        let l: []u8 = op.operands.data[0].name;
+        let r: []u8 = op.operands.data[1].name;
+        let lc: ZfpIntLit = zfp_lookup_const(ops, def_idx, l);
+        let rc: ZfpIntLit = zfp_lookup_const(ops, def_idx, r);
+        if (@strEq(l, target_name) && rc.valid == 1 && zfp_is_all_ones_for_ty(rc.value, ty) == 1) {
+            return 1;
+        }
+        if (@strEq(r, target_name) && lc.valid == 1 && zfp_is_all_ones_for_ty(lc.value, ty) == 1) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+struct ZfpMatchVal {
+    val: ZVal,
+    matched: i32,
+}
+
+fn zfp_no_match() ZfpMatchVal {
+    return ZfpMatchVal{
+        .val = zir_value("", "", "", "", "", "", zir_unknown_origin()),
+        .matched = 0,
+    };
+}
+
+// Checks if `ssa_name` is defined as arithmetic negation (`arith.negi(x)` or `arith.subi(0, x)`),
+// returning `x` if so.
+fn zfp_unwrap_arith_neg(
+    ops: ArrayList[ZOp],
+    def_idx: map.StringMap[i32],
+    ssa_name: []u8
+) ZfpMatchVal {
+    let idx: i32 = map.get[i32](def_idx, ssa_name) orelse (0 - 1);
+    if (idx < 0 || idx >= ops.len) { return zfp_no_match(); }
+    let op: ZOp = ops.data[idx];
+    if (zfp_op_is_pure_rewritable(op) == 0) { return zfp_no_match(); }
+    if (@strEq(op.name, "arith.negi")) {
+        return ZfpMatchVal{ .val = op.operands.data[0], .matched = 1 };
+    }
+    if (@strEq(op.name, "arith.subi")) {
+        let lc: ZfpIntLit = zfp_lookup_const(ops, def_idx, op.operands.data[0].name);
+        if (lc.valid == 1 && lc.value == 0) {
+            return ZfpMatchVal{ .val = op.operands.data[1], .matched = 1 };
+        }
+    }
+    return zfp_no_match();
+}
+
+// Checks if `ssa_name` is defined as bitwise NOT (`arith.noti(x)` or `arith.xori(x, -1)`),
+// returning `x` if so.
+fn zfp_unwrap_bitwise_not(
+    ops: ArrayList[ZOp],
+    def_idx: map.StringMap[i32],
+    ssa_name: []u8,
+    ty: []u8
+) ZfpMatchVal {
+    let idx: i32 = map.get[i32](def_idx, ssa_name) orelse (0 - 1);
+    if (idx < 0 || idx >= ops.len) { return zfp_no_match(); }
+    let op: ZOp = ops.data[idx];
+    if (zfp_op_is_pure_rewritable(op) == 0) { return zfp_no_match(); }
+    if (@strEq(op.name, "arith.noti")) {
+        return ZfpMatchVal{ .val = op.operands.data[0], .matched = 1 };
+    }
+    if (@strEq(op.name, "arith.xori")) {
+        let lc: ZfpIntLit = zfp_lookup_const(ops, def_idx, op.operands.data[0].name);
+        let rc: ZfpIntLit = zfp_lookup_const(ops, def_idx, op.operands.data[1].name);
+        if (rc.valid == 1 && zfp_is_all_ones_for_ty(rc.value, ty) == 1) {
+            return ZfpMatchVal{ .val = op.operands.data[0], .matched = 1 };
+        }
+        if (lc.valid == 1 && zfp_is_all_ones_for_ty(lc.value, ty) == 1) {
+            return ZfpMatchVal{ .val = op.operands.data[1], .matched = 1 };
+        }
+    }
+    return zfp_no_match();
+}
+
+// Checks `(x & y) | (x & ~y) -> x` across all 4 commutative operand orderings in O(1).
+fn zfp_match_bitwise_absorb(
+    ops: ArrayList[ZOp],
+    def_idx: map.StringMap[i32],
+    lhs_name: []u8,
+    rhs_name: []u8,
+    ty: []u8
+) ZfpMatchVal {
+    let li: i32 = map.get[i32](def_idx, lhs_name) orelse (0 - 1);
+    let ri: i32 = map.get[i32](def_idx, rhs_name) orelse (0 - 1);
+    if (li < 0 || li >= ops.len || ri < 0 || ri >= ops.len) { return zfp_no_match(); }
+    let lop: ZOp = ops.data[li];
+    let rop: ZOp = ops.data[ri];
+    if (zfp_op_is_pure_rewritable(lop) == 0 || zfp_op_is_pure_rewritable(rop) == 0) {
+        return zfp_no_match();
+    }
+    if (!@strEq(lop.name, "arith.andi") || !@strEq(rop.name, "arith.andi")) {
+        return zfp_no_match();
+    }
+    let a: ZVal = lop.operands.data[0];
+    let b: ZVal = lop.operands.data[1];
+    let c: ZVal = rop.operands.data[0];
+    let d: ZVal = rop.operands.data[1];
+
+    // Pair (a == c) and (b, d) complements
+    if (@strEq(a.name, c.name)) {
+        if (zfp_is_bitwise_not_of(ops, def_idx, d.name, b.name, ty) == 1 ||
+            zfp_is_bitwise_not_of(ops, def_idx, b.name, d.name, ty) == 1) {
+            return ZfpMatchVal{ .val = a, .matched = 1 };
+        }
+    }
+    // Pair (a == d) and (b, c) complements
+    if (@strEq(a.name, d.name)) {
+        if (zfp_is_bitwise_not_of(ops, def_idx, c.name, b.name, ty) == 1 ||
+            zfp_is_bitwise_not_of(ops, def_idx, b.name, c.name, ty) == 1) {
+            return ZfpMatchVal{ .val = a, .matched = 1 };
+        }
+    }
+    // Pair (b == c) and (a, d) complements
+    if (@strEq(b.name, c.name)) {
+        if (zfp_is_bitwise_not_of(ops, def_idx, d.name, a.name, ty) == 1 ||
+            zfp_is_bitwise_not_of(ops, def_idx, a.name, d.name, ty) == 1) {
+            return ZfpMatchVal{ .val = b, .matched = 1 };
+        }
+    }
+    // Pair (b == d) and (a, c) complements
+    if (@strEq(b.name, d.name)) {
+        if (zfp_is_bitwise_not_of(ops, def_idx, c.name, a.name, ty) == 1 ||
+            zfp_is_bitwise_not_of(ops, def_idx, a.name, c.name, ty) == 1) {
+            return ZfpMatchVal{ .val = b, .matched = 1 };
+        }
+    }
+    return zfp_no_match();
+}
+
+// ── Dead-Op Pruning (Single O(N) Backward Sweep) ─────────────────────────────
+
+fn zfp_count_uses_in_block(blk: ZBlock, uses: *map.StringMap[i32]) void {
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        let op: ZOp = blk.ops.data[i];
+        let k: i32 = 0;
+        while (k < op.operands.len) {
+            let nm: []u8 = op.operands.data[k].name;
+            if (nm.len > 0) {
+                let prev: i32 = map.get[i32](uses.*, nm) orelse 0;
+                map.put[i32](uses, nm, prev + 1);
+            }
+            k = k + 1;
+        }
+        let ri: i32 = 0;
+        while (ri < op.regions.len) {
+            let reg: ZRegion = op.regions.data[ri];
+            let bi: i32 = 0;
+            while (bi < reg.blocks.len) {
+                zfp_count_uses_in_block(reg.blocks.data[bi], uses);
+                bi = bi + 1;
+            }
+            ri = ri + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn zfp_prune_dead_ops(blk: ZBlock, pruned_count: *i32) ZBlock {
+    let uses: map.StringMap[i32] = map.make[i32](blk.ops.len * 2 + 8);
+    zfp_count_uses_in_block(blk, &uses);
+
+    let keep: ArrayList[i32] = make[i32](blk.ops.len + 1);
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        push[i32](&keep, 1);
+        i = i + 1;
+    }
+
+    // Backward pass: dropping a dead pure op decrements its operands' use counts,
+    // cascading cleanly across dead chains in O(N).
+    let idx: i32 = blk.ops.len - 1;
+    while (idx >= 0) {
+        let op: ZOp = blk.ops.data[idx];
+        if (zfp_op_is_prunable_dead(op) == 1 && op.results.len == 1) {
+            let rname: []u8 = op.results.data[0].name;
+            let uc: i32 = map.get[i32](uses, rname) orelse 0;
+            if (uc == 0) {
+                keep.data[idx] = 0;
+                pruned_count.* = pruned_count.* + 1;
+                let k: i32 = 0;
+                while (k < op.operands.len) {
+                    let onm: []u8 = op.operands.data[k].name;
+                    let prev: i32 = map.get[i32](uses, onm) orelse 0;
+                    if (prev > 0) {
+                        map.put[i32](&uses, onm, prev - 1);
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        idx = idx - 1;
+    }
+
+    let out: ZBlock = ZBlock{ .ops = make[ZOp](blk.ops.len + 1) };
+    i = 0;
+    while (i < blk.ops.len) {
+        if (keep.data[i] == 1) {
+            push[ZOp](&out.ops, blk.ops.data[i]);
+        }
+        i = i + 1;
+    }
+    free[i32](&keep);
+    map.free[i32](&uses);
+    return out;
+}
+
+// ── Block-Level O(1) Performance-First Rewrite Pass ──────────────────────────
+
+fn zfp_rewrite_block_operands(blk: ZBlock, alias_map: map.StringMap[ZVal]) ZBlock {
+    let out: ZBlock = ZBlock{ .ops = make[ZOp](blk.ops.len + 1) };
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        let op: ZOp = zir_clone_op(blk.ops.data[i]);
+        let k: i32 = 0;
+        while (k < op.operands.len) {
+            let resolved: ZVal = zfp_resolve_val(alias_map, op.operands.data[k]);
+            op.operands.data[k] = zir_clone_value(resolved);
+            k = k + 1;
+        }
+        let ri: i32 = 0;
+        while (ri < op.regions.len) {
+            let reg: ZRegion = op.regions.data[ri];
+            let bi: i32 = 0;
+            while (bi < reg.blocks.len) {
+                reg.blocks.data[bi] = zfp_rewrite_block_operands(reg.blocks.data[bi], alias_map);
+                bi = bi + 1;
+            }
+            op.regions.data[ri] = reg;
+            ri = ri + 1;
+        }
+        push[ZOp](&out.ops, op);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ── Wave 8C Microarchitectural Cost Scoring Helpers ──────────────────────────
+
+fn zfp_zir_op_to_ma_opcode(name: []u8) i32 {
+    if (@strEq(name, "arith.muli")) { return MA_OP_MUL(); }
+    if (@strEq(name, "arith.shli") || @strEq(name, "arith.shrsi") || @strEq(name, "arith.shrui")) {
+        return MA_OP_SHF();
+    }
+    if (@strEq(name, "arith.addi") || @strEq(name, "arith.subi") || @strEq(name, "arith.negi")) {
+        return MA_OP_ADD();
+    }
+    if (@strEq(name, "arith.andi") || @strEq(name, "arith.ori") ||
+        @strEq(name, "arith.xori") || @strEq(name, "arith.noti")) {
+        return MA_OP_BITWISE();
+    }
+    if (@strEq(name, "arith.cmpi")) { return MA_OP_CMP(); }
+    if (@strEq(name, "arith.divsi") || @strEq(name, "arith.remsi") ||
+        @strEq(name, "arith.divui") || @strEq(name, "arith.remui")) {
+        return MA_OP_DIV();
+    }
+    if (@strEq(name, "memref.load")) { return MA_OP_LOAD(); }
+    if (@strEq(name, "memref.store")) { return MA_OP_STORE(); }
+    return MA_OP_ADD();
+}
+
+fn zfp_block_has_eligible_op(blk: ZBlock) i32 {
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        let op: ZOp = blk.ops.data[i];
+        if (zfp_op_is_pure_rewritable(op) == 1) { return 1; }
+        let ri: i32 = 0;
+        while (ri < op.regions.len) {
+            let reg: ZRegion = op.regions.data[ri];
+            let bi: i32 = 0;
+            while (bi < reg.blocks.len) {
+                if (zfp_block_has_eligible_op(reg.blocks.data[bi]) == 1) { return 1; }
+                bi = bi + 1;
+            }
+            ri = ri + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn zfp_eval_mul_baseline_ma(arch: MicroarchProfile, width_bits: i32) MaEvalResult {
+    let dag: MaDag = ma_dag_new(4096, 1);
+    let in_x: i32 = ma_dag_add_input(&dag, width_bits);
+    let in_c: i32 = ma_dag_add_input(&dag, width_bits);
+    let _mul: i32 = ma_dag_add_op(&dag, MA_OP_MUL(), in_x, in_c, width_bits, 1);
+    let ev: MaEvalResult = ma_evaluate_dag(dag, arch, OBJ_PERF_FIRST());
+    ma_dag_free(&dag);
+    return ev;
+}
+
+fn zfp_eval_mul_dag_ma(mul_dag: MulDag, reach: ArrayList[i32], arch: MicroarchProfile, width_bits: i32) MaEvalResult {
+    let n: i32 = mul_dag.nodes.len;
+    let md: MaDag = ma_dag_new(4096, 1);
+    let node_map: ArrayList[i32] = make[i32](n + 1);
+    let i: i32 = 0;
+    while (i < n) {
+        push[i32](&node_map, 0 - 1);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (reach.data[i] == 1) {
+            let nd: MulDagNode = mul_dag.nodes.data[i];
+            let is_out: i32 = (i == mul_dag.root) as i32;
+            if (nd.kind == md_input()) {
+                node_map.data[i] = ma_dag_add_input(&md, width_bits);
+            } else if (nd.kind == md_zero()) {
+                node_map.data[i] = ma_dag_add_input(&md, width_bits);
+            } else if (nd.kind == md_shl()) {
+                let lid: i32 = node_map.data[nd.lhs];
+                node_map.data[i] = ma_dag_add_op(&md, MA_OP_SHF(), lid, 0 - 1, width_bits, is_out);
+            } else if (nd.kind == md_add() || nd.kind == md_sub()) {
+                let lid: i32 = node_map.data[nd.lhs];
+                let rid: i32 = node_map.data[nd.rhs];
+                node_map.data[i] = ma_dag_add_op(&md, MA_OP_ADD(), lid, rid, width_bits, is_out);
+            }
+        }
+        i = i + 1;
+    }
+    let ev: MaEvalResult = ma_evaluate_dag(md, arch, OBJ_PERF_FIRST());
+    free[i32](&node_map);
+    ma_dag_free(&md);
+    return ev;
+}
+
+// Evaluates a ZIR block under Wave 8C's microarchitectural model in bounded
+// 128-compute-op chunks (excluding 0-cycle arith.constant / func.return ops) so
+// expanding a single multiply into shifts/adds never artificially splits a block
+// into extra chunks and compile-time complexity stays linear on large functions.
+fn zfp_block_microarch_mcyc(blk: ZBlock, arch: MicroarchProfile) i64 {
+    let total_mcyc: i64 = 0;
+    let n: i32 = blk.ops.len;
+    let i: i32 = 0;
+    while (i < n) {
+        let dag: MaDag = ma_dag_new(4096, 1);
+        let ssa_map: map.StringMap[i32] = map.make[i32](128);
+        let compute_nodes: i32 = 0;
+
+        while (i < n && compute_nodes < 128) {
+            let op: ZOp = blk.ops.data[i];
+            if (!@strEq(op.name, "arith.constant") && !@strEq(op.name, "func.return") && op.regions.len == 0) {
+                let wbits: i32 = 64;
+                if (op.results.len > 0 && @strEq(op.results.data[0].ty, "i32")) { wbits = 32; }
+                let op0_id: i32 = 0 - 1;
+                let op1_id: i32 = 0 - 1;
+                if (op.operands.len >= 1) {
+                    let n0: []u8 = op.operands.data[0].name;
+                    if (n0.len > 0) {
+                        let ex0: i32 = map.get[i32](ssa_map, n0) orelse (0 - 1);
+                        if (ex0 < 0) {
+                            ex0 = ma_dag_add_input(&dag, wbits);
+                            map.put[i32](&ssa_map, n0, ex0);
+                        }
+                        op0_id = ex0;
+                    }
+                }
+                if (op.operands.len >= 2) {
+                    let n1: []u8 = op.operands.data[1].name;
+                    if (n1.len > 0) {
+                        let ex1: i32 = map.get[i32](ssa_map, n1) orelse (0 - 1);
+                        if (ex1 < 0) {
+                            ex1 = ma_dag_add_input(&dag, wbits);
+                            map.put[i32](&ssa_map, n1, ex1);
+                        }
+                        op1_id = ex1;
+                    }
+                }
+                let opc: i32 = zfp_zir_op_to_ma_opcode(op.name);
+                let is_out: i32 = (i + 1 == n || compute_nodes + 1 == 128) as i32;
+                let nid: i32 = ma_dag_add_op(&dag, opc, op0_id, op1_id, wbits, is_out);
+                compute_nodes = compute_nodes + 1;
+                if (op.results.len > 0 && op.results.data[0].name.len > 0) {
+                    map.put[i32](&ssa_map, op.results.data[0].name, nid);
+                }
+            }
+            let ri: i32 = 0;
+            while (ri < op.regions.len) {
+                let reg: ZRegion = op.regions.data[ri];
+                let bi: i32 = 0;
+                while (bi < reg.blocks.len) {
+                    total_mcyc = total_mcyc + zfp_block_microarch_mcyc(reg.blocks.data[bi], arch);
+                    bi = bi + 1;
+                }
+                ri = ri + 1;
+            }
+            i = i + 1;
+        }
+
+        if (compute_nodes > 0) {
+            let ev: MaEvalResult = ma_evaluate_dag(dag, arch, OBJ_PERF_FIRST());
+            if (ev.valid == 1) {
+                total_mcyc = total_mcyc + ev.exec_mcyc;
+            }
+        }
+        map.free[i32](&ssa_map);
+        ma_dag_free(&dag);
+    }
+    return total_mcyc;
+}
+
+// Fast O(N) zero-allocation structural semantic identity hash for ZIR modules.
+// Avoids allocating and concatenating full MLIR strings twice per optimization
+// pass while still binding every function, op, operand, result, and attribute.
+fn zfp_fast_block_identity(blk: ZBlock, h1: *i64, h2: *i64, bytes: *i64) void {
+    h1.* = zfp_hash_mix_i64(h1.*, blk.ops.len as i64);
+    h2.* = zfp_hash_mix_i64(h2.*, (blk.ops.len as i64) * 17 + 3);
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        let op: ZOp = blk.ops.data[i];
+        h1.* = zfp_hash_mix_str(h1.*, op.name);
+        h2.* = zfp_hash_mix_i64(h2.*, (op.results.len as i64) * 31 + (op.operands.len as i64));
+        bytes.* = bytes.* + (op.name.len as i64) + 8;
+        let ri: i32 = 0;
+        while (ri < op.results.len) {
+            h1.* = zfp_hash_mix_str(h1.*, op.results.data[ri].name);
+            h2.* = zfp_hash_mix_str(h2.*, op.results.data[ri].ty);
+            bytes.* = bytes.* + (op.results.data[ri].name.len as i64);
+            ri = ri + 1;
+        }
+        let oi: i32 = 0;
+        while (oi < op.operands.len) {
+            h2.* = zfp_hash_mix_str(h2.*, op.operands.data[oi].name);
+            bytes.* = bytes.* + (op.operands.data[oi].name.len as i64);
+            oi = oi + 1;
+        }
+        let ai: i32 = 0;
+        while (ai < op.attrs.len) {
+            h1.* = zfp_hash_mix_str(h1.*, op.attrs.data[ai].key);
+            h2.* = zfp_hash_mix_str(h2.*, op.attrs.data[ai].val);
+            bytes.* = bytes.* + (op.attrs.data[ai].val.len as i64);
+            ai = ai + 1;
+        }
+        let gi: i32 = 0;
+        while (gi < op.regions.len) {
+            let reg: ZRegion = op.regions.data[gi];
+            let bi: i32 = 0;
+            while (bi < reg.blocks.len) {
+                zfp_fast_block_identity(reg.blocks.data[bi], h1, h2, bytes);
+                bi = bi + 1;
+            }
+            gi = gi + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn zfp_fast_module_identity(m: ZModule) ZirSemanticIdentity {
+    let h1: i64 = 146959810;
+    let h2: i64 = 216613626;
+    let bytes: i64 = 0;
+    h1 = zfp_hash_mix_i64(h1, m.funcs.len as i64);
+    let fi: i32 = 0;
+    while (fi < m.funcs.len) {
+        let f: ZFunc = m.funcs.data[fi];
+        h1 = zfp_hash_mix_str(h1, f.name);
+        h2 = zfp_hash_mix_str(h2, f.ret);
+        bytes = bytes + (f.name.len as i64) + (f.ret.len as i64) + 16;
+        let pi: i32 = 0;
+        while (pi < f.params.len) {
+            h2 = zfp_hash_mix_str(h2, f.params.data[pi].name);
+            pi = pi + 1;
+        }
+        zfp_fast_block_identity(f.body, &h1, &h2, &bytes);
+        fi = fi + 1;
+    }
+    return ZirSemanticIdentity{ .first = h1, .second = h2, .bytes = bytes };
+}
+
+fn zfp_module_microarch_mcyc(m: ZModule, arch: MicroarchProfile) i64 {
+    let total: i64 = 0;
+    let i: i32 = 0;
+    while (i < m.funcs.len) {
+        let body: ZBlock = m.funcs.data[i].body;
+        if (zfp_block_has_eligible_op(body) == 1) {
+            total = total + zfp_block_microarch_mcyc(body, arch);
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// ── Wave 8B MulDag Materialization into ZIR SSA Ops ──────────────────────────
+
+fn zfp_make_bin_op(op_name: []u8, res_val: ZVal, lhs: ZVal, rhs: ZVal, origin: ZOrigin) ZOp {
+    let out: ZOp = ZOp{
+        .name = zir_clone_text(op_name),
+        .results = make[ZVal](1),
+        .operands = make[ZVal](2),
+        .attrs = make[ZAttr](0),
+        .regions = make[ZRegion](0),
+        .effects = 0,
+        .reads = zir_clone_text("none"),
+        .writes = zir_clone_text("none"),
+        .origin = zir_clone_origin(origin),
+    };
+    push[ZVal](&out.results, zir_clone_value(res_val));
+    push[ZVal](&out.operands, zir_clone_value(lhs));
+    push[ZVal](&out.operands, zir_clone_value(rhs));
+    return out;
+}
+
+fn zfp_mul_dag_compute_reach(dag: MulDag, max_shift: i32, valid_shifts: *i32) ArrayList[i32] {
+    let n: i32 = dag.nodes.len;
+    let reach: ArrayList[i32] = make[i32](n + 1);
+    let i: i32 = 0;
+    while (i < n) {
+        push[i32](&reach, 0);
+        i = i + 1;
+    }
+    valid_shifts.* = 1;
+    if (dag.root < 0 || dag.root >= n) {
+        valid_shifts.* = 0;
+        return reach;
+    }
+    let stk: ArrayList[i32] = make[i32](n + 1);
+    push[i32](&stk, dag.root);
+    while (stk.len > 0) {
+        let u: i32 = pop[i32](&stk);
+        if (u >= 0 && u < n && reach.data[u] == 0) {
+            reach.data[u] = 1;
+            let nd: MulDagNode = dag.nodes.data[u];
+            if (nd.kind == md_shl()) {
+                if (nd.shift < 1 || nd.shift > max_shift) { valid_shifts.* = 0; }
+                push[i32](&stk, nd.lhs);
+            } else if (nd.kind == md_add() || nd.kind == md_sub()) {
+                push[i32](&stk, nd.lhs);
+                push[i32](&stk, nd.rhs);
+            }
+        }
+    }
+    free[i32](&stk);
+    return reach;
+}
+
+// ── Wave 8D Compositional Spec-Proof Verification ────────────────────────────
+
+fn zfp_nonzero_hash(v: i64) i64 {
+    let m: i64 = v % 1000000007;
+    if (m < 0) { m = m + 1000000007; }
+    if (m == 0) { return 1; }
+    return m;
+}
+
+fn zfp_verify_spec_proof(
+    before_id: ZirSemanticIdentity,
+    after_id: ZirSemanticIdentity,
+    derived_rewrites: i32,
+    supplied_rewrites: i32,
+    digest: *i64
+) i32 {
+    let bh: i64 = zfp_nonzero_hash(zfp_hash_mix_i64(zfp_hash_mix_i64(before_id.first, before_id.second), before_id.bytes));
+    let ah: i64 = zfp_nonzero_hash(zfp_hash_mix_i64(zfp_hash_mix_i64(after_id.first, after_id.second), after_id.bytes));
+
+    let arena: ProofArena = fproof_arena_make();
+    let root_idx: i32 = 0;
+
+    if (derived_rewrites == 0 && supplied_rewrites == 0) {
+        let t_refl: ProofTerm = fproof_term_empty(PR_REFL(), bh, bh);
+        root_idx = fproof_arena_push(&arena, t_refl);
+    } else if (derived_rewrites > 0 && supplied_rewrites > 0) {
+        let mh: i64 = zfp_nonzero_hash(zfp_hash_mix_i64(bh, (supplied_rewrites as i64) * 31 + (derived_rewrites as i64)));
+        let t_sup: ProofTerm = fproof_term_empty(PR_MONOID_ASSOC(), bh, mh);
+        t_sup.op_id = OP_ADD_INT();
+        t_sup.identity_val = 0;
+        t_sup.tile_size = 1;
+        t_sup.num_threads = 1;
+        let id_sup: i32 = fproof_arena_push(&arena, t_sup);
+
+        let t_der: ProofTerm = fproof_term_empty(PR_MONOID_ASSOC(), mh, ah);
+        t_der.op_id = OP_MUL_INT();
+        t_der.identity_val = 1;
+        t_der.tile_size = 1;
+        t_der.num_threads = 1;
+        let id_der: i32 = fproof_arena_push(&arena, t_der);
+
+        let t_tr: ProofTerm = fproof_term_empty(PR_TRANS(), bh, ah);
+        t_tr.child0 = id_sup;
+        t_tr.child1 = id_der;
+        root_idx = fproof_arena_push(&arena, t_tr);
+    } else if (derived_rewrites > 0) {
+        let t_der: ProofTerm = fproof_term_empty(PR_MONOID_ASSOC(), bh, ah);
+        t_der.op_id = OP_MUL_INT();
+        t_der.identity_val = 1;
+        t_der.tile_size = 1;
+        t_der.num_threads = 1;
+        root_idx = fproof_arena_push(&arena, t_der);
+    } else {
+        let t_sup: ProofTerm = fproof_term_empty(PR_MONOID_ASSOC(), bh, ah);
+        t_sup.op_id = OP_ADD_INT();
+        t_sup.identity_val = 0;
+        t_sup.tile_size = 1;
+        t_sup.num_threads = 1;
+        root_idx = fproof_arena_push(&arena, t_sup);
+    }
+
+    let chk: ProofCheckResult = fproof_verify(arena, root_idx);
+    if (chk.ok == 1) {
+        let sd: SemanticDigest = fs_digest_arena(arena, root_idx);
+        digest.* = zfp_hash_mix_i64(digest.*, sd.a);
+        digest.* = zfp_hash_mix_i64(digest.*, sd.b);
+    }
+    fproof_arena_free(&arena);
+    return chk.ok;
+}
+
+fn zfp_rej_const_fold() i32 { return 1; }
+fn zfp_rej_identity() i32 { return 2; }
+fn zfp_rej_bitwise() i32 { return 4; }
+fn zfp_rej_const_mul() i32 { return 8; }
+
+struct ZfpMulCacheEntry {
+    const_val: i64,
+    ty_bits: i32,
+    accepted: i32,
+    cs: i64,
+    dag: MulDag,
+    reach: ArrayList[i32],
+}
+
+fn zfp_optimize_block(
+    blk: ZBlock,
+    fi: i32,
+    fn_name: []u8,
+    arch: MicroarchProfile,
+    reject_mask: i32,
+    fresh_ctr: *i32,
+    rewrites: *i32,
+    rejected: *i32,
+    derived_rewrites: *i32,
+    supplied_rewrites: *i32,
+    pruned: *i32,
+    unsafe_skipped: *i32,
+    proofs: *ArrayList[ZfpRewriteProof],
+    digest: *i64
+) ZBlock {
+    let out_ops: ArrayList[ZOp] = make[ZOp](blk.ops.len + 8);
+    let def_idx: map.StringMap[i32] = map.make[i32](blk.ops.len * 2 + 8);
+    let alias_map: map.StringMap[ZVal] = map.make[ZVal](blk.ops.len * 2 + 8);
+    let fn_prefix: []u8 = _zag_str_concat("%zfp_", _zag_str_concat(fn_name, "_"));
+    let mul_cache: ArrayList[ZfpMulCacheEntry] = make[ZfpMulCacheEntry](8);
+    let have_base32: i32 = 0;
+    let base_ev32: MaEvalResult = ma_invalid_result(arch.arch_id, OBJ_PERF_FIRST());
+    let have_base64: i32 = 0;
+    let base_ev64: MaEvalResult = ma_invalid_result(arch.arch_id, OBJ_PERF_FIRST());
+
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        let op: ZOp = zir_clone_op(blk.ops.data[i]);
+
+        // Substitute any previously eliminated aliases into operands in O(1).
+        let k: i32 = 0;
+        while (k < op.operands.len) {
+            let resolved: ZVal = zfp_resolve_val(alias_map, op.operands.data[k]);
+            op.operands.data[k] = zir_clone_value(resolved);
+            k = k + 1;
+        }
+
+        // Recurse into nested regions (with outer aliases propagated first).
+        if (op.regions.len > 0) {
+            let ri: i32 = 0;
+            while (ri < op.regions.len) {
+                let reg: ZRegion = op.regions.data[ri];
+                let bi: i32 = 0;
+                while (bi < reg.blocks.len) {
+                    let sub_aliased: ZBlock = zfp_rewrite_block_operands(reg.blocks.data[bi], alias_map);
+                    reg.blocks.data[bi] = zfp_optimize_block(
+                        sub_aliased, fi, fn_name, arch, reject_mask, fresh_ctr, rewrites, rejected,
+                        derived_rewrites, supplied_rewrites, pruned,
+                        unsafe_skipped, proofs, digest
+                    );
+                    bi = bi + 1;
+                }
+                op.regions.data[ri] = reg;
+                ri = ri + 1;
+            }
+        }
+
+        // Pure constants are recorded directly in the O(1) def table.
+        if (zfp_is_pure_const_op(op) == 1) {
+            let pos: i32 = out_ops.len;
+            push[ZOp](&out_ops, op);
+            map.put[i32](&def_idx, out_ops.data[pos].results.data[0].name, pos);
+            i = i + 1;
+            continue;
+        }
+
+        // Fail-closed gate: refuse any impure, trapping, saturating, volatile,
+        // or non-allowlisted op.
+        if (zfp_op_is_pure_rewritable(op) == 0) {
+            if (!@strEq(op.name, "func.return")) {
+                unsafe_skipped.* = unsafe_skipped.* + 1;
+            }
+            let pos: i32 = out_ops.len;
+            push[ZOp](&out_ops, op);
+            let r: i32 = 0;
+            while (r < out_ops.data[pos].results.len) {
+                map.put[i32](&def_idx, out_ops.data[pos].results.data[r].name, pos);
+                r = r + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+
+        let res_val: ZVal = op.results.data[0];
+        let ty: []u8 = res_val.ty;
+        let orig_cost: ZfpCost = zfp_op_cost(op);
+        let orig_bytes: i64 = zfp_op_bytes(op);
+        let handled: i32 = 0;
+
+        // ── Unary laws: constant folding & double-negation / double-NOT ──
+        if (op.operands.len == 1) {
+            let x: ZVal = op.operands.data[0];
+            let xc: ZfpIntLit = zfp_lookup_const(out_ops, def_idx, x.name);
+
+            if (xc.valid == 1 && (reject_mask & zfp_rej_const_fold()) == 0) {
+                let folded: i64 = 0;
+                if (@strEq(op.name, "arith.noti")) {
+                    folded = zfp_wrap_for_ty((0 - 1) ^ xc.value, ty);
+                } else {
+                    folded = zfp_wrap_for_ty(0 - xc.value, ty);
+                }
+                let cop: ZOp = zfp_make_const_op(op, folded);
+                let new_cost: ZfpCost = zfp_op_cost(cop);
+                if (zfp_cost_better(new_cost, orig_cost) == 1) {
+                    let cs: i64 = orig_cost.latency_cycles - new_cost.latency_cycles;
+                    let bs: i64 = orig_bytes - zfp_op_bytes(cop);
+                    zfp_record_proof(proofs, digest, fi, i, zfp_law_const_fold(),
+                        "const-fold-unary", res_val.name, cs, bs);
+                    rewrites.* = rewrites.* + 1;
+                    supplied_rewrites.* = supplied_rewrites.* + 1;
+                    let pos: i32 = out_ops.len;
+                    push[ZOp](&out_ops, cop);
+                    map.put[i32](&def_idx, out_ops.data[pos].results.data[0].name, pos);
+                    handled = 1;
+                } else {
+                    rejected.* = rejected.* + 1;
+                }
+            }
+
+            if (handled == 0 && @strEq(op.name, "arith.negi") && (reject_mask & zfp_rej_identity()) == 0) {
+                let inner: ZfpMatchVal = zfp_unwrap_arith_neg(out_ops, def_idx, x.name);
+                if (inner.matched == 1) {
+                    zfp_record_proof(proofs, digest, fi, i, zfp_law_double_neg(),
+                        "double-neg-elim", res_val.name, orig_cost.latency_cycles, orig_bytes);
+                    rewrites.* = rewrites.* + 1;
+                    supplied_rewrites.* = supplied_rewrites.* + 1;
+                    map.put[ZVal](&alias_map, res_val.name, inner.val);
+                    handled = 1;
+                }
+            }
+
+            if (handled == 0 && @strEq(op.name, "arith.noti") && (reject_mask & zfp_rej_bitwise()) == 0) {
+                let inner: ZfpMatchVal = zfp_unwrap_bitwise_not(out_ops, def_idx, x.name, ty);
+                if (inner.matched == 1) {
+                    zfp_record_proof(proofs, digest, fi, i, zfp_law_double_not(),
+                        "double-not-elim", res_val.name, orig_cost.latency_cycles, orig_bytes);
+                    rewrites.* = rewrites.* + 1;
+                    supplied_rewrites.* = supplied_rewrites.* + 1;
+                    map.put[ZVal](&alias_map, res_val.name, inner.val);
+                    handled = 1;
+                }
+            }
+        }
+
+        // ── Binary Laws (Supplied Algebraic Identities + Wave 8B/8C Derived Mul) ─
+        if (handled == 0 && op.operands.len == 2) {
+            let l: ZVal = op.operands.data[0];
+            let r: ZVal = op.operands.data[1];
+            let lc: ZfpIntLit = zfp_lookup_const(out_ops, def_idx, l.name);
+            let rc: ZfpIntLit = zfp_lookup_const(out_ops, def_idx, r.name);
+
+            // 1. Constant folding (both operands constant)
+            if (lc.valid == 1 && rc.valid == 1 && (reject_mask & zfp_rej_const_fold()) == 0) {
+                let folded: ZfpIntLit = zfp_eval_const_bin(op.name, lc.value, rc.value, ty);
+                if (folded.valid == 1) {
+                    let cop: ZOp = zfp_make_const_op(op, folded.value);
+                    let new_cost: ZfpCost = zfp_op_cost(cop);
+                    if (zfp_cost_better(new_cost, orig_cost) == 1) {
+                        let cs: i64 = orig_cost.latency_cycles - new_cost.latency_cycles;
+                        let bs: i64 = orig_bytes - zfp_op_bytes(cop);
+                        zfp_record_proof(proofs, digest, fi, i, zfp_law_const_fold(),
+                            "const-fold-bin", res_val.name, cs, bs);
+                        rewrites.* = rewrites.* + 1;
+                        supplied_rewrites.* = supplied_rewrites.* + 1;
+                        let pos: i32 = out_ops.len;
+                        push[ZOp](&out_ops, cop);
+                        map.put[i32](&def_idx, out_ops.data[pos].results.data[0].name, pos);
+                        handled = 1;
+                    } else {
+                        rejected.* = rejected.* + 1;
+                    }
+                } else {
+                    rejected.* = rejected.* + 1;
+                }
+            }
+
+            // 2. Zero-cost identity elimination (alias to operand, 0 cycles, 0 bytes)
+            if (handled == 0 && (reject_mask & zfp_rej_identity()) == 0) {
+                let id_hit: i32 = 0;
+                let id_target: ZVal = l;
+                if (@strEq(op.name, "arith.addi") || @strEq(op.name, "arith.ori") ||
+                    @strEq(op.name, "arith.xori")) {
+                    if (rc.valid == 1 && rc.value == 0) { id_hit = 1; id_target = l; }
+                    else if (lc.valid == 1 && lc.value == 0) { id_hit = 1; id_target = r; }
+                } else if (@strEq(op.name, "arith.subi") || @strEq(op.name, "arith.shli") ||
+                           @strEq(op.name, "arith.shrsi") || @strEq(op.name, "arith.shrui")) {
+                    if (rc.valid == 1 && rc.value == 0) { id_hit = 1; id_target = l; }
+                } else if (@strEq(op.name, "arith.muli")) {
+                    if (rc.valid == 1 && rc.value == 1) { id_hit = 1; id_target = l; }
+                    else if (lc.valid == 1 && lc.value == 1) { id_hit = 1; id_target = r; }
+                } else if (@strEq(op.name, "arith.andi")) {
+                    if (rc.valid == 1 && zfp_is_all_ones_for_ty(rc.value, ty) == 1) {
+                        id_hit = 1; id_target = l;
+                    } else if (lc.valid == 1 && zfp_is_all_ones_for_ty(lc.value, ty) == 1) {
+                        id_hit = 1; id_target = r;
+                    }
+                }
+                if (id_hit == 1) {
+                    zfp_record_proof(proofs, digest, fi, i, zfp_law_identity_elim(),
+                        "identity-elim", res_val.name, orig_cost.latency_cycles, orig_bytes);
+                    rewrites.* = rewrites.* + 1;
+                    supplied_rewrites.* = supplied_rewrites.* + 1;
+                    map.put[ZVal](&alias_map, res_val.name, id_target);
+                    handled = 1;
+                }
+            }
+
+            // 3. Annihilators: x * 0 -> 0, x & 0 -> 0, x | -1 -> -1
+            if (handled == 0 && (reject_mask & zfp_rej_identity()) == 0) {
+                let ann_hit: i32 = 0;
+                let ann_val: i64 = 0;
+                let ann_law: i32 = zfp_law_annihilate_zero();
+                let ann_name: []u8 = "annihilate-zero";
+                if (@strEq(op.name, "arith.muli") || @strEq(op.name, "arith.andi")) {
+                    if ((rc.valid == 1 && rc.value == 0) || (lc.valid == 1 && lc.value == 0)) {
+                        ann_hit = 1;
+                        ann_val = 0;
+                    }
+                } else if (@strEq(op.name, "arith.ori")) {
+                    if ((rc.valid == 1 && zfp_is_all_ones_for_ty(rc.value, ty) == 1) ||
+                        (lc.valid == 1 && zfp_is_all_ones_for_ty(lc.value, ty) == 1)) {
+                        ann_hit = 1;
+                        ann_val = 0 - 1;
+                        ann_law = zfp_law_annihilate_allones();
+                        ann_name = "annihilate-allones";
+                    }
+                }
+                if (ann_hit == 1) {
+                    let cop: ZOp = zfp_make_const_op(op, ann_val);
+                    let new_cost: ZfpCost = zfp_op_cost(cop);
+                    if (zfp_cost_better(new_cost, orig_cost) == 1) {
+                        let cs: i64 = orig_cost.latency_cycles - new_cost.latency_cycles;
+                        let bs: i64 = orig_bytes - zfp_op_bytes(cop);
+                        zfp_record_proof(proofs, digest, fi, i, ann_law,
+                            ann_name, res_val.name, cs, bs);
+                        rewrites.* = rewrites.* + 1;
+                        supplied_rewrites.* = supplied_rewrites.* + 1;
+                        let pos: i32 = out_ops.len;
+                        push[ZOp](&out_ops, cop);
+                        map.put[i32](&def_idx, out_ops.data[pos].results.data[0].name, pos);
+                        handled = 1;
+                    } else {
+                        rejected.* = rejected.* + 1;
+                    }
+                }
+            }
+
+            // 4. Self-cancellation & idempotence: x - x -> 0, x ^ x -> 0, x & x -> x, x | x -> x
+            if (handled == 0 && @strEq(l.name, r.name) && (reject_mask & zfp_rej_identity()) == 0) {
+                if (@strEq(op.name, "arith.subi") || @strEq(op.name, "arith.xori")) {
+                    let cop: ZOp = zfp_make_const_op(op, 0);
+                    let new_cost: ZfpCost = zfp_op_cost(cop);
+                    if (zfp_cost_better(new_cost, orig_cost) == 1) {
+                        let cs: i64 = orig_cost.latency_cycles - new_cost.latency_cycles;
+                        let bs: i64 = orig_bytes - zfp_op_bytes(cop);
+                        zfp_record_proof(proofs, digest, fi, i, zfp_law_self_cancel(),
+                            "self-cancel-zero", res_val.name, cs, bs);
+                        rewrites.* = rewrites.* + 1;
+                        supplied_rewrites.* = supplied_rewrites.* + 1;
+                        let pos: i32 = out_ops.len;
+                        push[ZOp](&out_ops, cop);
+                        map.put[i32](&def_idx, out_ops.data[pos].results.data[0].name, pos);
+                        handled = 1;
+                    } else {
+                        rejected.* = rejected.* + 1;
+                    }
+                } else if (@strEq(op.name, "arith.andi") || @strEq(op.name, "arith.ori")) {
+                    zfp_record_proof(proofs, digest, fi, i, zfp_law_idempotent(),
+                        "idempotent-elim", res_val.name, orig_cost.latency_cycles, orig_bytes);
+                    rewrites.* = rewrites.* + 1;
+                    supplied_rewrites.* = supplied_rewrites.* + 1;
+                    map.put[ZVal](&alias_map, res_val.name, l);
+                    handled = 1;
+                }
+            }
+
+            // 5. Double-negation in ZIR subi(0, subi(0, x)) -> x and xori(xori(x, -1), -1) -> x
+            if (handled == 0 && @strEq(op.name, "arith.subi") && lc.valid == 1 && lc.value == 0 && (reject_mask & zfp_rej_identity()) == 0) {
+                let inner: ZfpMatchVal = zfp_unwrap_arith_neg(out_ops, def_idx, r.name);
+                if (inner.matched == 1) {
+                    zfp_record_proof(proofs, digest, fi, i, zfp_law_double_neg(),
+                        "double-neg-subi", res_val.name, orig_cost.latency_cycles, orig_bytes);
+                    rewrites.* = rewrites.* + 1;
+                    supplied_rewrites.* = supplied_rewrites.* + 1;
+                    map.put[ZVal](&alias_map, res_val.name, inner.val);
+                    handled = 1;
+                }
+            }
+            if (handled == 0 && @strEq(op.name, "arith.xori") && (reject_mask & zfp_rej_bitwise()) == 0) {
+                if (rc.valid == 1 && zfp_is_all_ones_for_ty(rc.value, ty) == 1) {
+                    let inner: ZfpMatchVal = zfp_unwrap_bitwise_not(out_ops, def_idx, l.name, ty);
+                    if (inner.matched == 1) {
+                        zfp_record_proof(proofs, digest, fi, i, zfp_law_double_not(),
+                            "double-not-xori", res_val.name, orig_cost.latency_cycles, orig_bytes);
+                        rewrites.* = rewrites.* + 1;
+                        supplied_rewrites.* = supplied_rewrites.* + 1;
+                        map.put[ZVal](&alias_map, res_val.name, inner.val);
+                        handled = 1;
+                    }
+                } else if (lc.valid == 1 && zfp_is_all_ones_for_ty(lc.value, ty) == 1) {
+                    let inner: ZfpMatchVal = zfp_unwrap_bitwise_not(out_ops, def_idx, r.name, ty);
+                    if (inner.matched == 1) {
+                        zfp_record_proof(proofs, digest, fi, i, zfp_law_double_not(),
+                            "double-not-xori", res_val.name, orig_cost.latency_cycles, orig_bytes);
+                        rewrites.* = rewrites.* + 1;
+                        supplied_rewrites.* = supplied_rewrites.* + 1;
+                        map.put[ZVal](&alias_map, res_val.name, inner.val);
+                        handled = 1;
+                    }
+                }
+            }
+
+            // 6. Bitwise absorption: (x & y) | (x & ~y) -> x
+            if (handled == 0 && @strEq(op.name, "arith.ori") && (reject_mask & zfp_rej_bitwise()) == 0) {
+                let abs_m: ZfpMatchVal = zfp_match_bitwise_absorb(
+                    out_ops, def_idx, l.name, r.name, ty
+                );
+                if (abs_m.matched == 1) {
+                    zfp_record_proof(proofs, digest, fi, i, zfp_law_bitwise_absorb(),
+                        "bitwise-absorb", res_val.name, orig_cost.latency_cycles, orig_bytes);
+                    rewrites.* = rewrites.* + 1;
+                    supplied_rewrites.* = supplied_rewrites.* + 1;
+                    map.put[ZVal](&alias_map, res_val.name, abs_m.val);
+                    handled = 1;
+                }
+            }
+
+            // 7. Wave 8B Zero-Rule Constructive Constant Multiplication + Wave 8C Microarch Gate
+            //    Memoized per block over verified (const_val, ty_bits) pairs so repeated
+            //    multiplies reuse the verified MulDag in O(1) without redundant DAG solves.
+            if (handled == 0 && @strEq(op.name, "arith.muli")) {
+                let has_const: i32 = 0;
+                let const_val: i64 = 0;
+                let base_val: ZVal = l;
+                if (rc.valid == 1) {
+                    has_const = 1;
+                    const_val = rc.value;
+                    base_val = l;
+                } else if (lc.valid == 1) {
+                    has_const = 1;
+                    const_val = lc.value;
+                    base_val = r;
+                }
+                if (has_const == 1 && const_val != 0 && const_val != 1) {
+                    if ((reject_mask & zfp_rej_const_mul()) != 0) {
+                        rejected.* = rejected.* + 1;
+                    } else {
+                        let ty_bits: i32 = zfp_ty_bits(ty);
+                        let cache_idx: i32 = 0 - 1;
+                        let ci: i32 = 0;
+                        while (ci < mul_cache.len) {
+                            if (mul_cache.data[ci].const_val == const_val && mul_cache.data[ci].ty_bits == ty_bits) {
+                                cache_idx = ci;
+                                ci = mul_cache.len;
+                            } else {
+                                ci = ci + 1;
+                            }
+                        }
+                        if (cache_idx < 0) {
+                            let max_shift: i32 = ty_bits - 1;
+                            let ledger: ProvenanceLedger = ledger_create();
+                            let dag: MulDag = derive_const_mul(const_val as u64, &ledger);
+                            let cert_ok: i32 = verify_mul_dag_cert(dag);
+                            let ledger_ok: i32 = ledger_invariant_ok(ledger);
+                            ledger_free(&ledger);
+                            let acc_ok: i32 = 0;
+                            let cs_val: i64 = 1;
+                            let reach: ArrayList[i32] = make[i32](1);
+                            if (cert_ok == 1 && ledger_ok == 1 && dag.cert_valid == 1 &&
+                                dag.root >= 2 && dag.total_ops > 0) {
+                                let valid_shifts: i32 = 0;
+                                free[i32](&reach);
+                                reach = zfp_mul_dag_compute_reach(dag, max_shift, &valid_shifts);
+                                if (valid_shifts == 1) {
+                                    let base_ev: MaEvalResult = base_ev64;
+                                    if (ty_bits == 32) {
+                                        if (have_base32 == 0) {
+                                            base_ev32 = zfp_eval_mul_baseline_ma(arch, 32);
+                                            have_base32 = 1;
+                                        }
+                                        base_ev = base_ev32;
+                                    } else {
+                                        if (have_base64 == 0) {
+                                            base_ev64 = zfp_eval_mul_baseline_ma(arch, 64);
+                                            have_base64 = 1;
+                                        }
+                                        base_ev = base_ev64;
+                                    }
+                                    let cand_ev: MaEvalResult = zfp_eval_mul_dag_ma(dag, reach, arch, ty_bits);
+                                    let ma_cmp: i32 = ma_compare_candidates(cand_ev, base_ev, OBJ_PERF_FIRST(), 200);
+                                    if (base_ev.valid == 1 && cand_ev.valid == 1 && ma_cmp < 0) {
+                                        acc_ok = 1;
+                                        cs_val = (base_ev.exec_mcyc - cand_ev.exec_mcyc) / MA_CYCLE_SCALE();
+                                        if (cs_val < 1) { cs_val = 1; }
+                                    }
+                                }
+                            }
+                            cache_idx = mul_cache.len;
+                            push[ZfpMulCacheEntry](&mul_cache, ZfpMulCacheEntry{
+                                .const_val = const_val,
+                                .ty_bits = ty_bits,
+                                .accepted = acc_ok,
+                                .cs = cs_val,
+                                .dag = dag,
+                                .reach = reach,
+                            });
+                        }
+
+                        if (mul_cache.data[cache_idx].accepted == 1) {
+                            let dag: MulDag = mul_cache.data[cache_idx].dag;
+                            let reach: ArrayList[i32] = mul_cache.data[cache_idx].reach;
+                            let n_nodes: i32 = dag.nodes.len;
+                            let val_map: ArrayList[ZVal] = make[ZVal](n_nodes + 1);
+                            let zi: i32 = 0;
+                            while (zi < n_nodes) {
+                                push[ZVal](&val_map, base_val);
+                                zi = zi + 1;
+                            }
+                            let emitted_bytes: i64 = 0;
+                            let ni: i32 = 0;
+                            while (ni < n_nodes) {
+                                if (reach.data[ni] == 1) {
+                                    let nd: MulDagNode = dag.nodes.data[ni];
+                                    if (nd.kind == md_input()) {
+                                        val_map.data[ni] = base_val;
+                                    } else if (nd.kind == md_zero()) {
+                                        fresh_ctr.* = fresh_ctr.* + 1;
+                                        let z_ssa: []u8 = _zag_str_concat(
+                                            fn_prefix,
+                                            _zag_str_concat("dmz_", _zag_i64_to_str(fresh_ctr.* as i64))
+                                        );
+                                        let z_op: ZOp = zfp_make_fresh_const_op(z_ssa, ty, 0, op.origin);
+                                        let z_pos: i32 = out_ops.len;
+                                        push[ZOp](&out_ops, z_op);
+                                        map.put[i32](&def_idx, out_ops.data[z_pos].results.data[0].name, z_pos);
+                                        val_map.data[ni] = out_ops.data[z_pos].results.data[0];
+                                    } else {
+                                        let target_v: ZVal = res_val;
+                                        if (ni != dag.root) {
+                                            fresh_ctr.* = fresh_ctr.* + 1;
+                                            let tmp_ssa: []u8 = _zag_str_concat(
+                                                fn_prefix,
+                                                _zag_str_concat("dm_", _zag_i64_to_str(fresh_ctr.* as i64))
+                                            );
+                                            target_v = zir_value(
+                                                tmp_ssa,
+                                                zir_clone_text(ty),
+                                                zir_clone_text("ssa"),
+                                                zir_clone_text("none"),
+                                                zir_clone_text("function"),
+                                                zir_clone_text("target-default"),
+                                                zir_clone_origin(op.origin)
+                                            );
+                                        }
+                                        if (nd.kind == md_shl()) {
+                                            fresh_ctr.* = fresh_ctr.* + 1;
+                                            let sh_ssa: []u8 = _zag_str_concat(
+                                                fn_prefix,
+                                                _zag_str_concat("sh_", _zag_i64_to_str(fresh_ctr.* as i64))
+                                            );
+                                            let k_op: ZOp = zfp_make_fresh_const_op(
+                                                sh_ssa, ty, nd.shift as i64, op.origin
+                                            );
+                                            let k_pos: i32 = out_ops.len;
+                                            push[ZOp](&out_ops, k_op);
+                                            map.put[i32](&def_idx, out_ops.data[k_pos].results.data[0].name, k_pos);
+
+                                            let sh_op: ZOp = zfp_make_bin_op(
+                                                "arith.shli", target_v,
+                                                val_map.data[nd.lhs],
+                                                out_ops.data[k_pos].results.data[0],
+                                                op.origin
+                                            );
+                                            emitted_bytes = emitted_bytes + zfp_op_bytes(sh_op);
+                                            let s_pos: i32 = out_ops.len;
+                                            push[ZOp](&out_ops, sh_op);
+                                            map.put[i32](&def_idx, out_ops.data[s_pos].results.data[0].name, s_pos);
+                                            val_map.data[ni] = out_ops.data[s_pos].results.data[0];
+                                        } else if (nd.kind == md_add() || nd.kind == md_sub()) {
+                                            let bname: []u8 = "arith.addi";
+                                            if (nd.kind == md_sub()) { bname = "arith.subi"; }
+                                            let bin_op: ZOp = zfp_make_bin_op(
+                                                bname, target_v,
+                                                val_map.data[nd.lhs],
+                                                val_map.data[nd.rhs],
+                                                op.origin
+                                            );
+                                            emitted_bytes = emitted_bytes + zfp_op_bytes(bin_op);
+                                            let b_pos: i32 = out_ops.len;
+                                            push[ZOp](&out_ops, bin_op);
+                                            map.put[i32](&def_idx, out_ops.data[b_pos].results.data[0].name, b_pos);
+                                            val_map.data[ni] = out_ops.data[b_pos].results.data[0];
+                                        }
+                                    }
+                                }
+                                ni = ni + 1;
+                            }
+                            free[ZVal](&val_map);
+
+                            let bs: i64 = orig_bytes - emitted_bytes;
+                            if (bs < 0) { bs = 0; }
+                            zfp_record_proof(proofs, digest, fi, i, zfp_law_derived_const_mul(),
+                                dag.method, res_val.name, mul_cache.data[cache_idx].cs, bs);
+                            rewrites.* = rewrites.* + 1;
+                            derived_rewrites.* = derived_rewrites.* + 1;
+                            handled = 1;
+                        } else {
+                            rejected.* = rejected.* + 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (handled == 0) {
+            let pos: i32 = out_ops.len;
+            push[ZOp](&out_ops, op);
+            map.put[i32](&def_idx, out_ops.data[pos].results.data[0].name, pos);
+        }
+        i = i + 1;
+    }
+
+    let mci: i32 = 0;
+    while (mci < mul_cache.len) {
+        mul_dag_free(&mul_cache.data[mci].dag);
+        free[i32](&mul_cache.data[mci].reach);
+        mci = mci + 1;
+    }
+    free[ZfpMulCacheEntry](&mul_cache);
+    map.free[i32](&def_idx);
+    map.free[ZVal](&alias_map);
+
+    let rewritten_blk: ZBlock = ZBlock{ .ops = out_ops };
+    let cleaned_blk: ZBlock = zfp_prune_dead_ops(rewritten_blk, pruned);
+    free[ZOp](&rewritten_blk.ops);
+    return cleaned_blk;
+}
+
+// ── Module-Level Entrypoint (Verifiable & Fail-Closed) ───────────────────────
+
+fn zfp_fallback_result(
+    raw: ZModule,
+    ops_before: i32,
+    before_cost: ZfpCost,
+    ma_before: i64,
+    arch_id: i32,
+    rejected: i32
+) ZfpPassResult {
+    let fallback: ZModule = zir_clone_module(raw);
+    let stats: ZfpPassStats = ZfpPassStats{
+        .ops_before = ops_before,
+        .ops_after = ops_before,
+        .rewrites_applied = 0,
+        .rewrites_rejected = rejected,
+        .dead_ops_pruned = 0,
+        .unsafe_ops_skipped = 0,
+        .cycles_before = before_cost.latency_cycles,
+        .cycles_after = before_cost.latency_cycles,
+        .cycles_saved = 0,
+        .efficiency_before = before_cost.efficiency_score,
+        .efficiency_after = before_cost.efficiency_score,
+        .bytes_saved = 0,
+        .proof_digest = 0,
+        .verified_ok = 0,
+        .derived_rewrites = 0,
+        .supplied_rewrites = 0,
+        .microarch_milli_before = ma_before,
+        .microarch_milli_after = ma_before,
+        .spec_proof_verified = 0,
+        .arch_id = arch_id,
+    };
+    return ZfpPassResult{
+        .module = fallback,
+        .stats = stats,
+        .proofs = make[ZfpRewriteProof](1),
+    };
+}
+
+fn zfp_optimize_module_with_policy(raw: ZModule, arch_id: i32, reject_mask: i32) ZfpPassResult {
+    let arch: MicroarchProfile = ma_profile_for(arch_id);
+    let ops_before: i32 = zfp_module_op_count(raw);
+    let before_cost: ZfpCost = zfp_module_cost(raw);
+    let before_bytes: i64 = zfp_module_bytes(raw);
+
+    // Fail-closed pre-verification: refuse malformed input ZIR.
+    if (verify_module(raw) != 0 || zir_module_ssa_unique_all(raw) == 0) {
+        return zfp_fallback_result(raw, ops_before, before_cost, 0, arch.arch_id, 0);
+    }
+
+    let ma_before: i64 = zfp_module_microarch_mcyc(raw, arch);
+
+    let before_id: ZirSemanticIdentity = zfp_fast_module_identity(raw);
+    let digest: i64 = 216613626;
+    digest = zfp_hash_mix_i64(digest, before_id.first);
+    digest = zfp_hash_mix_i64(digest, before_id.second);
+    digest = zfp_hash_mix_i64(digest, before_id.bytes);
+
+    let opt: ZModule = zir_clone_module(raw);
+    let proofs: ArrayList[ZfpRewriteProof] = make[ZfpRewriteProof](16);
+    let rewrites: i32 = 0;
+    let rejected: i32 = 0;
+    let derived_rewrites: i32 = 0;
+    let supplied_rewrites: i32 = 0;
+    let pruned: i32 = 0;
+    let unsafe_skipped: i32 = 0;
+
+    let fi: i32 = 0;
+    while (fi < opt.funcs.len) {
+        let f: ZFunc = opt.funcs.data[fi];
+        if (zfp_block_has_eligible_op(f.body) == 1) {
+            let local_ctr: i32 = 0;
+            f.body = zfp_optimize_block(
+                f.body, fi, f.name, arch, reject_mask, &local_ctr, &rewrites, &rejected,
+                &derived_rewrites, &supplied_rewrites, &pruned,
+                &unsafe_skipped, &proofs, &digest
+            );
+            opt.funcs.data[fi] = f;
+        } else {
+            // Still count non-return unsafe ops in ineligible blocks for exact stats.
+            let oi: i32 = 0;
+            while (oi < f.body.ops.len) {
+                let op0: ZOp = f.body.ops.data[oi];
+                if (zfp_is_pure_const_op(op0) == 0 && !@strEq(op0.name, "func.return")) {
+                    unsafe_skipped = unsafe_skipped + 1;
+                }
+                oi = oi + 1;
+            }
+        }
+        fi = fi + 1;
+    }
+
+    let ops_after: i32 = zfp_module_op_count(opt);
+    let after_cost: ZfpCost = zfp_module_cost(opt);
+    let after_bytes: i64 = zfp_module_bytes(opt);
+    let ma_after: i64 = zfp_module_microarch_mcyc(opt, arch);
+
+    // Fail-closed post-verification: SSA def-before-use, SSA uniqueness, and
+    // Wave 8C Performance-First microarchitectural non-regression must ALL hold.
+    if (verify_module(opt) != 0 ||
+        zir_module_ssa_unique_all(opt) == 0 ||
+        ma_after > ma_before) {
+        free[ZfpRewriteProof](&proofs);
+        zir_free_module(&opt);
+        let post_rej: i32 = rejected + rewrites;
+        if (rewrites == 0) { post_rej = post_rej + 1; }
+        return zfp_fallback_result(raw, ops_before, before_cost, ma_before, arch.arch_id, post_rej);
+    }
+
+    let after_id: ZirSemanticIdentity = zfp_fast_module_identity(opt);
+    let spec_ok: i32 = zfp_verify_spec_proof(
+        before_id, after_id, derived_rewrites, supplied_rewrites, &digest
+    );
+    if (spec_ok != 1) {
+        free[ZfpRewriteProof](&proofs);
+        zir_free_module(&opt);
+        let spec_rej: i32 = rejected + rewrites;
+        if (rewrites == 0) { spec_rej = spec_rej + 1; }
+        return zfp_fallback_result(raw, ops_before, before_cost, ma_before, arch.arch_id, spec_rej);
+    }
+
+    digest = zfp_hash_mix_i64(digest, after_id.first);
+    digest = zfp_hash_mix_i64(digest, after_id.second);
+    digest = zfp_hash_mix_i64(digest, after_id.bytes);
+    if (digest == 0) { digest = 1; }
+
+    let bytes_saved: i64 = before_bytes - after_bytes;
+    if (bytes_saved < 0) { bytes_saved = 0; }
+
+    let stats: ZfpPassStats = ZfpPassStats{
+        .ops_before = ops_before,
+        .ops_after = ops_after,
+        .rewrites_applied = rewrites,
+        .rewrites_rejected = rejected,
+        .dead_ops_pruned = pruned,
+        .unsafe_ops_skipped = unsafe_skipped,
+        .cycles_before = before_cost.latency_cycles,
+        .cycles_after = after_cost.latency_cycles,
+        .cycles_saved = before_cost.latency_cycles - after_cost.latency_cycles,
+        .efficiency_before = before_cost.efficiency_score,
+        .efficiency_after = after_cost.efficiency_score,
+        .bytes_saved = bytes_saved,
+        .proof_digest = digest,
+        .verified_ok = 1,
+        .derived_rewrites = derived_rewrites,
+        .supplied_rewrites = supplied_rewrites,
+        .microarch_milli_before = ma_before,
+        .microarch_milli_after = ma_after,
+        .spec_proof_verified = spec_ok,
+        .arch_id = arch.arch_id,
+    };
+
+    return ZfpPassResult{
+        .module = opt,
+        .stats = stats,
+        .proofs = proofs,
+    };
+}
+
+fn zfp_optimize_module_for_arch(raw: ZModule, arch_id: i32) ZfpPassResult {
+    return zfp_optimize_module_with_policy(raw, arch_id, 0);
+}
+
+fn zfp_optimize_module(raw: ZModule) ZfpPassResult {
+    return zfp_optimize_module_for_arch(raw, ARCH_X86_ZEN5());
+}

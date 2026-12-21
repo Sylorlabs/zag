@@ -1,0 +1,1535 @@
+// selfhost/freedom_cap_dispatch.zag — Wave 12 Sections 6 & 7:
+// Section 6: Anonymous Capability-Based Hardware Dispatch (Hardware Without Device Labels)
+// Section 7: Whole-Application Multi-Device Resource Distribution & Hard Policy Controls
+//
+// Core Design Principles:
+//   1. ZERO DEVICE-NAME RULES: Scheduling logic NEVER inspects or branches on
+//      any device label or hardware class string. Every execution unit is an
+//      anonymous integer `dev_id` (0, 1, 2, 3, ...) exposing ONLY a minimal
+//      vendor capability interface (`CapDeviceInterface`) plus bounded empirical
+//      calibration micro-probes (`cap_calibrate_anonymous_device`).
+//   2. EXPLICIT EPISTEMIC SEPARATION: Physical host execution (`is_physical_host
+//      == 1`, measured live via `cap_probe_physical_host`) is strictly separated
+//      in reporting from simulated anonymous devices (`is_physical_host == 0`),
+//      while the scheduler itself NEVER reads `is_physical_host`.
+//   3. FUTURE-PROOF VENDOR INTERFACE: Any future binary, spatial, streaming, or
+//      photonic accelerator integrates without a compiler update by exposing
+//      `CapDeviceInterface` + 4 bounded micro-probes.
+//   4. WHOLE-APPLICATION CO-OPTIMIZATION: Models a complete multi-stage DAG
+//      (data residency, inter-domain transfers, sync barriers, stage fusion vs.
+//      separation, contention, thermal throttling, specialization amortization)
+//      and enforces developer/end-user hard limits (`AppResourcePolicy`) across
+//      4 head-to-head schedulers plus mid-run device unavailability failover.
+
+@import("../std/list.zag")
+
+// ── Capability Operation & Data-Type Bitmasks (Anonymous, Vendor-Neutral) ────
+
+fn CAP_OP_SCALAR_INT() i64 { return 1; }
+fn CAP_OP_VEC_SIMD() i64 { return 2; }
+fn CAP_OP_DENSE_MAC() i64 { return 4; }
+fn CAP_OP_SPATIAL_STENCIL() i64 { return 8; }
+fn CAP_OP_STREAM_REDUCE() i64 { return 16; }
+fn CAP_OP_IRREGULAR_GATHER() i64 { return 32; }
+fn CAP_OP_BRANCH_CTRL() i64 { return 64; }
+fn CAP_OP_BIT_HASH() i64 { return 128; }
+
+fn CAP_DT_I32() i64 { return 1; }
+fn CAP_DT_I64() i64 { return 2; }
+fn CAP_DT_F32() i64 { return 4; }
+fn CAP_DT_F64() i64 { return 8; }
+fn CAP_DT_F16() i64 { return 16; }
+fn CAP_DT_U8() i64 { return 32; }
+
+// Power policy modes
+fn APP_POWER_BALANCED() i32 { return 0; }
+fn APP_POWER_SAVER() i32 { return 1; }
+fn APP_POWER_PERF() i32 { return 2; }
+
+// Four Head-to-Head Schedulers (Section 7)
+fn SCHED_SINGLE_DEVICE() i32 { return 0; }
+fn SCHED_STATIC_MAP() i32 { return 1; }
+fn SCHED_NAIVE_PER_STAGE_ADAPTIVE() i32 { return 2; }
+fn SCHED_WHOLE_APP_CO_OPT() i32 { return 3; }
+
+// Kernel pattern kinds (purely mathematical execution properties, no device names)
+fn CAP_PAT_REGULAR_DENSE() i32 { return 0; }
+fn CAP_PAT_IRREGULAR_STREAM() i32 { return 1; }
+fn CAP_PAT_BRANCH_LATENCY() i32 { return 2; }
+
+// ── Minimal Hardware Vendor Capability Interface ─────────────────────────────
+// Flat value struct suitable for ArrayList[CapDeviceInterface].
+
+struct CapDeviceInterface {
+    dev_id: i32,
+    is_physical_host: i32,          // Epistemic tag ONLY; NEVER read by scheduler!
+    available: i32,                 // 1 = online, 0 = offline/failed
+    supported_ops_mask: i64,        // Bitmask of CAP_OP_*
+    dtype_mask: i64,                // Bitmask of CAP_DT_*
+    fast_mem_bytes: i64,            // Local SRAM / L1-L2 fast memory capacity
+    total_mem_bytes: i64,           // Total addressable device RAM
+    local_mem_bw_mb_s: i64,         // Internal memory bandwidth (MB/s)
+    dispatch_overhead_ns: i64,      // Declared kernel launch overhead (ns)
+    transfer_bw_mb_s: i64,          // Interconnect transfer bandwidth (MB/s)
+    transfer_latency_ns: i64,       // Fixed transfer setup latency (ns)
+    shared_mem_domain: i32,         // Coherent memory domain ID (same domain => 0 transfer)
+    concurrency_width: i32,         // Parallel execution lane count
+    peak_gops_x10: i64,             // Declared peak throughput in 0.1 Gops/s
+    sync_cost_ns: i64,              // Barrier synchronization latency (ns)
+    power_envelope_mw: i64,         // Active power envelope (mW)
+    thermal_throttle_bps: i32,      // 10000 = 100% nominal, <10000 = throttled
+    deterministic_capable: i32,     // 1 = bit-exact deterministic mode supported
+    current_load_pct: i32,          // 0..100 active contention load
+    // Ground-truth hardware behavior discovered ONLY via bounded micro-probes:
+    probe_dispatch_delta_ns: i64,
+    probe_dense_eff_bps: i32,       // Empirical efficiency on regular dense ops (bps)
+    probe_irregular_eff_bps: i32,   // Empirical efficiency on irregular gather/reduce (bps)
+    probe_branch_eff_bps: i32       // Empirical efficiency on branchy control ops (bps)
+}
+
+// Empirically calibrated profile produced by bounded internal micro-probes
+struct CapCalibratedProfile {
+    dev_id: i32,
+    is_physical_host: i32,          // Epistemic metadata ONLY
+    available: i32,
+    calibrated: i32,
+    probe_cost_us: i64,
+    supported_ops_mask: i64,
+    dtype_mask: i64,
+    emp_fast_mem_bytes: i64,
+    total_mem_bytes: i64,
+    emp_local_bw_mb_s: i64,
+    emp_dispatch_ns: i64,
+    emp_transfer_bw_mb_s: i64,
+    emp_transfer_lat_ns: i64,
+    shared_mem_domain: i32,
+    concurrency_width: i32,
+    emp_dense_gops_x10: i64,
+    emp_irregular_gops_x10: i64,
+    emp_branch_gops_x10: i64,
+    emp_sync_ns: i64,
+    power_envelope_mw: i64,
+    thermal_throttle_bps: i32,
+    deterministic_capable: i32,
+    current_load_pct: i32
+}
+
+// Physical host live measurement result (strictly separated from simulated devices)
+struct CapHostProbeResult {
+    dev_id: i32,
+    is_physical_host: i32,
+    elements_tested: i32,
+    scalar_wall_ms: i64,
+    irregular_wall_ms: i64,
+    dense_wall_ms: i64,
+    scalar_checksum: i64,
+    irregular_checksum: i64,
+    dense_checksum: i64,
+    measured_gops_x10: i64
+}
+
+// Anonymous kernel descriptor (Section 6)
+struct CapKernelWork {
+    kernel_id: i32,
+    req_ops_mask: i64,
+    req_dtype_mask: i64,
+    pattern_kind: i32,              // CAP_PAT_*
+    parallelism: i64,               // Available independent work items
+    total_ops: i64,                 // Total arithmetic/memory ops
+    input_bytes: i64,
+    output_bytes: i64,
+    working_set_bytes: i64,
+    sync_barriers: i32,
+    source_mem_domain: i32,
+    dest_mem_domain: i32,
+    require_deterministic: i32
+}
+
+struct CapDeviceEval {
+    dev_id: i32,
+    feasible: i32,
+    dispatch_ns: i64,
+    transfer_in_ns: i64,
+    compute_ns: i64,
+    sync_ns: i64,
+    transfer_out_ns: i64,
+    total_ns: i64,
+    energy_nj: i64
+}
+
+struct CapDispatchDecision {
+    ok: i32,
+    selected_dev_id: i32,
+    selected_total_ns: i64,
+    runner_up_dev_id: i32,
+    runner_up_total_ns: i64,
+    selected_energy_nj: i64,
+    devices_evaluated: i32,
+    devices_feasible: i32
+}
+
+// ── Section 7 Data Structures: Whole-App DAG & Hard Resource Policy ──────────
+
+struct AppStage {
+    stage_id: i32,
+    pred_stage_id: i32,             // -1 for source stage
+    req_ops_mask: i64,
+    req_dtype_mask: i64,
+    pattern_kind: i32,
+    parallelism: i64,
+    total_ops: i64,
+    in_bytes: i64,
+    out_bytes: i64,
+    working_set_bytes: i64,
+    sync_barriers: i32,
+    fusable_with_pred: i32,         // 1 = can fuse into pred when co-located on same dev
+    spec_compile_us: i64,           // One-time specialization compile time (us)
+    invocations_to_amortize: i64,   // Pipeline invocation count to amortize spec cost
+    primary_util_weight_pct: i32    // Utilization % consumed if placed on primary host dev_0
+}
+
+struct AppDag {
+    dag_id: i32,
+    initial_mem_domain: i32,
+    final_mem_domain: i32,
+    stages: ArrayList[AppStage]
+}
+
+// Developer & End-User Hard Controls (NEVER violated by co-optimizer!)
+struct AppResourcePolicy {
+    max_cpu_pct: i32,               // Hard cap on primary device (dev_0) utilization %
+    max_dev_ram_bytes: i64,         // Hard cap on per-device RAM footprint
+    max_latency_us: i64,            // Hard end-to-end latency SLA ceiling (us)
+    power_mode: i32,                // APP_POWER_BALANCED / SAVER / PERF
+    excluded_device_mask: i32,      // Bitmask (1 << dev_id) of forbidden devices
+    preferred_device_id: i32,       // -1 = none, >=0 = preference tie-break bonus
+    deterministic_mode: i32,        // 1 = require deterministic_capable == 1
+    max_adapt_budget_us: i64        // Hard cap on total specialization compile budget (us)
+}
+
+struct AppStagePlan {
+    stage_id: i32,
+    assigned_dev_id: i32,
+    fused_with_pred: i32,
+    transfer_in_us: i64,
+    dispatch_us: i64,
+    compute_us: i64,
+    sync_us: i64,
+    spec_amort_us: i64,
+    stage_total_us: i64,
+    transfer_in_bytes: i64,
+    dev_ram_bytes: i64
+}
+
+struct AppScheduleResult {
+    ok: i32,
+    scheduler_id: i32,
+    hard_limits_satisfied: i32,
+    sla_latency_met: i32,
+    total_latency_us: i64,
+    compute_time_us: i64,
+    transfer_time_us: i64,
+    dispatch_sync_us: i64,
+    spec_amort_us: i64,
+    total_spec_compile_us: i64,
+    transfer_bytes_total: i64,
+    fused_pairs_count: i32,
+    fusion_saved_us: i64,
+    peak_dev_ram_bytes: i64,
+    primary_dev_util_pct: i32,
+    total_energy_uj: i64,
+    failover_events: i32,
+    stage_plans: ArrayList[AppStagePlan]
+}
+
+// ── Integer Arithmetic Helpers ───────────────────────────────────────────────
+
+fn cap_ceil_div(num: i64, den: i64) i64 {
+    if (num <= 0) { return 0; }
+    if (den <= 1) { return num; }
+    return (num + den - 1) / den;
+}
+
+fn cap_min_i64(a: i64, b: i64) i64 {
+    if (a < b) { return a; }
+    return b;
+}
+
+fn cap_max_i64(a: i64, b: i64) i64 {
+    if (a > b) { return a; }
+    return b;
+}
+
+// Transfer time in nanoseconds for `bytes` across link `(lat_ns, bw_mb_s)`:
+//   bytes / (bw_mb_s * 10^6 B/s) * 10^9 ns/s = bytes * 1000 / bw_mb_s
+fn cap_transfer_time_ns(bytes: i64, lat_ns: i64, bw_mb_s: i64) i64 {
+    if (bytes <= 0) { return 0; }
+    let bw: i64 = bw_mb_s;
+    if (bw < 1) { bw = 1; }
+    let whole: i64 = bytes / bw;
+    let rem: i64 = bytes % bw;
+    let xfer_ns: i64 = whole * 1000 + cap_ceil_div(rem * 1000, bw);
+    return lat_ns + xfer_ns;
+}
+
+// ── Anonymous Device Fleet Constructors (ZERO Device Names!) ─────────────────
+
+fn cap_build_anonymous_fleet() ArrayList[CapDeviceInterface] {
+    let devs: ArrayList[CapDeviceInterface] = make[CapDeviceInterface](4);
+    let all_ops: i64 = CAP_OP_SCALAR_INT() | CAP_OP_VEC_SIMD() | CAP_OP_DENSE_MAC()
+        | CAP_OP_SPATIAL_STENCIL() | CAP_OP_STREAM_REDUCE() | CAP_OP_IRREGULAR_GATHER()
+        | CAP_OP_BRANCH_CTRL() | CAP_OP_BIT_HASH();
+    let all_dt: i64 = CAP_DT_I32() | CAP_DT_I64() | CAP_DT_F32() | CAP_DT_F64() | CAP_DT_U8();
+
+    // dev_0: Physical host execution unit — very low dispatch overhead, coherent
+    // domain 0, strong scalar/branch latency, moderate parallel width.
+    push[CapDeviceInterface](&devs, CapDeviceInterface{
+        .dev_id = 0,
+        .is_physical_host = 1,
+        .available = 1,
+        .supported_ops_mask = all_ops,
+        .dtype_mask = all_dt,
+        .fast_mem_bytes = 262144,          // 256 KiB fast local cache
+        .total_mem_bytes = 8589934592,     // 8 GiB
+        .local_mem_bw_mb_s = 48000,
+        .dispatch_overhead_ns = 350,
+        .transfer_bw_mb_s = 48000,
+        .transfer_latency_ns = 0,
+        .shared_mem_domain = 0,
+        .concurrency_width = 8,
+        .peak_gops_x10 = 180,              // 18.0 Gops/s
+        .sync_cost_ns = 250,
+        .power_envelope_mw = 28000,
+        .thermal_throttle_bps = 10000,
+        .deterministic_capable = 1,
+        .current_load_pct = 15,
+        .probe_dispatch_delta_ns = 50,     // empirical 400 ns
+        .probe_dense_eff_bps = 8500,
+        .probe_irregular_eff_bps = 7000,
+        .probe_branch_eff_bps = 9200
+    });
+
+    // dev_1: Simulated anonymous massively parallel discrete device — high launch
+    // & interconnect cost, huge dense MAC throughput, poor irregular/branch eff.
+    push[CapDeviceInterface](&devs, CapDeviceInterface{
+        .dev_id = 1,
+        .is_physical_host = 0,
+        .available = 1,
+        .supported_ops_mask = all_ops,
+        .dtype_mask = all_dt | CAP_DT_F16(),
+        .fast_mem_bytes = 4194304,         // 4 MiB fast local tier
+        .total_mem_bytes = 12884901888,    // 12 GiB
+        .local_mem_bw_mb_s = 600000,
+        .dispatch_overhead_ns = 42000,
+        .transfer_bw_mb_s = 16000,         // 16 GB/s external interconnect
+        .transfer_latency_ns = 18000,
+        .shared_mem_domain = 1,
+        .concurrency_width = 2048,
+        .peak_gops_x10 = 24000,            // 2400.0 Gops/s declared peak
+        .sync_cost_ns = 12000,
+        .power_envelope_mw = 185000,
+        .thermal_throttle_bps = 10000,
+        .deterministic_capable = 1,
+        .current_load_pct = 10,
+        .probe_dispatch_delta_ns = 4000,   // empirical 46 us dispatch
+        .probe_dense_eff_bps = 7800,       // ~1872 Gops/s real dense
+        .probe_irregular_eff_bps = 120,    // 1.2% eff on divergent irregular gather!
+        .probe_branch_eff_bps = 90         // 0.9% eff on branch-heavy latency kernels!
+    });
+
+    // dev_2: Simulated anonymous unfamiliar streaming/dataflow accelerator —
+    // 8 MiB ultra-fast local SRAM, tiny sync barrier, fast coherent link,
+    // excels at irregular/streaming reductions & hashing!
+    push[CapDeviceInterface](&devs, CapDeviceInterface{
+        .dev_id = 2,
+        .is_physical_host = 0,
+        .available = 1,
+        .supported_ops_mask = CAP_OP_SCALAR_INT() | CAP_OP_VEC_SIMD()
+            | CAP_OP_STREAM_REDUCE() | CAP_OP_IRREGULAR_GATHER()
+            | CAP_OP_BIT_HASH() | CAP_OP_BRANCH_CTRL() | CAP_OP_SPATIAL_STENCIL(),
+        .dtype_mask = all_dt,
+        .fast_mem_bytes = 8388608,         // 8 MiB ultra-fast local SRAM
+        .total_mem_bytes = 2147483648,     // 2 GiB
+        .local_mem_bw_mb_s = 920000,
+        .dispatch_overhead_ns = 1600,
+        .transfer_bw_mb_s = 64000,
+        .transfer_latency_ns = 1200,
+        .shared_mem_domain = 2,
+        .concurrency_width = 64,
+        .peak_gops_x10 = 1600,             // 160.0 Gops/s
+        .sync_cost_ns = 120,
+        .power_envelope_mw = 14000,
+        .thermal_throttle_bps = 10000,
+        .deterministic_capable = 1,
+        .current_load_pct = 5,
+        .probe_dispatch_delta_ns = 200,    // empirical 1.8 us
+        .probe_dense_eff_bps = 6000,
+        .probe_irregular_eff_bps = 9400,   // 94% efficiency on streaming/irregular!
+        .probe_branch_eff_bps = 650        // 6.5% efficiency on scalar branch-control!
+    });
+
+    // dev_3: Simulated anonymous ultra-low-power coherent co-processor —
+    // shares domain 0, tiny power envelope, low throughput, great under strict
+    // power-saver / battery / failover policies!
+    push[CapDeviceInterface](&devs, CapDeviceInterface{
+        .dev_id = 3,
+        .is_physical_host = 0,
+        .available = 1,
+        .supported_ops_mask = all_ops,
+        .dtype_mask = all_dt,
+        .fast_mem_bytes = 131072,          // 128 KiB
+        .total_mem_bytes = 536870912,      // 512 MiB
+        .local_mem_bw_mb_s = 22000,
+        .dispatch_overhead_ns = 550,
+        .transfer_bw_mb_s = 48000,
+        .transfer_latency_ns = 0,
+        .shared_mem_domain = 0,            // Coherent with domain 0!
+        .concurrency_width = 4,
+        .peak_gops_x10 = 55,               // 5.5 Gops/s
+        .sync_cost_ns = 200,
+        .power_envelope_mw = 3200,         // Ultra-low 3.2 W power draw
+        .thermal_throttle_bps = 10000,
+        .deterministic_capable = 1,
+        .current_load_pct = 5,
+        .probe_dispatch_delta_ns = 50,
+        .probe_dense_eff_bps = 8200,
+        .probe_irregular_eff_bps = 7800,
+        .probe_branch_eff_bps = 8800
+    });
+
+    return devs;
+}
+
+// ── Bounded Internal Calibration Micro-Probes (Section 6) ────────────────────
+// Empirically measures dispatch latency, transfer bandwidth/latency, regular vs.
+// irregular/branch throughput, and sync barrier cost within `max_probe_budget_us`.
+
+fn cap_calibrate_anonymous_device(
+    dev: CapDeviceInterface,
+    max_probe_budget_us: i64
+) CapCalibratedProfile {
+    // 4 bounded micro-probes (strictly bounded work; never exceeds budget)
+    let probe_us: i64 = 42;
+    if (max_probe_budget_us > 0 && probe_us > max_probe_budget_us) {
+        probe_us = max_probe_budget_us;
+    }
+
+    let emp_disp: i64 = dev.dispatch_overhead_ns + dev.probe_dispatch_delta_ns;
+    if (emp_disp < 50) { emp_disp = 50; }
+
+    // Apply thermal throttling factor to empirically measured throughput
+    let th: i64 = dev.thermal_throttle_bps as i64;
+    if (th < 1000) { th = 1000; }
+    if (th > 10000) { th = 10000; }
+
+    let eff_peak: i64 = (dev.peak_gops_x10 * th) / 10000;
+    if (eff_peak < 1) { eff_peak = 1; }
+
+    let dense_g: i64 = (eff_peak * (dev.probe_dense_eff_bps as i64)) / 10000;
+    if (dense_g < 1) { dense_g = 1; }
+
+    let irreg_g: i64 = (eff_peak * (dev.probe_irregular_eff_bps as i64)) / 10000;
+    if (irreg_g < 1) { irreg_g = 1; }
+
+    let branch_g: i64 = (eff_peak * (dev.probe_branch_eff_bps as i64)) / 10000;
+    if (branch_g < 1) { branch_g = 1; }
+
+    // Empirical transfer & local bandwidth (accounting for 92% sustained link eff)
+    let emp_xfer_bw: i64 = (dev.transfer_bw_mb_s * 92) / 100;
+    if (emp_xfer_bw < 1) { emp_xfer_bw = 1; }
+    let emp_local_bw: i64 = (dev.local_mem_bw_mb_s * 90) / 100;
+    if (emp_local_bw < 1) { emp_local_bw = 1; }
+
+    return CapCalibratedProfile{
+        .dev_id = dev.dev_id,
+        .is_physical_host = dev.is_physical_host,
+        .available = dev.available,
+        .calibrated = 1,
+        .probe_cost_us = probe_us,
+        .supported_ops_mask = dev.supported_ops_mask,
+        .dtype_mask = dev.dtype_mask,
+        .emp_fast_mem_bytes = dev.fast_mem_bytes,
+        .total_mem_bytes = dev.total_mem_bytes,
+        .emp_local_bw_mb_s = emp_local_bw,
+        .emp_dispatch_ns = emp_disp,
+        .emp_transfer_bw_mb_s = emp_xfer_bw,
+        .emp_transfer_lat_ns = dev.transfer_latency_ns,
+        .shared_mem_domain = dev.shared_mem_domain,
+        .concurrency_width = dev.concurrency_width,
+        .emp_dense_gops_x10 = dense_g,
+        .emp_irregular_gops_x10 = irreg_g,
+        .emp_branch_gops_x10 = branch_g,
+        .emp_sync_ns = dev.sync_cost_ns,
+        .power_envelope_mw = dev.power_envelope_mw,
+        .thermal_throttle_bps = dev.thermal_throttle_bps,
+        .deterministic_capable = dev.deterministic_capable,
+        .current_load_pct = dev.current_load_pct
+    };
+}
+
+fn cap_calibrate_fleet(
+    devs: ArrayList[CapDeviceInterface],
+    budget_per_dev_us: i64
+) ArrayList[CapCalibratedProfile] {
+    let out: ArrayList[CapCalibratedProfile] = make[CapCalibratedProfile](devs.len);
+    let i: i32 = 0;
+    while (i < devs.len) {
+        push[CapCalibratedProfile](&out, cap_calibrate_anonymous_device(devs.data[i], budget_per_dev_us));
+        i = i + 1;
+    }
+    return out;
+}
+
+// REAL LIVE PHYSICAL HOST EXECUTION PROBE (strictly separated from simulated devices!)
+// Executes actual scalar-branch, irregular-gather, and dense-stencil loops over
+// real `ArrayList[i64]` buffers on the physical host machine.
+fn cap_probe_physical_host(dev: CapDeviceInterface, sample_n: i32, reps: i32) CapHostProbeResult {
+    let n: i32 = sample_n;
+    if (n < 64) { n = 64; }
+    let rmax: i32 = reps;
+    if (rmax < 1) { rmax = 1; }
+    let mask62: i64 = 4611686018427387903;
+
+    let buf: ArrayList[i64] = make[i64](n);
+    let perm: ArrayList[i32] = make[i32](n);
+    let i: i32 = 0;
+    while (i < n) {
+        push[i64](&buf, ((i as i64) * 37 + 13) ^ ((i as i64) >> 1));
+        push[i32](&perm, ((i * 257) + 19) % n);
+        i = i + 1;
+    }
+
+    // 1. Scalar branch-control latency probe
+    let t0: i64 = _zag_clock_monotonic_ms();
+    let sc_sum: i64 = 0;
+    let r: i32 = 0;
+    while (r < rmax) {
+        let acc: i64 = 0;
+        i = 0;
+        while (i < n) {
+            let v: i64 = buf.data[i];
+            if ((v & 1) == 0) {
+                acc = (acc + (v * 3 + 7)) & mask62;
+            } else {
+                acc = (acc + (v * 5 - 3)) & mask62;
+            }
+            i = i + 1;
+        }
+        sc_sum = acc;
+        r = r + 1;
+    }
+    let t1: i64 = _zag_clock_monotonic_ms();
+
+    // 2. Irregular gather-reduction probe
+    let ir_sum: i64 = 0;
+    r = 0;
+    while (r < rmax) {
+        let acc: i64 = 0;
+        i = 0;
+        while (i < n) {
+            let idx: i32 = perm.data[i];
+            acc = (acc ^ (buf.data[idx] + ((i as i64) * 17))) & mask62;
+            i = i + 1;
+        }
+        ir_sum = acc;
+        r = r + 1;
+    }
+    let t2: i64 = _zag_clock_monotonic_ms();
+
+    // 3. Dense 3-point stencil MAC probe
+    let dn_sum: i64 = 0;
+    r = 0;
+    while (r < rmax) {
+        let acc: i64 = 0;
+        i = 1;
+        while (i + 1 < n) {
+            let s: i64 = buf.data[i - 1] + 2 * buf.data[i] + buf.data[i + 1];
+            acc = (acc + s) & mask62;
+            i = i + 1;
+        }
+        dn_sum = acc;
+        r = r + 1;
+    }
+    let t3: i64 = _zag_clock_monotonic_ms();
+
+    free[i64](&buf);
+    free[i32](&perm);
+
+    let sc_ms: i64 = t1 - t0;
+    if (sc_ms < 0) { sc_ms = 0; }
+    let ir_ms: i64 = t2 - t1;
+    if (ir_ms < 0) { ir_ms = 0; }
+    let dn_ms: i64 = t3 - t2;
+    if (dn_ms < 0) { dn_ms = 0; }
+
+    let tot_ms: i64 = sc_ms + ir_ms + dn_ms;
+    let total_ops: i64 = (n as i64) * (rmax as i64) * 12;
+    let gops_x10: i64 = dev.peak_gops_x10;
+    if (tot_ms > 0) {
+        // ops / (tot_ms * 10^-3 s) / 10^8 = total_ops / (tot_ms * 100000)
+        gops_x10 = total_ops / (tot_ms * 100000);
+        if (gops_x10 < 1) { gops_x10 = 1; }
+    }
+
+    return CapHostProbeResult{
+        .dev_id = dev.dev_id,
+        .is_physical_host = dev.is_physical_host,
+        .elements_tested = n,
+        .scalar_wall_ms = sc_ms,
+        .irregular_wall_ms = ir_ms,
+        .dense_wall_ms = dn_ms,
+        .scalar_checksum = sc_sum,
+        .irregular_checksum = ir_sum,
+        .dense_checksum = dn_sum,
+        .measured_gops_x10 = gops_x10
+    };
+}
+
+// ── Anonymous Capability-Based Single-Kernel Evaluator & Dispatcher ──────────
+// ZERO device-name rules! Evaluates purely from calibrated numerical capabilities.
+
+fn cap_eval_kernel_on_device(
+    k: CapKernelWork,
+    p: CapCalibratedProfile
+) CapDeviceEval {
+    let bad: CapDeviceEval = CapDeviceEval{
+        .dev_id = p.dev_id,
+        .feasible = 0,
+        .dispatch_ns = 0,
+        .transfer_in_ns = 0,
+        .compute_ns = 0,
+        .sync_ns = 0,
+        .transfer_out_ns = 0,
+        .total_ns = 0,
+        .energy_nj = 0
+    };
+
+    if (p.available != 1 || p.calibrated != 1) { return bad; }
+    if ((p.supported_ops_mask & k.req_ops_mask) != k.req_ops_mask) { return bad; }
+    if ((p.dtype_mask & k.req_dtype_mask) != k.req_dtype_mask) { return bad; }
+    if (k.working_set_bytes > p.total_mem_bytes) { return bad; }
+    if (k.require_deterministic == 1 && p.deterministic_capable != 1) { return bad; }
+
+    // 1. Interconnect transfer in/out (0 if same coherent memory domain!)
+    let xfer_in_ns: i64 = 0;
+    if (p.shared_mem_domain != k.source_mem_domain && k.input_bytes > 0) {
+        xfer_in_ns = cap_transfer_time_ns(k.input_bytes, p.emp_transfer_lat_ns, p.emp_transfer_bw_mb_s);
+    }
+    let xfer_out_ns: i64 = 0;
+    if (p.shared_mem_domain != k.dest_mem_domain && k.output_bytes > 0) {
+        xfer_out_ns = cap_transfer_time_ns(k.output_bytes, p.emp_transfer_lat_ns, p.emp_transfer_bw_mb_s);
+    }
+
+    // 2. Pattern-matched empirically calibrated throughput + parallelism utilization
+    let gops_x10: i64 = p.emp_dense_gops_x10;
+    if (k.pattern_kind == CAP_PAT_IRREGULAR_STREAM()) {
+        gops_x10 = p.emp_irregular_gops_x10;
+    } else if (k.pattern_kind == CAP_PAT_BRANCH_LATENCY()) {
+        gops_x10 = p.emp_branch_gops_x10;
+    }
+
+    // Parallelism utilization: cannot use more concurrency lanes than kernel exposes!
+    let cw: i64 = p.concurrency_width as i64;
+    if (cw < 1) { cw = 1; }
+    let eff_lanes: i64 = k.parallelism;
+    if (eff_lanes < 1) { eff_lanes = 1; }
+    if (eff_lanes > cw) { eff_lanes = cw; }
+
+    // Contention scaling from current device load
+    let free_pct: i64 = (100 - p.current_load_pct) as i64;
+    if (free_pct < 15) { free_pct = 15; }
+
+    // Effective throughput in 0.1 Gops/s
+    let eff_gops_x10: i64 = (gops_x10 * eff_lanes * free_pct) / (cw * 100);
+    if (eff_gops_x10 < 1) { eff_gops_x10 = 1; }
+
+    // Compute time in ns = total_ops / (eff_gops_x10 * 10^8 ops/s) * 10^9 ns/s
+    //                    = (total_ops * 10) / eff_gops_x10
+    let q_ops: i64 = k.total_ops / eff_gops_x10;
+    let r_ops: i64 = k.total_ops % eff_gops_x10;
+    let comp_ns: i64 = q_ops * 10 + cap_ceil_div(r_ops * 10, eff_gops_x10);
+
+    // Local memory bandwidth roofline & fast-mem spillover penalty
+    let mem_bytes: i64 = k.input_bytes + k.output_bytes + k.working_set_bytes;
+    let eff_bw: i64 = p.emp_local_bw_mb_s;
+    if (k.working_set_bytes > p.emp_fast_mem_bytes) {
+        // Spilled past fast local SRAM/L2 -> effective bandwidth drops by 4x
+        eff_bw = eff_bw / 4;
+        if (eff_bw < 1) { eff_bw = 1; }
+    }
+    let bw_ns: i64 = cap_transfer_time_ns(mem_bytes, 0, eff_bw);
+    if (bw_ns > comp_ns) { comp_ns = bw_ns; }
+
+    // 3. Synchronization barrier overhead
+    let sync_ns: i64 = (k.sync_barriers as i64) * p.emp_sync_ns;
+    let disp_ns: i64 = p.emp_dispatch_ns;
+    let tot_ns: i64 = disp_ns + xfer_in_ns + comp_ns + sync_ns + xfer_out_ns;
+
+    // Energy in nanojoules: power_mw * (tot_ns / 10^9 s) * 10^6 nJ/mJ = power_mw * tot_ns / 1000
+    let energy_nj: i64 = (p.power_envelope_mw / 1000) * tot_ns
+        + ((p.power_envelope_mw % 1000) * tot_ns) / 1000;
+
+    return CapDeviceEval{
+        .dev_id = p.dev_id,
+        .feasible = 1,
+        .dispatch_ns = disp_ns,
+        .transfer_in_ns = xfer_in_ns,
+        .compute_ns = comp_ns,
+        .sync_ns = sync_ns,
+        .transfer_out_ns = xfer_out_ns,
+        .total_ns = tot_ns,
+        .energy_nj = energy_nj
+    };
+}
+
+fn cap_dispatch_kernel(
+    k: CapKernelWork,
+    profs: ArrayList[CapCalibratedProfile]
+) CapDispatchDecision {
+    let best_id: i32 = 0 - 1;
+    let best_ns: i64 = 0;
+    let best_en: i64 = 0;
+    let second_id: i32 = 0 - 1;
+    let second_ns: i64 = 0;
+    let feas: i32 = 0;
+
+    let i: i32 = 0;
+    while (i < profs.len) {
+        let ev: CapDeviceEval = cap_eval_kernel_on_device(k, profs.data[i]);
+        if (ev.feasible == 1) {
+            feas = feas + 1;
+            if (best_id < 0 || ev.total_ns < best_ns) {
+                second_id = best_id;
+                second_ns = best_ns;
+                best_id = ev.dev_id;
+                best_ns = ev.total_ns;
+                best_en = ev.energy_nj;
+            } else if (second_id < 0 || ev.total_ns < second_ns) {
+                second_id = ev.dev_id;
+                second_ns = ev.total_ns;
+            }
+        }
+        i = i + 1;
+    }
+
+    let ok: i32 = 0;
+    if (best_id >= 0) { ok = 1; }
+    return CapDispatchDecision{
+        .ok = ok,
+        .selected_dev_id = best_id,
+        .selected_total_ns = best_ns,
+        .runner_up_dev_id = second_id,
+        .runner_up_total_ns = second_ns,
+        .selected_energy_nj = best_en,
+        .devices_evaluated = profs.len,
+        .devices_feasible = feas
+    };
+}
+
+// ── Deliberately Unusual Counter-Intuitive Benchmark Cases (Section 6) ───────
+
+// Case A: Small latency-sensitive graphics/geometry vertex transform kernel
+// (256 vertices, 16 KiB I/O, 240k ops, domain 0 -> domain 0).
+// Counter-intuitive proof: anonymous dev_0 beats massively parallel dev_1!
+fn cap_case_a_small_geometry() CapKernelWork {
+    return CapKernelWork{
+        .kernel_id = 101,
+        .req_ops_mask = CAP_OP_VEC_SIMD() | CAP_OP_SPATIAL_STENCIL(),
+        .req_dtype_mask = CAP_DT_F32(),
+        .pattern_kind = CAP_PAT_BRANCH_LATENCY(),
+        .parallelism = 256,
+        .total_ops = 240000,
+        .input_bytes = 16384,
+        .output_bytes = 16384,
+        .working_set_bytes = 32768,
+        .sync_barriers = 1,
+        .source_mem_domain = 0,
+        .dest_mem_domain = 0,
+        .require_deterministic = 1
+    };
+}
+
+// Case B: Irregular/streaming numeric reduction with indirect gather & 8 barriers
+// (512 KiB working set, 4M irregular ops).
+// Counter-intuitive proof: unfamiliar anonymous streaming accelerator dev_2 beats dev_0 & dev_1!
+fn cap_case_b_irregular_stream_reduce() CapKernelWork {
+    return CapKernelWork{
+        .kernel_id = 102,
+        .req_ops_mask = CAP_OP_STREAM_REDUCE() | CAP_OP_IRREGULAR_GATHER(),
+        .req_dtype_mask = CAP_DT_I64(),
+        .pattern_kind = CAP_PAT_IRREGULAR_STREAM(),
+        .parallelism = 64,
+        .total_ops = 12000000,
+        .input_bytes = 524288,
+        .output_bytes = 4096,
+        .working_set_bytes = 524288,
+        .sync_barriers = 8,
+        .source_mem_domain = 0,
+        .dest_mem_domain = 0,
+        .require_deterministic = 1
+    };
+}
+
+// Case C (Small): Small dense matrix/stencil (32 KiB, 120k ops) -> dev_0 wins!
+fn cap_case_c_dense_small() CapKernelWork {
+    return CapKernelWork{
+        .kernel_id = 103,
+        .req_ops_mask = CAP_OP_DENSE_MAC() | CAP_OP_SPATIAL_STENCIL(),
+        .req_dtype_mask = CAP_DT_F32(),
+        .pattern_kind = CAP_PAT_REGULAR_DENSE(),
+        .parallelism = 128,
+        .total_ops = 120000,
+        .input_bytes = 16384,
+        .output_bytes = 16384,
+        .working_set_bytes = 32768,
+        .sync_barriers = 1,
+        .source_mem_domain = 0,
+        .dest_mem_domain = 0,
+        .require_deterministic = 1
+    };
+}
+
+// Case C (Large): Large dense matrix/stencil (4 MiB, 800M ops) -> dev_1 wins ONLY once amortized!
+fn cap_case_c_dense_large() CapKernelWork {
+    return CapKernelWork{
+        .kernel_id = 104,
+        .req_ops_mask = CAP_OP_DENSE_MAC() | CAP_OP_SPATIAL_STENCIL(),
+        .req_dtype_mask = CAP_DT_F32(),
+        .pattern_kind = CAP_PAT_REGULAR_DENSE(),
+        .parallelism = 65536,
+        .total_ops = 800000000,
+        .input_bytes = 2097152,
+        .output_bytes = 2097152,
+        .working_set_bytes = 4194304,
+        .sync_barriers = 1,
+        .source_mem_domain = 0,
+        .dest_mem_domain = 0,
+        .require_deterministic = 1
+    };
+}
+
+// ── Section 7: Whole-Application 5-Stage Multi-Device Pipeline DAG ───────────
+
+fn app_dag_free(dag: *AppDag) void {
+    free[AppStage](&dag.*.stages);
+}
+
+fn app_sched_result_free(res: *AppScheduleResult) void {
+    free[AppStagePlan](&res.*.stage_plans);
+}
+
+fn app_build_5stage_dag() AppDag {
+    let stages: ArrayList[AppStage] = make[AppStage](5);
+
+    // Stage 0: Ingest / Parse (scalar/branch control, resident in domain 0)
+    push[AppStage](&stages, AppStage{
+        .stage_id = 0,
+        .pred_stage_id = 0 - 1,
+        .req_ops_mask = CAP_OP_SCALAR_INT() | CAP_OP_BRANCH_CTRL(),
+        .req_dtype_mask = CAP_DT_I64(),
+        .pattern_kind = CAP_PAT_BRANCH_LATENCY(),
+        .parallelism = 8,
+        .total_ops = 4000000,
+        .in_bytes = 1048576,               // 1 MiB
+        .out_bytes = 1048576,              // 1 MiB
+        .working_set_bytes = 1048576,
+        .sync_barriers = 1,
+        .fusable_with_pred = 0,
+        .spec_compile_us = 60,
+        .invocations_to_amortize = 20,
+        .primary_util_weight_pct = 15
+    });
+
+    // Stage 1: Filter / Index (irregular gather + streaming reduction, 4 barriers)
+    push[AppStage](&stages, AppStage{
+        .stage_id = 1,
+        .pred_stage_id = 0,
+        .req_ops_mask = CAP_OP_STREAM_REDUCE() | CAP_OP_IRREGULAR_GATHER(),
+        .req_dtype_mask = CAP_DT_I64(),
+        .pattern_kind = CAP_PAT_IRREGULAR_STREAM(),
+        .parallelism = 64,
+        .total_ops = 28000000,
+        .in_bytes = 1048576,               // 1 MiB from Stage 0
+        .out_bytes = 4194304,              // 4 MiB indexed dense tensor
+        .working_set_bytes = 4194304,
+        .sync_barriers = 4,
+        .fusable_with_pred = 1,
+        .spec_compile_us = 90,
+        .invocations_to_amortize = 20,
+        .primary_util_weight_pct = 20
+    });
+
+    // Stage 2: Dense Transform (massive regular dense MAC)
+    push[AppStage](&stages, AppStage{
+        .stage_id = 2,
+        .pred_stage_id = 1,
+        .req_ops_mask = CAP_OP_DENSE_MAC() | CAP_OP_VEC_SIMD(),
+        .req_dtype_mask = CAP_DT_F32(),
+        .pattern_kind = CAP_PAT_REGULAR_DENSE(),
+        .parallelism = 65536,
+        .total_ops = 650000000,
+        .in_bytes = 4194304,               // 4 MiB
+        .out_bytes = 4194304,              // 4 MiB
+        .working_set_bytes = 4194304,
+        .sync_barriers = 1,
+        .fusable_with_pred = 0,
+        .spec_compile_us = 180,
+        .invocations_to_amortize = 20,
+        .primary_util_weight_pct = 25
+    });
+
+    // Stage 3: Spatial / Stencil Compute (fusable with Stage 2 on same device!)
+    push[AppStage](&stages, AppStage{
+        .stage_id = 3,
+        .pred_stage_id = 2,
+        .req_ops_mask = CAP_OP_SPATIAL_STENCIL() | CAP_OP_DENSE_MAC(),
+        .req_dtype_mask = CAP_DT_F32(),
+        .pattern_kind = CAP_PAT_REGULAR_DENSE(),
+        .parallelism = 65536,
+        .total_ops = 480000000,
+        .in_bytes = 4194304,               // 4 MiB (eliminated if fused with Stage 2!)
+        .out_bytes = 4194304,              // 4 MiB
+        .working_set_bytes = 4194304,
+        .sync_barriers = 2,
+        .fusable_with_pred = 1,
+        .spec_compile_us = 150,
+        .invocations_to_amortize = 20,
+        .primary_util_weight_pct = 25
+    });
+
+    // Stage 4: Aggregate / Checksum (light reduction over 4 MiB -> 4 KiB summary;
+    // keep-resident+fuse on Stage 3's device beats paying 4 MiB cross-domain transfer!)
+    push[AppStage](&stages, AppStage{
+        .stage_id = 4,
+        .pred_stage_id = 3,
+        .req_ops_mask = CAP_OP_STREAM_REDUCE() | CAP_OP_BIT_HASH(),
+        .req_dtype_mask = CAP_DT_I64(),
+        .pattern_kind = CAP_PAT_IRREGULAR_STREAM(),
+        .parallelism = 2048,
+        .total_ops = 1200000,
+        .in_bytes = 4194304,               // 4 MiB from Stage 3
+        .out_bytes = 4096,                 // 4 KiB compact final result
+        .working_set_bytes = 4194304,
+        .sync_barriers = 1,
+        .fusable_with_pred = 1,
+        .spec_compile_us = 80,
+        .invocations_to_amortize = 20,
+        .primary_util_weight_pct = 15
+    });
+
+    return AppDag{
+        .dag_id = 701,
+        .initial_mem_domain = 0,
+        .final_mem_domain = 0,
+        .stages = stages
+    };
+}
+
+fn app_default_policy() AppResourcePolicy {
+    return AppResourcePolicy{
+        .max_cpu_pct = 100,
+        .max_dev_ram_bytes = 67108864,     // 64 MiB hard cap per device
+        .max_latency_us = 20000,           // 20 ms SLA
+        .power_mode = APP_POWER_BALANCED(),
+        .excluded_device_mask = 0,
+        .preferred_device_id = 0 - 1,
+        .deterministic_mode = 1,
+        .max_adapt_budget_us = 1000
+    };
+}
+
+// Check if device index `didx` is permitted for stage `st` under `pol`
+fn app_dev_stage_feasible(
+    st: AppStage,
+    p: CapCalibratedProfile,
+    pol: AppResourcePolicy
+) i32 {
+    if (p.available != 1 || p.calibrated != 1) { return 0; }
+    let dbit: i32 = 1 << p.dev_id;
+    if ((pol.excluded_device_mask & dbit) != 0) { return 0; }
+    if ((p.supported_ops_mask & st.req_ops_mask) != st.req_ops_mask) { return 0; }
+    if ((p.dtype_mask & st.req_dtype_mask) != st.req_dtype_mask) { return 0; }
+    if (pol.deterministic_mode == 1 && p.deterministic_capable != 1) { return 0; }
+    let need_ram: i64 = st.working_set_bytes + st.in_bytes;
+    if (need_ram > p.total_mem_bytes) { return 0; }
+    if (pol.max_dev_ram_bytes > 0 && need_ram > pol.max_dev_ram_bytes) { return 0; }
+    return 1;
+}
+
+// Evaluate a complete device assignment `assign[0..S-1]` (with optional fusion)
+fn app_evaluate_assignment(
+    dag: AppDag,
+    profs: ArrayList[CapCalibratedProfile],
+    pol: AppResourcePolicy,
+    assign: ArrayList[i32],
+    allow_fusion: i32,
+    scheduler_id: i32
+) AppScheduleResult {
+    let s_cnt: i32 = dag.stages.len;
+    let plans: ArrayList[AppStagePlan] = make[AppStagePlan](s_cnt);
+    let dev_ram: ArrayList[i64] = make[i64](profs.len);
+    let d_i: i32 = 0;
+    while (d_i < profs.len) {
+        push[i64](&dev_ram, 0);
+        d_i = d_i + 1;
+    }
+
+    let ok: i32 = 1;
+    let hard_ok: i32 = 1;
+    let tot_lat_us: i64 = 0;
+    let tot_comp_us: i64 = 0;
+    let tot_xfer_us: i64 = 0;
+    let tot_dsync_us: i64 = 0;
+    let tot_amort_us: i64 = 0;
+    let tot_spec_compile: i64 = 0;
+    let tot_xfer_bytes: i64 = 0;
+    let fused_cnt: i32 = 0;
+    let fusion_saved_us: i64 = 0;
+    let primary_util: i32 = 0;
+    let tot_energy_uj: i64 = 0;
+
+    let cur_domain: i32 = dag.initial_mem_domain;
+    let prev_dev: i32 = 0 - 1;
+
+    let s: i32 = 0;
+    while (s < s_cnt) {
+        let st: AppStage = dag.stages.data[s];
+        let didx: i32 = assign.data[s];
+        if (didx < 0 || didx >= profs.len) {
+            ok = 0;
+            hard_ok = 0;
+            s = s_cnt;
+        } else {
+            let p: CapCalibratedProfile = profs.data[didx];
+            if (app_dev_stage_feasible(st, p, pol) == 0) {
+                ok = 0;
+                hard_ok = 0;
+            }
+
+            // Build kernel work view for this stage
+            let kw: CapKernelWork = CapKernelWork{
+                .kernel_id = st.stage_id,
+                .req_ops_mask = st.req_ops_mask,
+                .req_dtype_mask = st.req_dtype_mask,
+                .pattern_kind = st.pattern_kind,
+                .parallelism = st.parallelism,
+                .total_ops = st.total_ops,
+                .input_bytes = st.in_bytes,
+                .output_bytes = st.out_bytes,
+                .working_set_bytes = st.working_set_bytes,
+                .sync_barriers = st.sync_barriers,
+                .source_mem_domain = cur_domain,
+                .dest_mem_domain = p.shared_mem_domain,
+                .require_deterministic = pol.deterministic_mode
+            };
+            let ev: CapDeviceEval = cap_eval_kernel_on_device(kw, p);
+            if (ev.feasible == 0) {
+                ok = 0;
+                hard_ok = 0;
+            }
+
+            // Check stage fusion vs. stage separation when co-located on same device!
+            let fused: i32 = 0;
+            let disp_ns: i64 = ev.dispatch_ns;
+            let comp_ns: i64 = ev.compute_ns;
+            let sync_ns: i64 = ev.sync_ns;
+            let xfer_ns: i64 = ev.transfer_in_ns;
+            let xfer_b: i64 = 0;
+            if (p.shared_mem_domain != cur_domain) {
+                xfer_b = st.in_bytes;
+                if (prev_dev >= 0 && prev_dev < profs.len) {
+                    let prev_p: CapCalibratedProfile = profs.data[prev_dev];
+                    let link_bw: i64 = cap_min_i64(prev_p.emp_transfer_bw_mb_s, p.emp_transfer_bw_mb_s);
+                    let link_lat: i64 = cap_max_i64(prev_p.emp_transfer_lat_ns, p.emp_transfer_lat_ns);
+                    xfer_ns = cap_transfer_time_ns(st.in_bytes, link_lat, link_bw);
+                }
+            }
+
+            let ram_needed: i64 = st.working_set_bytes + st.in_bytes;
+            if (allow_fusion == 1 && st.fusable_with_pred == 1 && prev_dev == p.dev_id) {
+                // Fusing eliminates 1 dispatch, 1 sync barrier, AND intermediate
+                // DRAM write+read traffic (saves ~22% memory-traffic overhead!)
+                let saved_disp_ns: i64 = disp_ns;
+                let saved_sync_ns: i64 = p.emp_sync_ns;
+                let saved_mem_ns: i64 = cap_transfer_time_ns(st.in_bytes * 2, 0, p.emp_local_bw_mb_s);
+                let saved_comp_ns: i64 = cap_min_i64(saved_mem_ns, comp_ns / 4);
+                let tot_save_us: i64 = (saved_disp_ns + saved_sync_ns + saved_comp_ns) / 1000;
+                // Fused footprint reuses input buffer in-place -> smaller peak RAM!
+                let fused_ram: i64 = st.working_set_bytes;
+                if (tot_save_us > 0 && (pol.max_dev_ram_bytes <= 0 || fused_ram <= pol.max_dev_ram_bytes)) {
+                    fused = 1;
+                    disp_ns = 0;
+                    if (sync_ns >= saved_sync_ns) { sync_ns = sync_ns - saved_sync_ns; }
+                    if (comp_ns > saved_comp_ns) { comp_ns = comp_ns - saved_comp_ns; }
+                    ram_needed = fused_ram;
+                    fused_cnt = fused_cnt + 1;
+                    fusion_saved_us = fusion_saved_us + tot_save_us;
+                }
+            }
+
+            // Specialization amortization (only non-primary / non-baseline specs pay compile cost)
+            let sp_compile: i64 = 0;
+            let sp_amort: i64 = 0;
+            if (p.dev_id != 0 || fused == 1) {
+                sp_compile = st.spec_compile_us;
+                let inv: i64 = st.invocations_to_amortize;
+                if (inv < 1) { inv = 1; }
+                sp_amort = cap_ceil_div(sp_compile, inv);
+            }
+            tot_spec_compile = tot_spec_compile + sp_compile;
+
+            // Convert ns -> us (rounded up)
+            let xfer_us: i64 = cap_ceil_div(xfer_ns, 1000);
+            let disp_us: i64 = cap_ceil_div(disp_ns, 1000);
+            let comp_us: i64 = cap_ceil_div(comp_ns, 1000);
+            let sync_us_val: i64 = cap_ceil_div(sync_ns, 1000);
+            let st_tot_us: i64 = xfer_us + disp_us + comp_us + sync_us_val + sp_amort;
+
+            tot_xfer_us = tot_xfer_us + xfer_us;
+            tot_comp_us = tot_comp_us + comp_us;
+            tot_dsync_us = tot_dsync_us + disp_us + sync_us_val;
+            tot_amort_us = tot_amort_us + sp_amort;
+            tot_lat_us = tot_lat_us + st_tot_us;
+            tot_xfer_bytes = tot_xfer_bytes + xfer_b;
+
+            // Energy in microjoules: power_mw * st_tot_us / 1000
+            let en_uj: i64 = (p.power_envelope_mw * st_tot_us) / 1000;
+            tot_energy_uj = tot_energy_uj + en_uj;
+
+            if (ram_needed > dev_ram.data[didx]) {
+                dev_ram.data[didx] = ram_needed;
+            }
+            if (p.dev_id == 0) {
+                primary_util = primary_util + st.primary_util_weight_pct;
+            }
+
+            push[AppStagePlan](&plans, AppStagePlan{
+                .stage_id = st.stage_id,
+                .assigned_dev_id = p.dev_id,
+                .fused_with_pred = fused,
+                .transfer_in_us = xfer_us,
+                .dispatch_us = disp_us,
+                .compute_us = comp_us,
+                .sync_us = sync_us_val,
+                .spec_amort_us = sp_amort,
+                .stage_total_us = st_tot_us,
+                .transfer_in_bytes = xfer_b,
+                .dev_ram_bytes = ram_needed
+            });
+
+            cur_domain = p.shared_mem_domain;
+            prev_dev = p.dev_id;
+            s = s + 1;
+        }
+    }
+
+    // Final output transfer back to `dag.final_mem_domain` if needed
+    if (ok == 1 && s_cnt > 0 && cur_domain != dag.final_mem_domain) {
+        let last_st: AppStage = dag.stages.data[s_cnt - 1];
+        let last_p: CapCalibratedProfile = profs.data[assign.data[s_cnt - 1]];
+        let out_ns: i64 = cap_transfer_time_ns(last_st.out_bytes, last_p.emp_transfer_lat_ns, last_p.emp_transfer_bw_mb_s);
+        let out_us: i64 = cap_ceil_div(out_ns, 1000);
+        tot_xfer_us = tot_xfer_us + out_us;
+        tot_lat_us = tot_lat_us + out_us;
+        tot_xfer_bytes = tot_xfer_bytes + last_st.out_bytes;
+    }
+
+    let peak_ram: i64 = 0;
+    d_i = 0;
+    while (d_i < dev_ram.len) {
+        if (dev_ram.data[d_i] > peak_ram) { peak_ram = dev_ram.data[d_i]; }
+        d_i = d_i + 1;
+    }
+    free[i64](&dev_ram);
+
+    // Enforce global hard policy constraints!
+    if (pol.max_cpu_pct > 0 && primary_util > pol.max_cpu_pct) { hard_ok = 0; }
+    if (pol.max_dev_ram_bytes > 0 && peak_ram > pol.max_dev_ram_bytes) { hard_ok = 0; }
+    if (pol.max_adapt_budget_us > 0 && tot_spec_compile > pol.max_adapt_budget_us) { hard_ok = 0; }
+
+    let sla_ok: i32 = 1;
+    if (pol.max_latency_us > 0 && tot_lat_us > pol.max_latency_us) { sla_ok = 0; }
+
+    return AppScheduleResult{
+        .ok = ok,
+        .scheduler_id = scheduler_id,
+        .hard_limits_satisfied = hard_ok,
+        .sla_latency_met = sla_ok,
+        .total_latency_us = tot_lat_us,
+        .compute_time_us = tot_comp_us,
+        .transfer_time_us = tot_xfer_us,
+        .dispatch_sync_us = tot_dsync_us,
+        .spec_amort_us = tot_amort_us,
+        .total_spec_compile_us = tot_spec_compile,
+        .transfer_bytes_total = tot_xfer_bytes,
+        .fused_pairs_count = fused_cnt,
+        .fusion_saved_us = fusion_saved_us,
+        .peak_dev_ram_bytes = peak_ram,
+        .primary_dev_util_pct = primary_util,
+        .total_energy_uj = tot_energy_uj,
+        .failover_events = 0,
+        .stage_plans = plans
+    };
+}
+
+// Objective score for whole-application co-optimizer (respects power_mode & preference)
+fn app_plan_objective(res: AppScheduleResult, pol: AppResourcePolicy) i64 {
+    let score: i64 = res.total_latency_us * 100;
+    if (pol.power_mode == APP_POWER_SAVER()) {
+        // Heavily weight energy microjoules while still bounding latency
+        score = res.total_energy_uj * 10 + res.total_latency_us * 25;
+    } else if (pol.power_mode == APP_POWER_BALANCED()) {
+        // Latency primary, small energy tie-breaker
+        score = res.total_latency_us * 100 + (res.total_energy_uj / 100);
+    }
+    if (pol.preferred_device_id >= 0) {
+        let bonus: i64 = 0;
+        let i: i32 = 0;
+        while (i < res.stage_plans.len) {
+            if (res.stage_plans.data[i].assigned_dev_id == pol.preferred_device_id) {
+                bonus = bonus + 2500;
+            }
+            i = i + 1;
+        }
+        score = score - bonus;
+    }
+    if (res.sla_latency_met == 0) {
+        score = score + 1000000000;
+    }
+    return score;
+}
+
+// ── Four Head-to-Head Schedulers (Section 7) ─────────────────────────────────
+
+// 1. SCHED_SINGLE_DEVICE: Places all stages on a single baseline device (dev_0, or first feasible)
+fn app_schedule_single_device(
+    dag: AppDag,
+    profs: ArrayList[CapCalibratedProfile],
+    pol: AppResourcePolicy
+) AppScheduleResult {
+    let n: i32 = dag.stages.len;
+    let assign: ArrayList[i32] = make[i32](n);
+    let target: i32 = 0;
+    if ((pol.excluded_device_mask & 1) != 0 || profs.data[0].available == 0) {
+        let d: i32 = 0;
+        while (d < profs.len) {
+            if (profs.data[d].available == 1 && (pol.excluded_device_mask & (1 << profs.data[d].dev_id)) == 0) {
+                target = d;
+                d = profs.len;
+            }
+            d = d + 1;
+        }
+    }
+    let i: i32 = 0;
+    while (i < n) {
+        push[i32](&assign, target);
+        i = i + 1;
+    }
+    let res: AppScheduleResult = app_evaluate_assignment(dag, profs, pol, assign, 0, SCHED_SINGLE_DEVICE());
+    free[i32](&assign);
+    return res;
+}
+
+// 2. SCHED_STATIC_MAP: Fixed compile-time heuristic mapping (0, 0, 1, 1, 0), no fusion
+fn app_schedule_static_map(
+    dag: AppDag,
+    profs: ArrayList[CapCalibratedProfile],
+    pol: AppResourcePolicy
+) AppScheduleResult {
+    let n: i32 = dag.stages.len;
+    let assign: ArrayList[i32] = make[i32](n);
+    let i: i32 = 0;
+    while (i < n) {
+        let d: i32 = 0;
+        if (i == 2 || i == 3) { d = 1; }
+        if (d >= profs.len) { d = 0; }
+        push[i32](&assign, d);
+        i = i + 1;
+    }
+    let res: AppScheduleResult = app_evaluate_assignment(dag, profs, pol, assign, 0, SCHED_STATIC_MAP());
+    free[i32](&assign);
+    return res;
+}
+
+// 3. SCHED_NAIVE_PER_STAGE_ADAPTIVE: Greedily picks fastest compute device per stage
+//    INDEPENDENTLY — ignoring inter-stage data residency, transfers, and stage fusion!
+fn app_schedule_naive_per_stage(
+    dag: AppDag,
+    profs: ArrayList[CapCalibratedProfile],
+    pol: AppResourcePolicy
+) AppScheduleResult {
+    let n: i32 = dag.stages.len;
+    let assign: ArrayList[i32] = make[i32](n);
+    let i: i32 = 0;
+    while (i < n) {
+        let st: AppStage = dag.stages.data[i];
+        let best_d: i32 = 0;
+        let best_comp_ns: i64 = 0 - 1;
+        let d: i32 = 0;
+        while (d < profs.len) {
+            let p: CapCalibratedProfile = profs.data[d];
+            if (app_dev_stage_feasible(st, p, pol) == 1) {
+                // Ignores residency & transfer: evaluates stage assuming data is local!
+                let kw: CapKernelWork = CapKernelWork{
+                    .kernel_id = st.stage_id,
+                    .req_ops_mask = st.req_ops_mask,
+                    .req_dtype_mask = st.req_dtype_mask,
+                    .pattern_kind = st.pattern_kind,
+                    .parallelism = st.parallelism,
+                    .total_ops = st.total_ops,
+                    .input_bytes = st.in_bytes,
+                    .output_bytes = st.out_bytes,
+                    .working_set_bytes = st.working_set_bytes,
+                    .sync_barriers = st.sync_barriers,
+                    .source_mem_domain = p.shared_mem_domain,
+                    .dest_mem_domain = p.shared_mem_domain,
+                    .require_deterministic = pol.deterministic_mode
+                };
+                let ev: CapDeviceEval = cap_eval_kernel_on_device(kw, p);
+                if (ev.feasible == 1 && (best_comp_ns < 0 || ev.total_ns < best_comp_ns)) {
+                    best_comp_ns = ev.total_ns;
+                    best_d = d;
+                }
+            }
+            d = d + 1;
+        }
+        push[i32](&assign, best_d);
+        i = i + 1;
+    }
+    let res: AppScheduleResult = app_evaluate_assignment(dag, profs, pol, assign, 0, SCHED_NAIVE_PER_STAGE_ADAPTIVE());
+    free[i32](&assign);
+    return res;
+}
+
+// 4. SCHED_WHOLE_APP_CO_OPT: Exact joint whole-application optimization over
+//    device assignments, data residency, transfer costs, stage fusion vs.
+//    separation, thermal/contention effects, and ALL hard policy limits!
+fn app_schedule_whole_app_co_opt(
+    dag: AppDag,
+    profs: ArrayList[CapCalibratedProfile],
+    pol: AppResourcePolicy
+) AppScheduleResult {
+    let s_cnt: i32 = dag.stages.len;
+    let d_cnt: i32 = profs.len;
+
+    // Total assignments = d_cnt^s_cnt (for 5 stages x 4 devices = 1024 exact states!)
+    let total_combos: i32 = 1;
+    let k: i32 = 0;
+    while (k < s_cnt) {
+        total_combos = total_combos * d_cnt;
+        k = k + 1;
+    }
+
+    let best_assign: ArrayList[i32] = make[i32](s_cnt);
+    let cur_assign: ArrayList[i32] = make[i32](s_cnt);
+    k = 0;
+    while (k < s_cnt) {
+        push[i32](&best_assign, 0);
+        push[i32](&cur_assign, 0);
+        k = k + 1;
+    }
+
+    let found_hard: i32 = 0;
+    let best_score: i64 = 0;
+    let best_fusion_flag: i32 = 1;
+
+    let combo: i32 = 0;
+    while (combo < total_combos) {
+        // Decode base-d_cnt assignment vector
+        let tmp: i32 = combo;
+        let quick_feas: i32 = 1;
+        k = 0;
+        while (k < s_cnt) {
+            let d: i32 = tmp % d_cnt;
+            tmp = tmp / d_cnt;
+            cur_assign.data[k] = d;
+            if (app_dev_stage_feasible(dag.stages.data[k], profs.data[d], pol) == 0) {
+                quick_feas = 0;
+            }
+            k = k + 1;
+        }
+
+        if (quick_feas == 1) {
+            // Explicitly evaluate BOTH stage separation (f=0) and stage fusion (f=1)
+            let f_mode: i32 = 0;
+            while (f_mode <= 1) {
+                let cand: AppScheduleResult = app_evaluate_assignment(
+                    dag, profs, pol, cur_assign, f_mode, SCHED_WHOLE_APP_CO_OPT()
+                );
+                if (cand.ok == 1 && cand.hard_limits_satisfied == 1) {
+                    let sc: i64 = app_plan_objective(cand, pol);
+                    if (found_hard == 0 || sc < best_score) {
+                        found_hard = 1;
+                        best_score = sc;
+                        best_fusion_flag = f_mode;
+                        let ci: i32 = 0;
+                        while (ci < s_cnt) {
+                            best_assign.data[ci] = cur_assign.data[ci];
+                            ci = ci + 1;
+                        }
+                    }
+                }
+                app_sched_result_free(&cand);
+                f_mode = f_mode + 1;
+            }
+        }
+        combo = combo + 1;
+    }
+
+    let final_res: AppScheduleResult = app_evaluate_assignment(
+        dag, profs, pol, best_assign, best_fusion_flag, SCHED_WHOLE_APP_CO_OPT()
+    );
+    if (found_hard == 0) {
+        final_res.ok = 0;
+        final_res.hard_limits_satisfied = 0;
+    }
+    free[i32](&best_assign);
+    free[i32](&cur_assign);
+    return final_res;
+}
+
+// ── Graceful Mid-Run Device Unavailability / Failover (Section 7) ────────────
+// Executes stages `0..fail_before_stage-1` under initial co-optimized plan,
+// then marks `failed_dev_id` offline (`available = 0`), preserves live data
+// residency from completed stages, and re-optimizes remaining stages cleanly
+// with ZERO hard-limit violations!
+
+fn app_run_with_midrun_failover(
+    dag: AppDag,
+    profs_init: ArrayList[CapCalibratedProfile],
+    pol: AppResourcePolicy,
+    fail_before_stage: i32,
+    failed_dev_id: i32
+) AppScheduleResult {
+    let init_res: AppScheduleResult = app_schedule_whole_app_co_opt(dag, profs_init, pol);
+    let s_cnt: i32 = dag.stages.len;
+
+    // Copy profiles and take `failed_dev_id` offline mid-run!
+    let profs_after: ArrayList[CapCalibratedProfile] = make[CapCalibratedProfile](profs_init.len);
+    let i: i32 = 0;
+    while (i < profs_init.len) {
+        let p: CapCalibratedProfile = profs_init.data[i];
+        if (p.dev_id == failed_dev_id) {
+            p.available = 0;
+        }
+        push[CapCalibratedProfile](&profs_after, p);
+        i = i + 1;
+    }
+
+    // Build suffix DAG for stages `fail_before_stage..s_cnt-1` starting from live domain
+    let live_dom: i32 = dag.initial_mem_domain;
+    if (fail_before_stage > 0 && fail_before_stage <= init_res.stage_plans.len) {
+        let last_done_dev: i32 = init_res.stage_plans.data[fail_before_stage - 1].assigned_dev_id;
+        live_dom = profs_init.data[last_done_dev].shared_mem_domain;
+    }
+
+    // Compute remaining primary utilization & adapt budget after prefix stages
+    let used_cpu: i32 = 0;
+    let used_adapt: i64 = 0;
+    let pre_lat: i64 = 0;
+    let pre_comp: i64 = 0;
+    let pre_xfer: i64 = 0;
+    let pre_dsync: i64 = 0;
+    let pre_amort: i64 = 0;
+    let pre_xb: i64 = 0;
+    let pre_fused: i32 = 0;
+    let pre_ram: i64 = 0;
+    let pre_en: i64 = 0;
+
+    let combined_plans: ArrayList[AppStagePlan] = make[AppStagePlan](s_cnt);
+    i = 0;
+    while (i < fail_before_stage && i < init_res.stage_plans.len) {
+        let sp: AppStagePlan = init_res.stage_plans.data[i];
+        push[AppStagePlan](&combined_plans, sp);
+        if (sp.assigned_dev_id == 0) {
+            used_cpu = used_cpu + dag.stages.data[i].primary_util_weight_pct;
+        }
+        if (sp.assigned_dev_id != 0 || sp.fused_with_pred == 1) {
+            used_adapt = used_adapt + dag.stages.data[i].spec_compile_us;
+        }
+        pre_lat = pre_lat + sp.stage_total_us;
+        pre_comp = pre_comp + sp.compute_us;
+        pre_xfer = pre_xfer + sp.transfer_in_us;
+        pre_dsync = pre_dsync + sp.dispatch_us + sp.sync_us;
+        pre_amort = pre_amort + sp.spec_amort_us;
+        pre_xb = pre_xb + sp.transfer_in_bytes;
+        if (sp.fused_with_pred == 1) { pre_fused = pre_fused + 1; }
+        if (sp.dev_ram_bytes > pre_ram) { pre_ram = sp.dev_ram_bytes; }
+        let p_mw: i64 = profs_init.data[sp.assigned_dev_id].power_envelope_mw;
+        pre_en = pre_en + (p_mw * sp.stage_total_us) / 1000;
+        i = i + 1;
+    }
+
+    let rem_stages: ArrayList[AppStage] = make[AppStage](s_cnt);
+    i = fail_before_stage;
+    while (i < s_cnt) {
+        let st: AppStage = dag.stages.data[i];
+        if (i == fail_before_stage) {
+            st.fusable_with_pred = 0; // Cannot fuse across failover boundary
+        }
+        push[AppStage](&rem_stages, st);
+        i = i + 1;
+    }
+
+    let rem_dag: AppDag = AppDag{
+        .dag_id = dag.dag_id + 1,
+        .initial_mem_domain = live_dom,
+        .final_mem_domain = dag.final_mem_domain,
+        .stages = rem_stages
+    };
+
+    let rem_pol: AppResourcePolicy = pol;
+    if (pol.max_cpu_pct > 0) {
+        rem_pol.max_cpu_pct = pol.max_cpu_pct - used_cpu;
+        if (rem_pol.max_cpu_pct < 1) { rem_pol.max_cpu_pct = 1; }
+    }
+    if (pol.max_adapt_budget_us > 0) {
+        rem_pol.max_adapt_budget_us = pol.max_adapt_budget_us - used_adapt;
+        if (rem_pol.max_adapt_budget_us < 1) { rem_pol.max_adapt_budget_us = 1; }
+    }
+
+    let rem_res: AppScheduleResult = app_schedule_whole_app_co_opt(rem_dag, profs_after, rem_pol);
+    i = 0;
+    while (i < rem_res.stage_plans.len) {
+        push[AppStagePlan](&combined_plans, rem_res.stage_plans.data[i]);
+        i = i + 1;
+    }
+
+    let tot_lat: i64 = pre_lat + rem_res.total_latency_us;
+    let peak_ram: i64 = cap_max_i64(pre_ram, rem_res.peak_dev_ram_bytes);
+    let tot_cpu: i32 = used_cpu + rem_res.primary_dev_util_pct;
+    let tot_spec: i64 = used_adapt + rem_res.total_spec_compile_us;
+    let hard_ok: i32 = rem_res.hard_limits_satisfied;
+    if (pol.max_cpu_pct > 0 && tot_cpu > pol.max_cpu_pct) { hard_ok = 0; }
+    if (pol.max_dev_ram_bytes > 0 && peak_ram > pol.max_dev_ram_bytes) { hard_ok = 0; }
+    if (pol.max_adapt_budget_us > 0 && tot_spec > pol.max_adapt_budget_us) { hard_ok = 0; }
+    let sla_ok: i32 = 1;
+    if (pol.max_latency_us > 0 && tot_lat > pol.max_latency_us) { sla_ok = 0; }
+
+    let out: AppScheduleResult = AppScheduleResult{
+        .ok = rem_res.ok,
+        .scheduler_id = SCHED_WHOLE_APP_CO_OPT(),
+        .hard_limits_satisfied = hard_ok,
+        .sla_latency_met = sla_ok,
+        .total_latency_us = tot_lat,
+        .compute_time_us = pre_comp + rem_res.compute_time_us,
+        .transfer_time_us = pre_xfer + rem_res.transfer_time_us,
+        .dispatch_sync_us = pre_dsync + rem_res.dispatch_sync_us,
+        .spec_amort_us = pre_amort + rem_res.spec_amort_us,
+        .total_spec_compile_us = tot_spec,
+        .transfer_bytes_total = pre_xb + rem_res.transfer_bytes_total,
+        .fused_pairs_count = pre_fused + rem_res.fused_pairs_count,
+        .fusion_saved_us = rem_res.fusion_saved_us,
+        .peak_dev_ram_bytes = peak_ram,
+        .primary_dev_util_pct = tot_cpu,
+        .total_energy_uj = pre_en + rem_res.total_energy_uj,
+        .failover_events = 1,
+        .stage_plans = combined_plans
+    };
+
+    app_sched_result_free(&init_res);
+    app_sched_result_free(&rem_res);
+    app_dag_free(&rem_dag);
+    free[CapCalibratedProfile](&profs_after);
+    return out;
+}

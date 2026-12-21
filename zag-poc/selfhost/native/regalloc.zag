@@ -4,10 +4,12 @@
 // ncodegen.zag is a naive STACK MACHINE: every scalar local lives in an
 // rbp-relative memory slot and is touched with `mov reg,[rbp-d]` (K_LOAD) /
 // `mov [rbp-d],reg` (K_STORE). That is a LOT of redundant memory traffic. This
-// pass keeps eligible scalar locals in CALLEE-SAVED registers ({rbx, r13, r14}) for the whole lifetime of a function, rewriting every load/store of a
+// pass keeps eligible scalar locals in CALLEE-SAVED registers ({rbx, r13, r14})
+// for the whole lifetime of a function, rewriting every load/store of a
 // promoted slot into a register-to-register move and leaving the slot's memory
 // word unused. It runs on the flat ArrayList[Instr] (see isa.zag) AFTER codegen
-// and BEFORE peephole/encode (znc.zag wires it in: regalloc → peephole → encode).
+// and BEFORE optimize/peephole/encode (znc.zag wires it in:
+// regalloc → optimize → peephole → encode).
 //
 // An optimization that changes program behavior is a CATASTROPHIC bug, so the
 // rule set is deliberately conservative: when in doubt, the slot stays in
@@ -16,8 +18,9 @@
 // ── WHY CALLEE-SAVED REGISTERS ARE SAFE HERE ─────────────────────────────────
 // ncodegen reserves r12(12) for the ZagScript async task context and r15 for
 // the argv base. The promotion pool therefore uses only rbx(3), r13(13), and
-// r14(14); ordinary codegen otherwise uses caller-saved registers plus rbp/rsp. EVERY function znc emits (user functions, and the hand-written
-// runtime helpers __print_int/__print_f64/__alloc/...) therefore preserves
+// r14(14); ordinary codegen otherwise uses caller-saved registers plus rbp/rsp.
+// EVERY function znc emits (user functions, and the hand-written runtime
+// helpers __print_int/__print_f64/__alloc/...) therefore preserves
 // rbx/r12/r13/r14 across a `call` for free. After THIS pass, a promoted function
 // also saves+restores exactly the callee-saved regs it uses (prologue push /
 // epilogue restore), so the callee-saved discipline is maintained end to end and
@@ -39,8 +42,8 @@
 // ── ELIGIBILITY (a slot disp `d`, d<0, is promotable iff ALL hold) ───────────
 //  (E1) `d` is touched ONLY by whole-word i_load(_,rbp,d) / i_store(rbp,d,_)
 //       in the body. (K_LOAD/K_STORE are always 64-bit REX.W moves, so there is
-//       no sub-register aliasing.) This is implied by collecting candidates from
-//       exactly those instructions.
+//       no sub-register aliasing.) Any slot also touched by x87, sub-word
+//       (8/16/32-bit), atomic, or vector memory ops is disqualified.
 //  (E2) `d`'s ADDRESS is never formed. The ONLY way ncodegen materializes the
 //       address of a frame location is `lea reg,[rbp + b]` (K_LEA, base=rbp) at
 //       the block's base disp `b`; aggregates (struct/slice/optional) and any
@@ -62,11 +65,17 @@
 // rbp lea, so ALL their scalar slots are promotable — that is where the win is
 // largest. Aggregate-heavy functions keep their aliased words in memory.
 //
-// ── ALLOCATION ───────────────────────────────────────────────────────────────
-// Eligible slots are taken in first-appearance order and assigned, in order, the
-// free callee-saved registers rbx,r13,r14 (NOT r12 — async task context; NOT
-// r15 — argv; NOT rbp/rsp). At most 3 slots are promoted per function; any
-// extras stay in memory untouched.
+// ── ALLOCATION (loop-weighted hotness priority) ──────────────────────────────
+// Previously, eligible slots were chosen in first-appearance order, which meant
+// any function with >= 3 parameters spent all 3 callee-saved registers on its
+// parameter spill slots even when inner-loop induction variables and
+// accumulators lived in deeper slots. We now detect backward-branch loop spans
+// `[label_pos .. branch_pos]` inside `[bstart, bend)` and score each candidate
+// slot by its loop-nesting-weighted access count (16^depth per access, capped
+// at depth 3), selecting the top `ra_pool_size()` (3) eligible slots with
+// deterministic first-appearance tie-breaking. Since every eligible slot
+// satisfies (E1) and (E2), choosing any subset of <= 3 eligible slots is
+// provably semantics-preserving.
 //
 // ── PROLOGUE / EPILOGUE (and STACK ALIGNMENT) ────────────────────────────────
 // We keep `push rbp ; mov rbp,rsp` and the `mov rsp,rbp ; pop rbp ; ret`
@@ -90,7 +99,7 @@
 // those words (they sit at-or-above the body's rsp). This is unconditionally
 // correct regardless of the rsp state at the epilogue.
 //
-// LANGUAGE SUBSET: stmts end ';'. No `<<`/`>>`, no `|`/`||`. `&`,`&&`,`%`,`/`,
+// LANGUAGE SUBSET: stmts end ';'. No `<<`/`>>`, no `|`. `&`,`&&`,`||`,`%`,`/`,
 // `*`,`+`,`-`, comparisons are OK. No break/continue (flag-guarded while). No
 // switch here (plain if). Deref pointer fields as `p.*.field`.
 
@@ -194,14 +203,76 @@ fn ra_body_clean(prog: ArrayList[Instr], bstart: i32, bend: i32) i32 {
     return 1;
 }
 
-// Membership in an i32 list.
-fn ra_contains(xs: ArrayList[i32], v: i32) i32 {
+// Is `k` a direct branch targeting a label? Used to find backward-branch loop
+// spans `[label_pos .. branch_pos]` for hot-loop slot prioritization.
+fn ra_is_branch(k: i32) i32 {
+    if (k == K_JMP()) { return 1; }
+    if (k == K_JE())  { return 1; }
+    if (k == K_JNE()) { return 1; }
+    if (k == K_JL())  { return 1; }
+    if (k == K_JLE()) { return 1; }
+    if (k == K_JG())  { return 1; }
+    if (k == K_JGE()) { return 1; }
+    return 0;
+}
+
+// Find index of `v` in an i32 list, or -1 if absent.
+fn ra_index_of(xs: ArrayList[i32], v: i32) i32 {
     let i: i32 = 0;
     while (i < len[i32](xs)) {
-        if (get[i32](xs, i) == v) { return 1; }
+        if (get[i32](xs, i) == v) { return i; }
         i = i + 1;
     }
+    return 0 - 1;
+}
+
+// Membership in an i32 list.
+fn ra_contains(xs: ArrayList[i32], v: i32) i32 {
+    if (ra_index_of(xs, v) >= 0) { return 1; }
     return 0;
+}
+
+// Look up the instruction index of label `id` in parallel (lbl_ids, lbl_pos)
+// lists, or -1 if not yet seen.
+fn ra_find_label(lbl_ids: ArrayList[i32], lbl_pos: ArrayList[i32], id: i32) i32 {
+    let i: i32 = 0;
+    while (i < len[i32](lbl_ids)) {
+        if (get[i32](lbl_ids, i) == id) { return get[i32](lbl_pos, i); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Loop-nesting weight for instruction index `pos`: counts how many backward
+// branch spans `[loop_starts[j], loop_ends[j]]` enclose `pos`, returning
+// 16^min(depth, 3) (1, 16, 256, or 4096).
+fn ra_loop_weight(loop_starts: ArrayList[i32], loop_ends: ArrayList[i32], pos: i32) i32 {
+    let depth: i32 = 0;
+    let j: i32 = 0;
+    while (j < len[i32](loop_starts)) {
+        if (get[i32](loop_starts, j) <= pos && pos <= get[i32](loop_ends, j)) {
+            depth = depth + 1;
+        }
+        j = j + 1;
+    }
+    if (depth == 0) { return 1; }
+    if (depth == 1) { return 16; }
+    if (depth == 2) { return 256; }
+    return 4096;
+}
+
+// Saturating weight accumulation for candidate slot `disp`.
+fn ra_bump_cand(cands: *ArrayList[i32], weights: *ArrayList[i32], disp: i32, w: i32) void {
+    let idx: i32 = ra_index_of(cands.*, disp);
+    if (idx < 0) {
+        push[i32](cands, disp);
+        push[i32](weights, w);
+    } else {
+        let cur: i32 = get[i32](weights.*, idx);
+        let cap: i32 = 1000000000;
+        if (cur < cap - w) { set[i32](weights, idx, cur + w); }
+        else { set[i32](weights, idx, cap); }
+    }
 }
 
 // The register assigned to slot disp `d`, or -1 if `d` is not promoted.
@@ -265,57 +336,118 @@ fn regalloc(prog: ArrayList[Instr]) ArrayList[Instr] {
                 let bstart: i32 = i + 4;
                 let bend: i32 = epi;   // exclusive
 
-                // ── collect candidate scalar slots + the min rbp lea base ──
-                let cands: ArrayList[i32] = make[i32](8);
-                // Slots an x87 instruction accesses via MEMORY (fld/fstp [rbp+d]) must NOT be
-                // promoted to a register: x87 can only reach them through memory, so promoting
-                // the slot's regular load/store to a reg would strand the x87 access on stale
-                // memory (this is exactly the old sinf/cosf "returns its argument" bug). Any
-                // slot referenced by a K_X87_LOAD/K_X87_STORE is disqualified.
+                // ── detect backward-branch loop spans inside [bstart, bend) ──
+                let lbl_ids: ArrayList[i32] = make[i32](16);
+                let lbl_pos: ArrayList[i32] = make[i32](16);
+                let loop_starts: ArrayList[i32] = make[i32](8);
+                let loop_ends:   ArrayList[i32] = make[i32](8);
+                let ls: i32 = bstart;
+                while (ls < bend) {
+                    let lins: Instr = get[Instr](prog, ls);
+                    if (lins.kind == K_LABEL()) {
+                        push[i32](&lbl_ids, lins.lbl);
+                        push[i32](&lbl_pos, ls);
+                    } else if (ra_is_branch(lins.kind) == 1) {
+                        let target_pos: i32 = ra_find_label(lbl_ids, lbl_pos, lins.lbl);
+                        if (target_pos >= bstart && target_pos < ls) {
+                            push[i32](&loop_starts, target_pos);
+                            push[i32](&loop_ends, ls);
+                        }
+                    }
+                    ls = ls + 1;
+                }
+
+                // ── collect candidate scalar slots + weights + min rbp lea base ──
+                let cands:   ArrayList[i32] = make[i32](8);
+                let weights: ArrayList[i32] = make[i32](8);
+                // Slots touched via memory by x87, sub-word, or atomic ops must NOT
+                // be promoted to a GPR: promoting the slot's 64-bit load/store would
+                // leave those memory instructions reading/writing stale frame words.
                 let disq: ArrayList[i32] = make[i32](8);
                 let have_lea: i32 = 0;
                 let min_lea: i32 = 0;
                 let s: i32 = bstart;
                 while (s < bend) {
                     let ins: Instr = get[Instr](prog, s);
-                    if (ins.kind == K_LOAD() && ins.src == R_RBP() && ins.disp < 0) {
-                        if (ra_contains(cands, ins.disp) == 0) { push[i32](&cands, ins.disp); }
+                    let k_ins: i32 = ins.kind;
+                    if (k_ins == K_LOAD() && ins.src == R_RBP() && ins.disp < 0) {
+                        let w_l: i32 = ra_loop_weight(loop_starts, loop_ends, s);
+                        ra_bump_cand(&cands, &weights, ins.disp, w_l);
                     }
-                    if (ins.kind == K_STORE() && ins.dst == R_RBP() && ins.disp < 0) {
-                        if (ra_contains(cands, ins.disp) == 0) { push[i32](&cands, ins.disp); }
+                    if (k_ins == K_STORE() && ins.dst == R_RBP() && ins.disp < 0) {
+                        let w_s: i32 = ra_loop_weight(loop_starts, loop_ends, s);
+                        ra_bump_cand(&cands, &weights, ins.disp, w_s);
                     }
-                    // x87 load: base is in src; x87 store: base is in dst (see isa.zag).
-                    if (ins.kind == K_X87_LOAD() && ins.src == R_RBP() && ins.disp < 0) {
+                    // x87 / sub-word loads: base is in src.
+                    if ((k_ins == K_X87_LOAD() || k_ins == K_LOAD8() ||
+                         k_ins == K_LOAD16()   || k_ins == K_LOAD32()) &&
+                        ins.src == R_RBP() && ins.disp < 0) {
                         if (ra_contains(disq, ins.disp) == 0) { push[i32](&disq, ins.disp); }
                     }
-                    if (ins.kind == K_X87_STORE() && ins.dst == R_RBP() && ins.disp < 0) {
+                    // x87 / sub-word / atomic stores: base is in dst.
+                    if ((k_ins == K_X87_STORE() || k_ins == K_STORE8()  ||
+                         k_ins == K_STORE16()   || k_ins == K_STORE32() ||
+                         k_ins == K_XCHG_MEM()  || k_ins == K_XADD_MEM() ||
+                         k_ins == K_CMPXCHG_MEM()) &&
+                        ins.dst == R_RBP() && ins.disp < 0) {
                         if (ra_contains(disq, ins.disp) == 0) { push[i32](&disq, ins.disp); }
                     }
-                    if (ins.kind == K_LEA() && ins.src == R_RBP()) {
+                    // Multi-word SIMD frame accesses span >= 16 bytes upward from disp;
+                    // treat them like an rbp lea base so overlapping words stay in memory.
+                    if ((k_ins == K_MOVDQU_LOAD() || k_ins == K_VMOVDQU_LOAD() ||
+                         k_ins == K_VMOVDQU_STORE()) && ins.src == R_RBP()) {
+                        if (have_lea == 0) { min_lea = ins.disp; have_lea = 1; }
+                        else { if (ins.disp < min_lea) { min_lea = ins.disp; } }
+                    }
+                    if (k_ins == K_MOVDQU_STORE() && ins.dst == R_RBP()) {
+                        if (have_lea == 0) { min_lea = ins.disp; have_lea = 1; }
+                        else { if (ins.disp < min_lea) { min_lea = ins.disp; } }
+                    }
+                    if (k_ins == K_LEA() && ins.src == R_RBP()) {
                         if (have_lea == 0) { min_lea = ins.disp; have_lea = 1; }
                         else { if (ins.disp < min_lea) { min_lea = ins.disp; } }
                     }
                     s = s + 1;
                 }
 
-                // ── select eligible slots (d < min_lea) and assign registers ──
-                let slots: ArrayList[i32] = make[i32](8);
-                let regs:  ArrayList[i32] = make[i32](8);
-                let ci: i32 = 0;
-                while (ci < len[i32](cands)) {
-                    let d: i32 = get[i32](cands, ci);
-                    let eligible: i32 = 0;
-                    if (have_lea == 0) { eligible = 1; }
-                    else { if (d < min_lea) { eligible = 1; } }
-                    // never promote a slot an x87 instruction reaches via memory.
-                    if (ra_contains(disq, d) == 1) { eligible = 0; }
-                    if (eligible == 1) {
-                        if (len[i32](slots) < ra_pool_size()) {
-                            push[i32](&slots, d);
-                            push[i32](&regs, ra_pool(len[i32](regs)));
+                // ── select top-weighted eligible slots (d < min_lea) ──
+                let slots:  ArrayList[i32] = make[i32](8);
+                let regs:   ArrayList[i32] = make[i32](8);
+                let picked: ArrayList[i32] = make[i32](len[i32](cands) + 1);
+                let pi: i32 = 0;
+                while (pi < len[i32](cands)) { push[i32](&picked, 0); pi = pi + 1; }
+
+                let pslot: i32 = 0;
+                let picking: i32 = 1;
+                while (picking == 1 && pslot < ra_pool_size()) {
+                    let best_ci: i32 = 0 - 1;
+                    let best_w:  i32 = 0;
+                    let ci: i32 = 0;
+                    while (ci < len[i32](cands)) {
+                        if (get[i32](picked, ci) == 0) {
+                            let d: i32 = get[i32](cands, ci);
+                            let eligible: i32 = 0;
+                            if (have_lea == 0) { eligible = 1; }
+                            else { if (d < min_lea) { eligible = 1; } }
+                            if (ra_contains(disq, d) == 1) { eligible = 0; }
+                            if (eligible == 1) {
+                                let cw: i32 = get[i32](weights, ci);
+                                if (cw > best_w) {
+                                    best_w = cw;
+                                    best_ci = ci;
+                                }
+                            }
                         }
+                        ci = ci + 1;
                     }
-                    ci = ci + 1;
+                    if (best_ci >= 0) {
+                        set[i32](&picked, best_ci, 1);
+                        push[i32](&slots, get[i32](cands, best_ci));
+                        push[i32](&regs, ra_pool(pslot));
+                        pslot = pslot + 1;
+                    } else {
+                        picking = 0;
+                    }
                 }
 
                 let k: i32 = len[i32](slots);
@@ -384,10 +516,16 @@ fn regalloc(prog: ArrayList[Instr]) ArrayList[Instr] {
                     push[Instr](&out, get[Instr](prog, epi + 2));
                     i = epi + 3;
                 }
+                free[i32](&lbl_ids);
+                free[i32](&lbl_pos);
+                free[i32](&loop_starts);
+                free[i32](&loop_ends);
                 free[i32](&cands);
+                free[i32](&weights);
                 free[i32](&disq);
                 free[i32](&slots);
                 free[i32](&regs);
+                free[i32](&picked);
             }
         }
     }

@@ -1,0 +1,702 @@
+// tests/freedom_hw_calibration_v2_test.zag — Wave 12 Section 9 Verification Suite
+// & Live Empirical `--ingest <ns0..ns15>` Driver for selfhost/freedom_hw_calibration_v2.zag.
+//
+// Evaluates 3 competing physical cost models (M0 Wave 8C Static, M1 Roofline +
+// Pipelined Throughput, M2 OoO MLP/LFB + Hardware Stride Prefetcher + Pipelined
+// Throughput) across 16 workloads (8 slow/fast pairs):
+//
+//   Calibration Set (is_held_out = 0, Pairs 0..2, indices 0..5):
+//     0: mul_const_chain        (4 pipelined independent 64-bit imuls)
+//     1: shiftadd_const_chain   (4 multi-step shift-add-sub expansions)
+//     2: dep_chain_serial       (8-step serial ALU dependency chain)
+//     3: dep_chain_4acc_unroll  (4 independent accumulators, depth 2)
+//     4: branch_50pct_mispred   (50% unpredictable branch max)
+//     5: branchless_mask_select (branchless arithmetic mask max)
+//
+//   Unseen Held-Out Set (is_held_out = 1, Pairs 3..7, indices 6..15):
+//     -- Original Wave 11 Core 6 Held-Out (Pairs 3..5):
+//     6: mem_aos_64B_strided    (64 MiB AoS 64B struct, coprime random stride DRAM)
+//     7: mem_soa_8B_unit        (8 MiB SoA 8B contiguous unit stride L3/DRAM)
+//     8: reg_pressure_18live    (18 live GPRs forcing stack spills)
+//     9: reg_staged_6live       (6 live GPRs, 0 spills)
+//    10: port_div_4x_idiv       (4x non-pipelined 64-bit hardware idiv)
+//    11: port_barrett_4x_recip  (4x Barrett reciprocal mul+shr+sub)
+//     -- Wave 12 Unseen PrismStudio / Spatial / Hash 4 Held-Out (Pairs 6..7):
+//    12: prism_drc_aos_naive    (64B AoS polygon DRC check, strided + branchy)
+//    13: prism_drc_soa_branchless (16B SoA bbox DRC check, unit stride + branchless)
+//    14: prism_opt_hash_serial  (serial complex S21 cascade + byte FNV hash)
+//    15: prism_opt_hash_pipelined (4-lane pipelined complex S21 + 8B word hash)
+//
+// Modes:
+//   Default (no args):
+//     Verifies M0/M1/M2 math, STRICT zero-leakage (10x perturbation of ALL 10
+//     held-out timings leaves M0, M1, and M2 fitted scales 100% bit-identical!),
+//     ranking & decision accuracy, and honest M0 vs M1 vs M2 error reduction.
+//   Live Empirical Mode (`--ingest <ns0> <ns1> ... <ns15>`):
+//     Ingests 16 REAL host-measured nanosecond timings (per 1,000 iterations)
+//     produced by `tests/run_wave12_prism_and_calib.sh` and prints exact M0 vs
+//     M1 vs M2 calibration & unseen held-out accuracy reports.
+
+@import("../selfhost/freedom_hw_calibration_v2.zag")
+
+fn hwt2_check(cond: i32, msg: []u8, fails: *i32) void {
+    if (cond == 1) { return; }
+    _zag_print("FAIL freedom_hw_calibration_v2: ");
+    _zag_println(msg);
+    fails.* = fails.* + 1;
+}
+
+fn hwt2_parse_i64(s: []u8, ok: *i32) i64 {
+    ok.* = 0;
+    if (s.len <= 0 || s.len > 18) { return 0; }
+    let acc: i64 = 0;
+    let i: i32 = 0;
+    while (i < s.len) {
+        let d: i64 = (s[i] as i64) - 48;
+        if (d < 0 || d > 9) { return 0; }
+        acc = (acc * 10) + d;
+        i = i + 1;
+    }
+    if (acc <= 0) { return 0; }
+    ok.* = 1;
+    return acc;
+}
+
+// ── M0 (Wave 8C) MaDag builders for all 16 workloads ─────────────────────────
+
+fn hwt2_m0_eval_dag(d: *MaDag, prof: MicroarchProfile) i64 {
+    let ev: MaEvalResult = ma_evaluate_dag(d.*, prof, OBJ_PERF_FIRST());
+    ma_dag_free(d);
+    return ev.exec_mcyc;
+}
+
+fn hwt2_m0_mul_chain(prof: MicroarchProfile) i64 {
+    // Wave 8C modeled 4 MULs as serial 4*3 = 12c
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let x: i32 = ma_dag_add_input(&d, 64);
+    let c0: i32 = ma_dag_add_input(&d, 64);
+    let c1: i32 = ma_dag_add_input(&d, 64);
+    let m0: i32 = ma_dag_add_op(&d, MA_OP_MUL(), x, c0, 64, 0);
+    let m1: i32 = ma_dag_add_op(&d, MA_OP_MUL(), m0, c1, 64, 0);
+    let m2: i32 = ma_dag_add_op(&d, MA_OP_MUL(), m1, c0, 64, 0);
+    let _m3: i32 = ma_dag_add_op(&d, MA_OP_MUL(), m2, c1, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_shiftadd_chain(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let x: i32 = ma_dag_add_input(&d, 64);
+    let s0: i32 = ma_dag_add_op(&d, MA_OP_SHF(), x, 0 - 1, 64, 0);
+    let a0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), s0, x, 64, 0);
+    let s1: i32 = ma_dag_add_op(&d, MA_OP_SHF(), a0, 0 - 1, 64, 0);
+    let a1: i32 = ma_dag_add_op(&d, MA_OP_ADD(), s1, a0, 64, 0);
+    let s2: i32 = ma_dag_add_op(&d, MA_OP_SHF(), a1, 0 - 1, 64, 0);
+    let _a2: i32 = ma_dag_add_op(&d, MA_OP_ADD(), s2, a1, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_dep_serial(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let a: i32 = ma_dag_add_input(&d, 64);
+    let k: i32 = ma_dag_add_input(&d, 64);
+    let p0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), a, k, 64, 0);
+    let p1: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), p0, k, 64, 0);
+    let p2: i32 = ma_dag_add_op(&d, MA_OP_ADD(), p1, k, 64, 0);
+    let p3: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), p2, k, 64, 0);
+    let p4: i32 = ma_dag_add_op(&d, MA_OP_ADD(), p3, k, 64, 0);
+    let p5: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), p4, k, 64, 0);
+    let p6: i32 = ma_dag_add_op(&d, MA_OP_ADD(), p5, k, 64, 0);
+    let _p7: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), p6, k, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_dep_unrolled(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let a0: i32 = ma_dag_add_input(&d, 64);
+    let a1: i32 = ma_dag_add_input(&d, 64);
+    let a2: i32 = ma_dag_add_input(&d, 64);
+    let a3: i32 = ma_dag_add_input(&d, 64);
+    let k: i32 = ma_dag_add_input(&d, 64);
+    let r0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), a0, k, 64, 0);
+    let r1: i32 = ma_dag_add_op(&d, MA_OP_ADD(), a1, k, 64, 0);
+    let r2: i32 = ma_dag_add_op(&d, MA_OP_ADD(), a2, k, 64, 0);
+    let r3: i32 = ma_dag_add_op(&d, MA_OP_ADD(), a3, k, 64, 0);
+    let _o0: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), r0, k, 64, 1);
+    let _o1: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), r1, k, 64, 1);
+    let _o2: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), r2, k, 64, 1);
+    let _o3: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), r3, k, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_branch_slow(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let x: i32 = ma_dag_add_input(&d, 64);
+    let y: i32 = ma_dag_add_input(&d, 64);
+    let c: i32 = ma_dag_add_op(&d, MA_OP_CMP(), x, y, 64, 0);
+    let b: i32 = ma_dag_add_branch(&d, c, 5000);
+    let _o: i32 = ma_dag_add_op(&d, MA_OP_ADD(), x, b, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_branchless_fast(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let x: i32 = ma_dag_add_input(&d, 64);
+    let y: i32 = ma_dag_add_input(&d, 64);
+    let d0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), x, y, 64, 0);
+    let sh: i32 = ma_dag_add_op(&d, MA_OP_SHF(), d0, 0 - 1, 64, 0);
+    let m: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), d0, sh, 64, 0);
+    let _o: i32 = ma_dag_add_op(&d, MA_OP_ADD(), y, m, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_aos_dram(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(67108864, 1000);
+    d.is_loop_carried = 1;
+    let addr: i32 = ma_dag_add_input(&d, 64);
+    let acc: i32 = ma_dag_add_input(&d, 64);
+    let ld: i32 = ma_dag_add_load(&d, addr, 64, 64, MA_STRIDE_RANDOM(), 0);
+    let _o: i32 = ma_dag_add_op(&d, MA_OP_ADD(), acc, ld, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_soa_unit(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(524288, 1000);
+    d.is_loop_carried = 1;
+    let addr: i32 = ma_dag_add_input(&d, 64);
+    let acc: i32 = ma_dag_add_input(&d, 64);
+    let ld: i32 = ma_dag_add_load(&d, addr, 64, 8, MA_STRIDE_UNIT(), 0);
+    let _o: i32 = ma_dag_add_op(&d, MA_OP_ADD(), acc, ld, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_regspill(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let in0: i32 = ma_dag_add_input(&d, 64);
+    let in1: i32 = ma_dag_add_input(&d, 64);
+    let in2: i32 = ma_dag_add_input(&d, 64);
+    let in3: i32 = ma_dag_add_input(&d, 64);
+    let t0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), in0, in1, 64, 1);
+    let t1: i32 = ma_dag_add_op(&d, MA_OP_ADD(), in1, in2, 64, 1);
+    let t2: i32 = ma_dag_add_op(&d, MA_OP_ADD(), in2, in3, 64, 1);
+    let t3: i32 = ma_dag_add_op(&d, MA_OP_ADD(), in3, in0, 64, 1);
+    let t4: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), in0, in2, 64, 1);
+    let t5: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), in1, in3, 64, 1);
+    let t6: i32 = ma_dag_add_op(&d, MA_OP_SHF(), in0, in1, 64, 1);
+    let t7: i32 = ma_dag_add_op(&d, MA_OP_SHF(), in2, in3, 64, 1);
+    let t8: i32 = ma_dag_add_op(&d, MA_OP_ADD(), t0, t1, 64, 1);
+    let t9: i32 = ma_dag_add_op(&d, MA_OP_ADD(), t2, t3, 64, 1);
+    let t10: i32 = ma_dag_add_op(&d, MA_OP_ADD(), t4, t5, 64, 1);
+    let t11: i32 = ma_dag_add_op(&d, MA_OP_ADD(), t6, t7, 64, 1);
+    let t12: i32 = ma_dag_add_op(&d, MA_OP_ADD(), t8, t9, 64, 1);
+    let t13: i32 = ma_dag_add_op(&d, MA_OP_ADD(), t10, t11, 64, 1);
+    let _r: i32 = ma_dag_add_op(&d, MA_OP_ADD(), t12, t13, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_regstaged(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let in0: i32 = ma_dag_add_input(&d, 64);
+    let in1: i32 = ma_dag_add_input(&d, 64);
+    let in2: i32 = ma_dag_add_input(&d, 64);
+    let in3: i32 = ma_dag_add_input(&d, 64);
+    let a0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), in0, in1, 64, 0);
+    let a1: i32 = ma_dag_add_op(&d, MA_OP_ADD(), in2, in3, 64, 0);
+    let b0: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), a0, in2, 64, 0);
+    let b1: i32 = ma_dag_add_op(&d, MA_OP_SHF(), a1, in1, 64, 0);
+    let c0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), b0, b1, 64, 0);
+    let _r: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), c0, in0, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_div4x(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let x0: i32 = ma_dag_add_input(&d, 64);
+    let x1: i32 = ma_dag_add_input(&d, 64);
+    let x2: i32 = ma_dag_add_input(&d, 64);
+    let x3: i32 = ma_dag_add_input(&d, 64);
+    let k: i32 = ma_dag_add_input(&d, 64);
+    let _r0: i32 = ma_dag_add_op(&d, MA_OP_DIV(), x0, k, 64, 1);
+    let _r1: i32 = ma_dag_add_op(&d, MA_OP_DIV(), x1, k, 64, 1);
+    let _r2: i32 = ma_dag_add_op(&d, MA_OP_DIV(), x2, k, 64, 1);
+    let _r3: i32 = ma_dag_add_op(&d, MA_OP_DIV(), x3, k, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_barrett4x(prof: MicroarchProfile) i64 {
+    let d: MaDag = ma_dag_new(4096, 1000);
+    d.is_loop_carried = 1;
+    let x0: i32 = ma_dag_add_input(&d, 64);
+    let x1: i32 = ma_dag_add_input(&d, 64);
+    let x2: i32 = ma_dag_add_input(&d, 64);
+    let x3: i32 = ma_dag_add_input(&d, 64);
+    let m: i32 = ma_dag_add_input(&d, 64);
+    let q0: i32 = ma_dag_add_op(&d, MA_OP_MUL(), x0, m, 64, 0);
+    let q1: i32 = ma_dag_add_op(&d, MA_OP_MUL(), x1, m, 64, 0);
+    let q2: i32 = ma_dag_add_op(&d, MA_OP_MUL(), x2, m, 64, 0);
+    let q3: i32 = ma_dag_add_op(&d, MA_OP_MUL(), x3, m, 64, 0);
+    let s0: i32 = ma_dag_add_op(&d, MA_OP_SHF(), q0, 0 - 1, 64, 0);
+    let s1: i32 = ma_dag_add_op(&d, MA_OP_SHF(), q1, 0 - 1, 64, 0);
+    let s2: i32 = ma_dag_add_op(&d, MA_OP_SHF(), q2, 0 - 1, 64, 0);
+    let s3: i32 = ma_dag_add_op(&d, MA_OP_SHF(), q3, 0 - 1, 64, 0);
+    let _o0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), x0, s0, 64, 1);
+    let _o1: i32 = ma_dag_add_op(&d, MA_OP_ADD(), x1, s1, 64, 1);
+    let _o2: i32 = ma_dag_add_op(&d, MA_OP_ADD(), x2, s2, 64, 1);
+    let _o3: i32 = ma_dag_add_op(&d, MA_OP_ADD(), x3, s3, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_prism_drc_aos(prof: MicroarchProfile) i64 {
+    // 64B AoS polygon spatial check in DRAM with unpredictable overlap branch
+    let d: MaDag = ma_dag_new(67108864, 1000);
+    d.is_loop_carried = 1;
+    let addr: i32 = ma_dag_add_input(&d, 64);
+    let req: i32 = ma_dag_add_input(&d, 64);
+    let ld0: i32 = ma_dag_add_load(&d, addr, 64, 64, MA_STRIDE_RANDOM(), 0);
+    let cmp: i32 = ma_dag_add_op(&d, MA_OP_CMP(), ld0, req, 64, 0);
+    let br: i32 = ma_dag_add_branch(&d, cmp, 2500);
+    let _o: i32 = ma_dag_add_op(&d, MA_OP_ADD(), br, ld0, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_prism_drc_soa(prof: MicroarchProfile) i64 {
+    // Compact SoA 16B bbox stream in L3, unit stride, branchless interval check
+    let d: MaDag = ma_dag_new(8388608, 1000);
+    d.is_loop_carried = 1;
+    let addr: i32 = ma_dag_add_input(&d, 64);
+    let req: i32 = ma_dag_add_input(&d, 64);
+    let ld0: i32 = ma_dag_add_load(&d, addr, 64, 16, MA_STRIDE_UNIT(), 0);
+    let sub: i32 = ma_dag_add_op(&d, MA_OP_ADD(), ld0, req, 64, 0);
+    let sh: i32 = ma_dag_add_op(&d, MA_OP_SHF(), sub, 0 - 1, 64, 0);
+    let _o: i32 = ma_dag_add_op(&d, MA_OP_BITWISE(), sub, sh, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_prism_opt_serial(prof: MicroarchProfile) i64 {
+    // Serial complex S21 multiply-add + byte FNV hash (6 serial imuls + 4 adds)
+    let d: MaDag = ma_dag_new(65536, 1000);
+    d.is_loop_carried = 1;
+    let re: i32 = ma_dag_add_input(&d, 64);
+    let im: i32 = ma_dag_add_input(&d, 64);
+    let k: i32 = ma_dag_add_input(&d, 64);
+    let m0: i32 = ma_dag_add_op(&d, MA_OP_MUL(), re, k, 64, 0);
+    let m1: i32 = ma_dag_add_op(&d, MA_OP_MUL(), m0, im, 64, 0);
+    let a0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), m1, k, 64, 0);
+    let m2: i32 = ma_dag_add_op(&d, MA_OP_MUL(), a0, k, 64, 0);
+    let m3: i32 = ma_dag_add_op(&d, MA_OP_MUL(), m2, k, 64, 0);
+    let _o: i32 = ma_dag_add_op(&d, MA_OP_ADD(), m3, im, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+fn hwt2_m0_prism_opt_pipelined(prof: MicroarchProfile) i64 {
+    // 4-lane pipelined complex S21 + word hash (8 independent imuls)
+    let d: MaDag = ma_dag_new(65536, 1000);
+    d.is_loop_carried = 1;
+    let x0: i32 = ma_dag_add_input(&d, 64);
+    let x1: i32 = ma_dag_add_input(&d, 64);
+    let x2: i32 = ma_dag_add_input(&d, 64);
+    let x3: i32 = ma_dag_add_input(&d, 64);
+    let k: i32 = ma_dag_add_input(&d, 64);
+    let m0: i32 = ma_dag_add_op(&d, MA_OP_MUL(), x0, k, 64, 0);
+    let m1: i32 = ma_dag_add_op(&d, MA_OP_MUL(), x1, k, 64, 0);
+    let m2: i32 = ma_dag_add_op(&d, MA_OP_MUL(), x2, k, 64, 0);
+    let m3: i32 = ma_dag_add_op(&d, MA_OP_MUL(), x3, k, 64, 0);
+    let _a0: i32 = ma_dag_add_op(&d, MA_OP_ADD(), m0, m1, 64, 1);
+    let _a1: i32 = ma_dag_add_op(&d, MA_OP_ADD(), m2, m3, 64, 1);
+    return hwt2_m0_eval_dag(&d, prof);
+}
+
+// ── build full 16-workload dataset ───────────────────────────────────────────
+
+fn hwt2_build_dataset(
+    prof: MicroarchProfile,
+    phys: HwCal2PhysParams,
+    ns: ArrayList[i64]
+) HwCal2Dataset {
+    let ds: HwCal2Dataset = hwcal2_dataset_new();
+
+    // 0 (Calib, Pair 0, v0): 4 pipelined independent 64-bit imuls (*45, *53, *85, *117)
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 0, .pair_group_id = 0, .variant_id = 0,
+        .category = HWCAL2_CAT_COMPUTE(), .is_held_out = 0, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 5, .mul_ops = 4, .div_ops = 0, .load_ops = 0, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 2, .dep_mul_steps = 1, .dep_div_steps = 0,
+        .working_set_bytes = 4096, .bytes_per_iter = 0, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 1,
+        .mispred_bps = 0, .peak_live_gpr = 8,
+        .m0_pred_mcyc = hwt2_m0_mul_chain(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[0],
+    }, phys);
+
+    // 1 (Calib, Pair 0, v1): 4 multi-step shift-add expansions (16 ALU/shift uops, depth 7)
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 1, .pair_group_id = 0, .variant_id = 1,
+        .category = HWCAL2_CAT_COMPUTE(), .is_held_out = 0, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 20, .mul_ops = 0, .div_ops = 0, .load_ops = 0, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 7, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 4096, .bytes_per_iter = 0, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 1,
+        .mispred_bps = 0, .peak_live_gpr = 9,
+        .m0_pred_mcyc = hwt2_m0_shiftadd_chain(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[1],
+    }, phys);
+
+    // 2 (Calib, Pair 1, v0): 8-step serial ALU dependency chain
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 2, .pair_group_id = 1, .variant_id = 0,
+        .category = HWCAL2_CAT_DEP_CHAIN(), .is_held_out = 0, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 14, .mul_ops = 0, .div_ops = 0, .load_ops = 0, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 8, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 4096, .bytes_per_iter = 0, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 1,
+        .mispred_bps = 0, .peak_live_gpr = 6,
+        .m0_pred_mcyc = hwt2_m0_dep_serial(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[2],
+    }, phys);
+
+    // 3 (Calib, Pair 1, v1): 4-accumulator unrolled ALU (depth 2, throughput-bound)
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 3, .pair_group_id = 1, .variant_id = 1,
+        .category = HWCAL2_CAT_DEP_CHAIN(), .is_held_out = 0, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 12, .mul_ops = 0, .div_ops = 0, .load_ops = 0, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 2, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 4096, .bytes_per_iter = 0, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 1,
+        .mispred_bps = 0, .peak_live_gpr = 8,
+        .m0_pred_mcyc = hwt2_m0_dep_unrolled(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[3],
+    }, phys);
+
+    // 4 (Calib, Pair 2, v0): 50% unpredictable branch max(x, y)
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 4, .pair_group_id = 2, .variant_id = 0,
+        .category = HWCAL2_CAT_BRANCH(), .is_held_out = 0, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 3, .mul_ops = 0, .div_ops = 0, .load_ops = 2, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 2, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 16777216, .bytes_per_iter = 16, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 6,
+        .mispred_bps = 5000, .peak_live_gpr = 6,
+        .m0_pred_mcyc = hwt2_m0_branch_slow(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[4],
+    }, phys);
+
+    // 5 (Calib, Pair 2, v1): branchless mask select max(x, y)
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 5, .pair_group_id = 2, .variant_id = 1,
+        .category = HWCAL2_CAT_BRANCH(), .is_held_out = 0, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 5, .mul_ops = 0, .div_ops = 0, .load_ops = 2, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 2, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 16777216, .bytes_per_iter = 16, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 6,
+        .mispred_bps = 0, .peak_live_gpr = 6,
+        .m0_pred_mcyc = hwt2_m0_branchless_fast(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[5],
+    }, phys);
+
+    // 6 (Held-Out Core, Pair 3, v0): 64 MiB AoS 64B struct, coprime random DRAM stride
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 6, .pair_group_id = 3, .variant_id = 0,
+        .category = HWCAL2_CAT_MEMORY(), .is_held_out = 1, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 3, .mul_ops = 0, .div_ops = 0, .load_ops = 1, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 1, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 67108864, .bytes_per_iter = 64, .stride_kind = MA_STRIDE_RANDOM(), .mlp_factor = 8,
+        .mispred_bps = 0, .peak_live_gpr = 6,
+        .m0_pred_mcyc = hwt2_m0_aos_dram(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[6],
+    }, phys);
+
+    // 7 (Held-Out Core, Pair 3, v1): 8 MiB SoA 8B contiguous unit stride
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 7, .pair_group_id = 3, .variant_id = 1,
+        .category = HWCAL2_CAT_MEMORY(), .is_held_out = 1, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 2, .mul_ops = 0, .div_ops = 0, .load_ops = 1, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 1, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 8388608, .bytes_per_iter = 8, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 8,
+        .mispred_bps = 0, .peak_live_gpr = 5,
+        .m0_pred_mcyc = hwt2_m0_soa_unit(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[7],
+    }, phys);
+
+    // 8 (Held-Out Core, Pair 4, v0): 18 live GPRs forcing stack spills + store-forwarding
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 8, .pair_group_id = 4, .variant_id = 0,
+        .category = HWCAL2_CAT_REG_PRESSURE(), .is_held_out = 1, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 18, .mul_ops = 0, .div_ops = 0, .load_ops = 0, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 9, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 4096, .bytes_per_iter = 0, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 1,
+        .mispred_bps = 0, .peak_live_gpr = 18,
+        .m0_pred_mcyc = hwt2_m0_regspill(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[8],
+    }, phys);
+
+    // 9 (Held-Out Core, Pair 4, v1): 6 live staged GPRs, zero spills
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 9, .pair_group_id = 4, .variant_id = 1,
+        .category = HWCAL2_CAT_REG_PRESSURE(), .is_held_out = 1, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 10, .mul_ops = 0, .div_ops = 0, .load_ops = 0, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 5, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 4096, .bytes_per_iter = 0, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 1,
+        .mispred_bps = 0, .peak_live_gpr = 6,
+        .m0_pred_mcyc = hwt2_m0_regstaged(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[9],
+    }, phys);
+
+    // 10 (Held-Out Core, Pair 5, v0): 4x hardware 64-bit idiv (% 65521)
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 10, .pair_group_id = 5, .variant_id = 0,
+        .category = HWCAL2_CAT_PORT_CONTENTION(), .is_held_out = 1, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 10, .mul_ops = 1, .div_ops = 4, .load_ops = 0, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 4, .dep_mul_steps = 1, .dep_div_steps = 1,
+        .working_set_bytes = 4096, .bytes_per_iter = 0, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 1,
+        .mispred_bps = 0, .peak_live_gpr = 9,
+        .m0_pred_mcyc = hwt2_m0_div4x(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[10],
+    }, phys);
+
+    // 11 (Held-Out Core, Pair 5, v1): 4x Barrett reciprocal mul+shr+sub
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 11, .pair_group_id = 5, .variant_id = 1,
+        .category = HWCAL2_CAT_PORT_CONTENTION(), .is_held_out = 1, .is_new_prism_ho = 0,
+        .trip_count = 1000,
+        .alu_uops = 22, .mul_ops = 9, .div_ops = 0, .load_ops = 0, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 4, .dep_mul_steps = 2, .dep_div_steps = 0,
+        .working_set_bytes = 4096, .bytes_per_iter = 0, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 1,
+        .mispred_bps = 0, .peak_live_gpr = 10,
+        .m0_pred_mcyc = hwt2_m0_barrett4x(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[11],
+    }, phys);
+
+    // 12 (Held-Out PrismStudio, Pair 6, v0): 64B AoS Mask DRC spatial check, strided + branchy
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 12, .pair_group_id = 6, .variant_id = 0,
+        .category = HWCAL2_CAT_PRISM_SPATIAL(), .is_held_out = 1, .is_new_prism_ho = 1,
+        .trip_count = 1000,
+        .alu_uops = 8, .mul_ops = 2, .div_ops = 0, .load_ops = 1, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 3, .dep_mul_steps = 1, .dep_div_steps = 0,
+        .working_set_bytes = 67108864, .bytes_per_iter = 64, .stride_kind = MA_STRIDE_RANDOM(), .mlp_factor = 6,
+        .mispred_bps = 2500, .peak_live_gpr = 10,
+        .m0_pred_mcyc = hwt2_m0_prism_drc_aos(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[12],
+    }, phys);
+
+    // 13 (Held-Out PrismStudio, Pair 6, v1): 16B SoA Mask DRC bbox stream, unit stride + branchless
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 13, .pair_group_id = 6, .variant_id = 1,
+        .category = HWCAL2_CAT_PRISM_SPATIAL(), .is_held_out = 1, .is_new_prism_ho = 1,
+        .trip_count = 1000,
+        .alu_uops = 10, .mul_ops = 2, .div_ops = 0, .load_ops = 2, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 3, .dep_mul_steps = 0, .dep_div_steps = 0,
+        .working_set_bytes = 8388608, .bytes_per_iter = 16, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 8,
+        .mispred_bps = 0, .peak_live_gpr = 8,
+        .m0_pred_mcyc = hwt2_m0_prism_drc_soa(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[13],
+    }, phys);
+
+    // 14 (Held-Out PrismStudio, Pair 7, v0): serial complex S21 cascade + byte FNV hash
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 14, .pair_group_id = 7, .variant_id = 0,
+        .category = HWCAL2_CAT_PRISM_OPT_HASH(), .is_held_out = 1, .is_new_prism_ho = 1,
+        .trip_count = 1000,
+        .alu_uops = 14, .mul_ops = 6, .div_ops = 0, .load_ops = 2, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 6, .dep_mul_steps = 4, .dep_div_steps = 0,
+        .working_set_bytes = 65536, .bytes_per_iter = 16, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 4,
+        .mispred_bps = 0, .peak_live_gpr = 10,
+        .m0_pred_mcyc = hwt2_m0_prism_opt_serial(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[14],
+    }, phys);
+
+    // 15 (Held-Out PrismStudio, Pair 7, v1): 4-lane pipelined complex S21 + 8B word hash
+    hwcal2_add_sample(&ds, HwCal2Sample{
+        .workload_id = 15, .pair_group_id = 7, .variant_id = 1,
+        .category = HWCAL2_CAT_PRISM_OPT_HASH(), .is_held_out = 1, .is_new_prism_ho = 1,
+        .trip_count = 1000,
+        .alu_uops = 12, .mul_ops = 6, .div_ops = 0, .load_ops = 2, .store_ops = 0, .branch_ops = 1,
+        .dep_alu_steps = 2, .dep_mul_steps = 1, .dep_div_steps = 0,
+        .working_set_bytes = 65536, .bytes_per_iter = 16, .stride_kind = MA_STRIDE_UNIT(), .mlp_factor = 4,
+        .mispred_bps = 0, .peak_live_gpr = 11,
+        .m0_pred_mcyc = hwt2_m0_prism_opt_pipelined(prof), .m1_pred_mcyc = 0, .m2_pred_mcyc = 0,
+        .measured_ns = ns.data[15],
+    }, phys);
+
+    return ds;
+}
+
+fn hwt2_print_summary(tag: []u8, s: HwCal2SubsetSummary) void {
+    _zag_print(tag);
+    _zag_print(" model=");
+    _zag_print(hwcal2_model_name(s.model_id));
+    _zag_print(" samples=");
+    _zag_print(_zag_i64_to_str(s.sample_count as i64));
+    _zag_print(" scale_x10000=");
+    _zag_print(_zag_i64_to_str(s.scale_used_x10000));
+    _zag_print(" mape_bps=");
+    _zag_print(_zag_i64_to_str(s.mape_bps));
+    _zag_print(" worst_dev_bps=");
+    _zag_print(_zag_i64_to_str(s.worst_dev_bps));
+    _zag_print(" worst_wid=");
+    _zag_print(_zag_i64_to_str(s.worst_workload_id as i64));
+    _zag_print(" rank_acc_bps=");
+    _zag_print(_zag_i64_to_str(s.rank_accuracy_bps));
+    _zag_print(" decision_acc_bps=");
+    _zag_print(_zag_i64_to_str(s.decision_accuracy_bps));
+    _zag_print(" decision_ok=");
+    _zag_print(_zag_i64_to_str(s.decision_groups_correct as i64));
+    _zag_print("/");
+    _zag_print(_zag_i64_to_str(s.decision_groups_total as i64));
+    _zag_print(" dominant_factor=");
+    _zag_println(hwcal2_factor_name(s.dominant_factor));
+}
+
+fn hwt2_print_comparison(cmp: HwCal2Comparison) void {
+    hwt2_print_summary("HWCAL2_CALIB", cmp.m0.calib);
+    hwt2_print_summary("HWCAL2_CALIB", cmp.m1.calib);
+    hwt2_print_summary("HWCAL2_CALIB", cmp.m2.calib);
+    hwt2_print_summary("HWCAL2_HO_CORE6", cmp.m0.held_out_core);
+    hwt2_print_summary("HWCAL2_HO_CORE6", cmp.m1.held_out_core);
+    hwt2_print_summary("HWCAL2_HO_CORE6", cmp.m2.held_out_core);
+    hwt2_print_summary("HWCAL2_HO_ALL10", cmp.m0.held_out_all);
+    hwt2_print_summary("HWCAL2_HO_ALL10", cmp.m1.held_out_all);
+    hwt2_print_summary("HWCAL2_HO_ALL10", cmp.m2.held_out_all);
+    _zag_print("HWCAL2_DELTA mape_drop_m0_to_m2_bps=");
+    _zag_print(_zag_i64_to_str(cmp.mape_reduction_m0_to_m2_bps));
+    _zag_print(" worst_drop_m0_to_m2_bps=");
+    _zag_print(_zag_i64_to_str(cmp.worst_reduction_m0_to_m2_bps));
+    _zag_print(" m2_beats_m0=");
+    _zag_print(_zag_i64_to_str(cmp.m2_beats_m0_mape as i64));
+    _zag_print(" m2_beats_m1=");
+    _zag_println(_zag_i64_to_str(cmp.m2_beats_m1_mape as i64));
+}
+
+fn main() i32 {
+    let prof: MicroarchProfile = ma_profile_golden_cove();
+    let phys: HwCal2PhysParams = hwcal2_default_x86_phys();
+
+    // Live empirical ingestion mode: `--ingest <ns0> <ns1> ... <ns15>`
+    let argc: i32 = _zag_argc();
+    if (argc >= 18 && @strEq(_zag_arg(1), "--ingest")) {
+        let meas: ArrayList[i64] = make[i64](16);
+        let idx: i32 = 0;
+        while (idx < 16) {
+            let ok: i32 = 0;
+            let v: i64 = hwt2_parse_i64(_zag_arg(2 + idx), &ok);
+            if (ok != 1) {
+                _zag_println("HWCAL2_INGEST_ERROR invalid_ns_argument");
+                free[i64](&meas);
+                return 1;
+            }
+            push[i64](&meas, v);
+            idx = idx + 1;
+        }
+        let ds: HwCal2Dataset = hwt2_build_dataset(prof, phys, meas);
+        let cmp: HwCal2Comparison = hwcal2_compare_all(ds, phys);
+        hwt2_print_comparison(cmp);
+        hwcal2_dataset_free(&ds);
+        free[i64](&meas);
+        return 0;
+    }
+
+    // Default deterministic self-test mode (14 assertions: M0/M1/M2 physics,
+    // strict zero held-out leakage, ranking & decision accuracy, 16-sample split)
+    let fails: i32 = 0;
+
+    // Realistic ~2.50 GHz OoO silicon reference timings (ns per 1,000 iters)
+    let synth_ns: ArrayList[i64] = make[i64](16);
+    // Calibration (Pairs 0..2, indices 0..5):
+    push[i64](&synth_ns, 2000);   // 0: 4 pipelined imuls (~5c/iter @ 2.5GHz)
+    push[i64](&synth_ns, 2900);   // 1: 4 multi-step shift-adds (~7.2c/iter)
+    push[i64](&synth_ns, 3300);   // 2: 8-step serial dep chain (~8.2c/iter)
+    push[i64](&synth_ns, 1400);   // 3: 4-acc unrolled (~3.5c/iter)
+    push[i64](&synth_ns, 4200);   // 4: 50% branch mispred (~10.5c/iter)
+    push[i64](&synth_ns, 1000);   // 5: branchless mask (~2.5c/iter)
+    // Unseen Held-Out Core (Pairs 3..5, indices 6..11):
+    push[i64](&synth_ns, 10500);  // 6: AoS 64B random DRAM with ~8x MLP (~26c/iter)
+    push[i64](&synth_ns, 550);    // 7: SoA 8B unit stride (~1.4c/iter)
+    push[i64](&synth_ns, 8800);   // 8: 18-live spilling (~22c/iter)
+    push[i64](&synth_ns, 2100);   // 9: 6-live staged (~5.2c/iter)
+    push[i64](&synth_ns, 29000);  // 10: 4x 64-bit idiv (~72c/iter)
+    push[i64](&synth_ns, 4400);   // 11: 4x Barrett recip (~11c/iter)
+    // Unseen Held-Out PrismStudio / Spatial / Hash (Pairs 6..7, indices 12..15):
+    push[i64](&synth_ns, 14200);  // 12: Prism DRC AoS strided + branchy (~35c/iter)
+    push[i64](&synth_ns, 1600);   // 13: Prism DRC SoA unit + branchless (~4c/iter)
+    push[i64](&synth_ns, 7400);   // 14: Prism Optical S21 serial + byte hash (~18.5c/iter)
+    push[i64](&synth_ns, 2600);   // 15: Prism Optical S21 pipelined + word hash (~6.5c/iter)
+
+    let ds: HwCal2Dataset = hwt2_build_dataset(prof, phys, synth_ns);
+    let cmp: HwCal2Comparison = hwcal2_compare_all(ds, phys);
+
+    hwt2_check((ds.samples.len == 16) as i32,
+        "dataset contains all 16 workloads (6 calib + 6 core HO + 4 Prism HO)", &fails);
+    hwt2_check((cmp.m0.fit.calib_count == 6 && cmp.m1.fit.calib_count == 6 && cmp.m2.fit.calib_count == 6) as i32,
+        "all 3 models fit strictly on exactly 6 calibration samples", &fails);
+    hwt2_check((cmp.m2.held_out_core.sample_count == 6 && cmp.m2.held_out_all.sample_count == 10) as i32,
+        "held-out partitions contain 6 core and 10 total unseen samples", &fails);
+    hwt2_check((cmp.m0.calib.decision_groups_correct < 3) as i32,
+        "M0 static model reproduces Pair 0 mul_const_chain decision miss", &fails);
+    hwt2_check((cmp.m1.calib.decision_groups_correct == 3 && cmp.m2.calib.decision_groups_correct == 3) as i32,
+        "M1 and M2 fix Pair 0 pipelined imul decision (3/3 calib decision accuracy)", &fails);
+    hwt2_check((cmp.m2.held_out_all.decision_groups_total == 5 &&
+                cmp.m2.held_out_all.decision_groups_correct == 5 &&
+                cmp.m2.held_out_all.decision_accuracy_bps == 10000) as i32,
+        "M2 achieves 100% (5/5) decision accuracy on all unseen held-out pairs", &fails);
+    hwt2_check((cmp.m2_beats_m0_mape == 1 && cmp.m2_beats_m1_mape == 1) as i32,
+        "M2 strictly reduces unseen held-out MAPE below both M0 and M1", &fails);
+    hwt2_check((cmp.m2_beats_m0_worst == 1) as i32,
+        "M2 strictly reduces unseen worst-case deviation below M0", &fails);
+    hwt2_check((cmp.m2.held_out_all.mape_bps < 2500) as i32,
+        "M2 achieves < 25% held-out MAPE on realistic OoO timings", &fails);
+    hwt2_check((cmp.m2.held_out_all.rank_accuracy_bps >= 9000) as i32,
+        "M2 achieves >= 90% pairwise ranking accuracy across C(10,2)=45 unseen pairs", &fails);
+
+    // STRICT ZERO-LEAKAGE PROOF: Perturb ALL 10 held-out measured_ns by 10x and
+    // verify M0, M1, and M2 fitted scales remain 100% BIT-IDENTICAL!
+    let pert_ns: ArrayList[i64] = make[i64](16);
+    let i: i32 = 0;
+    while (i < 16) {
+        let v: i64 = synth_ns.data[i];
+        if (i >= 6) { v = v * 10; }
+        push[i64](&pert_ns, v);
+        i = i + 1;
+    }
+    let ds_pert: HwCal2Dataset = hwt2_build_dataset(prof, phys, pert_ns);
+    let f0p: HwCal2ScaleFit = hwcal2_fit_scale(ds_pert, HWCAL2_MODEL_M0());
+    let f1p: HwCal2ScaleFit = hwcal2_fit_scale(ds_pert, HWCAL2_MODEL_M1());
+    let f2p: HwCal2ScaleFit = hwcal2_fit_scale(ds_pert, HWCAL2_MODEL_M2());
+
+    hwt2_check((f0p.median_cyc_per_ns_x10000 == cmp.m0.fit.median_cyc_per_ns_x10000 &&
+                f0p.wls_cyc_per_ns_x10000 == cmp.m0.fit.wls_cyc_per_ns_x10000) as i32,
+        "ZERO LEAKAGE M0: 10x held-out perturbation leaves fitted scale bit-identical", &fails);
+    hwt2_check((f1p.median_cyc_per_ns_x10000 == cmp.m1.fit.median_cyc_per_ns_x10000 &&
+                f1p.wls_cyc_per_ns_x10000 == cmp.m1.fit.wls_cyc_per_ns_x10000) as i32,
+        "ZERO LEAKAGE M1: 10x held-out perturbation leaves fitted scale bit-identical", &fails);
+    hwt2_check((f2p.median_cyc_per_ns_x10000 == cmp.m2.fit.median_cyc_per_ns_x10000 &&
+                f2p.wls_cyc_per_ns_x10000 == cmp.m2.fit.wls_cyc_per_ns_x10000) as i32,
+        "ZERO LEAKAGE M2: 10x held-out perturbation leaves fitted scale bit-identical", &fails);
+    hwt2_check((cmp.m2.held_out_all.dominant_factor >= HWCAL2_FAC_ILP() &&
+                cmp.m2.held_out_all.dominant_factor <= HWCAL2_FAC_PORT_CONTENTION()) as i32,
+        "dominant residual factor validly classified", &fails);
+
+    hwt2_print_comparison(cmp);
+
+    hwcal2_dataset_free(&ds_pert);
+    hwcal2_dataset_free(&ds);
+    free[i64](&pert_ns);
+    free[i64](&synth_ns);
+
+    if (fails == 0) {
+        _zag_println("freedom_hw_calibration_v2: pass=14 fail=0");
+    }
+    return fails;
+}

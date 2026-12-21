@@ -1,0 +1,430 @@
+// tests/superopt_foundation_oracle.zag — differential oracle for Foundation 5:
+// proof-checked, dead-flag-guarded x86-64 native superoptimizer.
+//
+// Verifies:
+//   1. Exhaustive/boundary equivalence between unoptimized and optimized x86-64
+//      machine code via real ELF execution (`encode` + `write_elf_exec` + `_zag_exec_cmd`).
+//   2. Flag-preservation and safety negative cases (SETCC, Jcc, LABEL, CALL, JMP,
+//      RET, SYSCALL, IMUL/IDIV non-killers, end-of-stream, aliasing, RSP, shift>=64,
+//      INT32_MIN displacement overflow).
+//   3. Forged-certificate rejection across all certificate fields and witnesses.
+//   4. Measurable instruction-count & byte-size reduction on a realistic kernel
+//      through the full `optimize()` + `peephole()` pipeline.
+
+@import("../selfhost/native/isa.zag")
+@import("../selfhost/native/x86.zag")
+@import("../selfhost/native/elf.zag")
+@import("../selfhost/native/optimize.zag")
+@import("../selfhost/native/peephole.zag")
+
+fn so_oracle_run_elf_equiv(tag: []u8, prog: ArrayList[Instr], opt: ArrayList[Instr]) i32 {
+    let bytes_orig: ArrayList[u8] = encode(prog);
+    let bytes_opt: ArrayList[u8] = encode(opt);
+
+    let p0: []u8 = _zag_str_concat("/tmp/so_f5_", tag);
+    let p_orig: []u8 = _zag_str_concat(p0, "_orig");
+    let p_opt: []u8 = _zag_str_concat(p0, "_opt");
+
+    let rw0: i32 = write_elf_exec(p_orig, bytes_orig, 0);
+    let rw1: i32 = write_elf_exec(p_opt, bytes_opt, 0);
+    if (rw0 != 0 || rw1 != 0) {
+        free[u8](&bytes_orig);
+        free[u8](&bytes_opt);
+        return 0;
+    }
+
+    let rc_orig: i32 = _zag_exec_cmd(p_orig);
+    let rc_opt: i32 = _zag_exec_cmd(p_opt);
+
+    free[u8](&bytes_orig);
+    free[u8](&bytes_opt);
+    if (rc_orig != rc_opt) { return 0; }
+    return 1;
+}
+
+// Wrap a test body operating on R_RDI() and R_RSI() into a full _start ELF program
+// that loads boundary inputs (x, y), executes the body, kills flags via cmp,
+// folds both (rdi, rsi) into a 0..255 exit code, and exits via syscall 60.
+fn so_oracle_build_prog(x: i64, y: i64, body: ArrayList[Instr]) ArrayList[Instr] {
+    let p: ArrayList[Instr] = make[Instr](len[Instr](body) + 16);
+    push[Instr](&p, i_mov_imm(R_RDI(), x));
+    push[Instr](&p, i_mov_imm(R_RSI(), y));
+    let i: i32 = 0;
+    while (i < len[Instr](body)) {
+        push[Instr](&p, get[Instr](body, i));
+        i = i + 1;
+    }
+    // Definite flag killer so dead-flag rewrites in body are eligible.
+    push[Instr](&p, i_cmp(R_RDI(), R_RSI()));
+    // Hash both rdi and rsi into exit code (rdi ^ (rsi * 3)) & 255 so any
+    // clobbering of either register is caught immediately.
+    push[Instr](&p, i_mov_rr(R_RCX(), R_RSI()));
+    push[Instr](&p, i_add(R_RCX(), R_RSI()));
+    push[Instr](&p, i_add(R_RCX(), R_RSI()));
+    push[Instr](&p, i_xor(R_RDI(), R_RCX()));
+    push[Instr](&p, i_and_imm(R_RDI(), 255));
+    push[Instr](&p, i_mov_imm(R_RAX(), 60));
+    push[Instr](&p, i_syscall());
+    return p;
+}
+
+fn so_oracle_boundary(idx: i32) i64 {
+    if (idx == 0) { return 0; }
+    if (idx == 1) { return 1; }
+    if (idx == 2) { return 0 - 1; }
+    if (idx == 3) { return 42; }
+    if (idx == 4) { return 0 - 42; }
+    if (idx == 5) { return 2147483647; }
+    if (idx == 6) { return 0 - 2147483648; }
+    if (idx == 7) { return 9223372036854775807; }
+    return (0 - 9223372036854775807) - 1;
+}
+
+// ── 1. Rule-by-rule real ELF equivalence + structural reduction ──────────────
+fn test_rules_elf_equiv() i32 {
+    let case_id: i32 = 0;
+    while (case_id < 20) {
+        let body: ArrayList[Instr] = make[Instr](4);
+        let expect_shrink: i32 = 1;
+        if (case_id == 0) {
+            push[Instr](&body, i_mov_rr(R_RDI(), R_RDI()));
+        } else if (case_id == 1) {
+            push[Instr](&body, i_add_imm(R_RDI(), 0));
+        } else if (case_id == 2) {
+            push[Instr](&body, i_sub_imm(R_RDI(), 0));
+        } else if (case_id == 3) {
+            push[Instr](&body, i_and_imm(R_RDI(), 0 - 1));
+        } else if (case_id == 4) {
+            push[Instr](&body, i_and_imm(R_RDI(), 0));
+            expect_shrink = 0; // 1 -> 1 (xor rdi, rdi zero-idiom)
+        } else if (case_id == 5) {
+            push[Instr](&body, i_shr_imm(R_RDI(), 0));
+            push[Instr](&body, i_sar_imm(R_RDI(), 0));
+        } else if (case_id == 6) {
+            push[Instr](&body, i_and(R_RDI(), R_RDI()));
+            push[Instr](&body, i_or(R_RDI(), R_RDI()));
+        } else if (case_id == 7) {
+            push[Instr](&body, i_sub(R_RDI(), R_RDI()));
+            expect_shrink = 0; // 1 -> 1 (xor rdi, rdi zero-idiom)
+        } else if (case_id == 8) {
+            push[Instr](&body, i_neg(R_RDI()));
+            push[Instr](&body, i_neg(R_RDI()));
+        } else if (case_id == 9) {
+            push[Instr](&body, i_add(R_RDI(), R_RSI()));
+            push[Instr](&body, i_sub(R_RDI(), R_RSI()));
+        } else if (case_id == 10) {
+            push[Instr](&body, i_xor(R_RDI(), R_RSI()));
+            push[Instr](&body, i_xor(R_RDI(), R_RSI()));
+        } else if (case_id == 11) {
+            push[Instr](&body, i_and(R_RDI(), R_RSI()));
+            push[Instr](&body, i_and(R_RDI(), R_RSI()));
+        } else if (case_id == 12) {
+            push[Instr](&body, i_xor(R_RDI(), R_RDI()));
+            push[Instr](&body, i_add(R_RDI(), R_RSI()));
+        } else if (case_id == 13) {
+            push[Instr](&body, i_add_imm(R_RDI(), 17));
+            push[Instr](&body, i_sub_imm(R_RDI(), 5));
+        } else if (case_id == 14) {
+            push[Instr](&body, i_and_imm(R_RDI(), 255));
+            push[Instr](&body, i_and_imm(R_RDI(), 15));
+        } else if (case_id == 15) {
+            push[Instr](&body, i_shr_imm(R_RDI(), 3));
+            push[Instr](&body, i_shr_imm(R_RDI(), 5));
+        } else if (case_id == 16) {
+            push[Instr](&body, i_mov_rr(R_RDI(), R_RSI()));
+            push[Instr](&body, i_add_imm(R_RDI(), 24));
+        } else if (case_id == 17) {
+            push[Instr](&body, i_mov_imm(R_RDI(), 100));
+            push[Instr](&body, i_neg(R_RDI()));
+        } else if (case_id == 18) {
+            push[Instr](&body, i_mov_imm(R_RDI(), 0));
+            push[Instr](&body, i_or(R_RDI(), R_RSI()));
+        } else {
+            // Strength reduction: mov rdx, 2 ; imul rdi, rdx -> mov rdx, 2 ; add rdi, rdi
+            push[Instr](&body, i_mov_imm(R_RDX(), 2));
+            push[Instr](&body, i_imul(R_RDI(), R_RDX()));
+            expect_shrink = 0;
+        }
+
+        // Verify across boundary inputs via real ELF execution
+        let b: i32 = 0;
+        while (b < 9) {
+            let x: i64 = so_oracle_boundary(b);
+            let y: i64 = so_oracle_boundary((b + 3) % 9);
+            let prog: ArrayList[Instr] = so_oracle_build_prog(x, y, body);
+            let opt: ArrayList[Instr] = superopt_optimize(prog);
+
+            if (expect_shrink == 1 && len[Instr](opt) >= len[Instr](prog)) {
+                free[Instr](&opt);
+                free[Instr](&prog);
+                free[Instr](&body);
+                return 100 + case_id;
+            }
+            if (case_id == 19) {
+                // Ensure imul was replaced by add rdi, rdi (no K_IMUL_RR remaining)
+                let k: i32 = 0;
+                while (k < len[Instr](opt)) {
+                    if (get[Instr](opt, k).kind == K_IMUL_RR()) {
+                        free[Instr](&opt);
+                        free[Instr](&prog);
+                        free[Instr](&body);
+                        return 199;
+                    }
+                    k = k + 1;
+                }
+            }
+            if (so_oracle_run_elf_equiv("rule", prog, opt) == 0) {
+                free[Instr](&opt);
+                free[Instr](&prog);
+                free[Instr](&body);
+                return 200 + case_id;
+            }
+            free[Instr](&opt);
+            free[Instr](&prog);
+            b = b + 1;
+        }
+        free[Instr](&body);
+        case_id = case_id + 1;
+    }
+    return 0;
+}
+
+// ── 2. Flag-preservation & safety negative cases ─────────────────────────────
+fn test_negative_guards() i32 {
+    // 2a. SETCC flag reader blocks rewrite
+    let s1: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s1, i_neg(R_RAX()));
+    push[Instr](&s1, i_neg(R_RAX()));
+    push[Instr](&s1, i_setcc(R_RCX(), CC_E()));
+    push[Instr](&s1, i_cmp(R_RBX(), R_RBX()));
+    let o1: ArrayList[Instr] = superopt_optimize(s1);
+    if (len[Instr](o1) != 4) { return 301; }
+    free[Instr](&o1); free[Instr](&s1);
+
+    // 2b. Conditional branch (Jcc) blocks rewrite
+    let s2: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s2, i_add_imm(R_RAX(), 0));
+    push[Instr](&s2, i_je(1));
+    push[Instr](&s2, i_cmp(R_RBX(), R_RBX()));
+    let o2: ArrayList[Instr] = superopt_optimize(s2);
+    if (len[Instr](o2) != 3) { return 302; }
+    free[Instr](&o2); free[Instr](&s2);
+
+    // 2c. LABEL barrier blocks rewrite even when cmp follows the label
+    let s3: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s3, i_xor(R_RAX(), R_RCX()));
+    push[Instr](&s3, i_xor(R_RAX(), R_RCX()));
+    push[Instr](&s3, i_label(42));
+    push[Instr](&s3, i_cmp(R_RBX(), R_RBX()));
+    let o3: ArrayList[Instr] = superopt_optimize(s3);
+    if (len[Instr](o3) != 4) { return 303; }
+    free[Instr](&o3); free[Instr](&s3);
+
+    // 2d. End-of-stream blocks dead-flag rewrite
+    let s4: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s4, i_neg(R_RAX()));
+    push[Instr](&s4, i_neg(R_RAX()));
+    let o4: ArrayList[Instr] = superopt_optimize(s4);
+    if (len[Instr](o4) != 2) { return 304; }
+    free[Instr](&o4); free[Instr](&s4);
+
+    // 2e. IMUL / IDIV are NOT definite full-flag killers (must block rewrite)
+    let s5: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s5, i_add_imm(R_RAX(), 0));
+    push[Instr](&s5, i_imul(R_RBX(), R_RCX()));
+    push[Instr](&s5, i_cmp(R_RBX(), R_RBX()));
+    let o5: ArrayList[Instr] = superopt_optimize(s5);
+    if (len[Instr](o5) != 3) { return 305; }
+    free[Instr](&o5); free[Instr](&s5);
+
+    // 2f. CALL / RET / SYSCALL barriers block rewrite
+    let s6: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s6, i_add_imm(R_RAX(), 0));
+    push[Instr](&s6, i_ret());
+    let o6: ArrayList[Instr] = superopt_optimize(s6);
+    if (len[Instr](o6) != 2) { return 306; }
+    free[Instr](&o6); free[Instr](&s6);
+
+    // 2g. Aliasing (dst == src) on add;sub must NOT cancel (2*x - 2*x = 0 != x)
+    let s7: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s7, i_add(R_RAX(), R_RAX()));
+    push[Instr](&s7, i_sub(R_RAX(), R_RAX()));
+    push[Instr](&s7, i_cmp(R_RBX(), R_RBX()));
+    let o7: ArrayList[Instr] = superopt_optimize(s7);
+    if (len[Instr](o7) != 3) { return 307; }
+    free[Instr](&o7); free[Instr](&s7);
+
+    // 2h. RSP exclusion: never rewrite instructions touching R_RSP()
+    let s8: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s8, i_add_imm(R_RSP(), 0));
+    push[Instr](&s8, i_mov_rr(R_RAX(), R_RSP()));
+    push[Instr](&s8, i_add_imm(R_RAX(), 8));
+    push[Instr](&s8, i_cmp(R_RBX(), R_RBX()));
+    let o8: ArrayList[Instr] = superopt_optimize(s8);
+    if (len[Instr](o8) != 4) { return 308; }
+    free[Instr](&o8); free[Instr](&s8);
+
+    // 2i. Shift-combine overflow guard: 40 + 30 = 70 >= 64 must NOT combine
+    let s9: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s9, i_shr_imm(R_RAX(), 40));
+    push[Instr](&s9, i_shr_imm(R_RAX(), 30));
+    push[Instr](&s9, i_cmp(R_RBX(), R_RBX()));
+    let o9: ArrayList[Instr] = superopt_optimize(s9);
+    if (len[Instr](o9) != 3) { return 309; }
+    free[Instr](&o9); free[Instr](&s9);
+
+    // 2j. INT32_MIN negation overflow guard on mov+sub -> lea
+    let s10: ArrayList[Instr] = make[Instr](4);
+    push[Instr](&s10, i_mov_rr(R_RAX(), R_RCX()));
+    push[Instr](&s10, i_sub_imm(R_RAX(), 0 - 2147483648));
+    push[Instr](&s10, i_cmp(R_RBX(), R_RBX()));
+    let o10: ArrayList[Instr] = superopt_optimize(s10);
+    if (len[Instr](o10) != 3) { return 310; }
+    free[Instr](&o10); free[Instr](&s10);
+
+    // 2k. Positive dead-flag through flag-preserving instructions (mov/lea/push/pop)
+    let s11: ArrayList[Instr] = make[Instr](8);
+    push[Instr](&s11, i_neg(R_RAX()));
+    push[Instr](&s11, i_neg(R_RAX()));
+    push[Instr](&s11, i_mov_rr(R_RCX(), R_RDX()));
+    push[Instr](&s11, i_lea(R_RSI(), R_RDX(), 8));
+    push[Instr](&s11, i_cmp(R_RCX(), R_RSI()));
+    let o11: ArrayList[Instr] = superopt_optimize(s11);
+    if (len[Instr](o11) != 3) { return 311; }
+    free[Instr](&o11); free[Instr](&s11);
+
+    return 0;
+}
+
+// ── 3. Forged-certificate rejection ──────────────────────────────────────────
+fn test_forged_certificates() i32 {
+    let seq: ArrayList[Instr] = make[Instr](6);
+    push[Instr](&seq, i_mov_rr(R_RAX(), R_RCX()));
+    push[Instr](&seq, i_add_imm(R_RAX(), 16));
+    push[Instr](&seq, i_mov_rr(R_RDX(), R_RBX()));
+    push[Instr](&seq, i_cmp(R_RDX(), R_RBX()));
+
+    let valid: SuperoptCert = superopt_synthesize_at(seq, 0);
+    if (valid.rule != SO_MOV_ADDSUB_TO_LEA()) { return 400; }
+    if (superopt_verify(seq, 0, valid) != 1) { return 401; }
+
+    // Tamper 1: wrong rule ID
+    let f1: SuperoptCert = valid;
+    f1.rule = SO_DOUBLE_NEG();
+    if (superopt_verify(seq, 0, f1) != 0) { return 402; }
+
+    // Tamper 2: wrong output displacement
+    let f2: SuperoptCert = valid;
+    f2.out0_disp = 32;
+    if (superopt_verify(seq, 0, f2) != 0) { return 403; }
+
+    // Tamper 3: forge needs_dead_flags = 0 on a flag-affecting rule
+    let f3: SuperoptCert = valid;
+    f3.needs_dead_flags = 0;
+    if (superopt_verify(seq, 0, f3) != 0) { return 404; }
+
+    // Tamper 4: flag_kill_idx pointing to flag-preserving mov instead of cmp
+    let f4: SuperoptCert = valid;
+    f4.flag_kill_idx = 2;
+    if (superopt_verify(seq, 0, f4) != 0) { return 405; }
+
+    // Tamper 5: flag_kill_idx out of bounds
+    let f5: SuperoptCert = valid;
+    f5.flag_kill_idx = 4;
+    if (superopt_verify(seq, 0, f5) != 0) { return 406; }
+
+    // Tamper 6: cost_after tampered to >= cost_before
+    let f6: SuperoptCert = valid;
+    f6.cost_after = f6.cost_before;
+    if (superopt_verify(seq, 0, f6) != 0) { return 407; }
+
+    // Tamper 7: input witness mismatch
+    let f7: SuperoptCert = valid;
+    f7.in1_imm = 99;
+    if (superopt_verify(seq, 0, f7) != 0) { return 408; }
+
+    // Tamper 8: output destination forged to RSP
+    let f8: SuperoptCert = valid;
+    f8.out0_dst = R_RSP();
+    if (superopt_verify(seq, 0, f8) != 0) { return 409; }
+
+    // Tamper 9: flag_kill_idx crosses a LABEL barrier
+    let seq_lbl: ArrayList[Instr] = make[Instr](6);
+    push[Instr](&seq_lbl, i_mov_rr(R_RAX(), R_RCX()));
+    push[Instr](&seq_lbl, i_add_imm(R_RAX(), 16));
+    push[Instr](&seq_lbl, i_label(9));
+    push[Instr](&seq_lbl, i_cmp(R_RDX(), R_RBX()));
+    let f9: SuperoptCert = valid;
+    f9.flag_kill_idx = 3;
+    if (superopt_verify(seq_lbl, 0, f9) != 0) { return 410; }
+
+    free[Instr](&seq_lbl);
+    free[Instr](&seq);
+    return 0;
+}
+
+// ── 4. Measurable instruction-count reduction through full pipeline ──────────
+fn test_pipeline_reduction() i32 {
+    let prog: ArrayList[Instr] = make[Instr](40);
+    push[Instr](&prog, i_mov_imm(R_RDI(), 37));
+    push[Instr](&prog, i_mov_imm(R_RSI(), 19));
+    // Redundant & reducible algebraic/bitwise/strength-reduction sequence
+    push[Instr](&prog, i_mov_rr(R_RDI(), R_RDI()));
+    push[Instr](&prog, i_add_imm(R_RDI(), 0));
+    push[Instr](&prog, i_neg(R_RDI()));
+    push[Instr](&prog, i_neg(R_RDI()));
+    push[Instr](&prog, i_xor(R_RDI(), R_RSI()));
+    push[Instr](&prog, i_xor(R_RDI(), R_RSI()));
+    push[Instr](&prog, i_add_imm(R_RDI(), 10));
+    push[Instr](&prog, i_sub_imm(R_RDI(), 10));
+    push[Instr](&prog, i_mov_rr(R_RBX(), R_RDI()));
+    push[Instr](&prog, i_add_imm(R_RBX(), 12));
+    push[Instr](&prog, i_mov_imm(R_RDX(), 2));
+    push[Instr](&prog, i_imul(R_RBX(), R_RDX()));
+    push[Instr](&prog, i_and_imm(R_RBX(), 255));
+    push[Instr](&prog, i_and_imm(R_RBX(), 127));
+    push[Instr](&prog, i_mov_rr(R_RDI(), R_RBX()));
+    push[Instr](&prog, i_cmp(R_RDI(), R_RSI()));
+    push[Instr](&prog, i_mov_imm(R_RAX(), 60));
+    push[Instr](&prog, i_syscall());
+
+    let opt1: ArrayList[Instr] = optimize(prog);
+    let opt2: ArrayList[Instr] = peephole(opt1);
+
+    if (len[Instr](opt2) >= len[Instr](prog) - 8) {
+        free[Instr](&opt2); free[Instr](&opt1); free[Instr](&prog);
+        return 501;
+    }
+
+    let b_orig: ArrayList[u8] = encode(prog);
+    let b_opt: ArrayList[u8] = encode(opt2);
+    if (b_opt.len >= b_orig.len) {
+        free[u8](&b_opt); free[u8](&b_orig);
+        free[Instr](&opt2); free[Instr](&opt1); free[Instr](&prog);
+        return 502;
+    }
+    free[u8](&b_opt);
+    free[u8](&b_orig);
+
+    if (so_oracle_run_elf_equiv("pipe", prog, opt2) == 0) {
+        free[Instr](&opt2); free[Instr](&opt1); free[Instr](&prog);
+        return 503;
+    }
+
+    free[Instr](&opt2);
+    free[Instr](&opt1);
+    free[Instr](&prog);
+    return 0;
+}
+
+fn main() i32 {
+    let rc1: i32 = test_rules_elf_equiv();
+    if (rc1 != 0) { return rc1; }
+    let rc2: i32 = test_negative_guards();
+    if (rc2 != 0) { return rc2; }
+    let rc3: i32 = test_forged_certificates();
+    if (rc3 != 0) { return rc3; }
+    let rc4: i32 = test_pipeline_reduction();
+    if (rc4 != 0) { return rc4; }
+    return 0;
+}

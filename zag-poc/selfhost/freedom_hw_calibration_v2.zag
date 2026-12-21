@@ -1,0 +1,806 @@
+// selfhost/freedom_hw_calibration_v2.zag — Wave 12 Section 9:
+// Physical Out-of-Order (OoO) MLP / LFB Hardware Cost-Model Calibration Engine v2.
+//
+// Compares 3 competing physical cost models on the exact same 16 workloads
+// (6 calibration + 6 original Wave 11 held-out + 4 additional unseen
+// PrismStudio / spatial / hash held-out workloads):
+//
+//   - Model M0 (Wave 8C Static Point-Estimate Baseline):
+//       Uses Wave 8C's `ma_evaluate_dag` (no OoO MLP / LFB overlap on DRAM
+//       misses, full `dram_lat` per miss, latency-only serial `imul`, naive
+//       shift-add latency assumption). Exposed 188.68% held-out MAPE and
+//       +500.32% worst-case error on `mem_aos_64B_strided` in Wave 11.
+//
+//   - Model M1 (Roofline + Throughput-Port Bound):
+//       Distinguishes critical-path latency vs reciprocal throughput:
+//         compute = max(dep_chain_lat, port_bound, total_uops / issue_width)
+//       with pipelined 1-cycle `imul` reciprocal throughput (`imul_tput = 1 cyc`)
+//       vs 3-cycle serial dependent `imul` latency, accurate 64-bit `idiv`
+//       throughput, register spill store-forwarding, and branch misprediction,
+//       while still lacking OoO MLP / LFB miss overlap on DRAM/L3 misses.
+//
+//   - Model M2 (OoO MLP / LFB Overlap + Hardware Stride Prefetcher + Pipelined Throughput):
+//       Adds physical out-of-order Memory-Level Parallelism (MLP) and Line-Fill-
+//       Buffer (LFB) overlap plus hardware stream/stride prefetcher discounting:
+//         eff_miss_lat = (tier_excess_lat / min(lfb_entries, mlp_factor))
+//                        * (prefetch_hit_discount_bps / 10000)
+//       combined with cache-line utilization (unit-stride 8B/64B amortization),
+//       bandwidth roofline, register spill store-forwarding latency, and branch
+//       misprediction penalty.
+//
+// Scientific Discipline (100% pure Zag, deterministic 64-bit integer fixed-point):
+//   1. STRICT ZERO LEAKAGE: Each model fits its linear clock scale factor
+//      (cycles/ns * 10000) STRICTLY on calibration samples (`is_held_out == 0`).
+//      Unseen held-out samples (`is_held_out == 1`) are NEVER inspected during
+//      parameter fitting (verified by 10x perturbation invariance).
+//   2. Evaluates all 3 models identically on:
+//        - Calibration set (`is_held_out == 0`, n = 6)
+//        - Wave 11 core held-out subset (`is_held_out == 1 && is_new_prism_ho == 0`, n = 6)
+//        - Full unseen held-out set (`is_held_out == 1`, n = 10)
+//      reporting MAPE (bps), worst-case deviation (bps + signed error + factor),
+//      pairwise ranking accuracy across all C(n, 2) pairs, and paired decision
+//      accuracy (`argmin(predicted_mcyc)` selects actual fastest measured variant).
+
+@import("freedom_microarch.zag")
+
+// ── fixed-point scales & model IDs ───────────────────────────────────────────
+
+fn HWCAL2_SCALE_UNIT() i64 { return 10000; }  // 1.0000 cycles/ns (1.0000 GHz)
+fn HWCAL2_BPS_UNIT() i64 { return 10000; }    // 100.00% = 10000 bps
+fn HWCAL2_MCYC_UNIT() i64 { return 1000; }    // 1.000 cycle = 1000 mcyc
+
+fn HWCAL2_MODEL_M0() i32 { return 0; }        // Wave 8C static point-estimate
+fn HWCAL2_MODEL_M1() i32 { return 1; }        // Roofline + pipelined throughput-port
+fn HWCAL2_MODEL_M2() i32 { return 2; }        // OoO MLP/LFB + stride prefetch + pipelined
+
+// Workload categories (1..6 match Wave 11; 7..8 add PrismStudio spatial & optical/hash)
+fn HWCAL2_CAT_COMPUTE() i32 { return 1; }
+fn HWCAL2_CAT_DEP_CHAIN() i32 { return 2; }
+fn HWCAL2_CAT_BRANCH() i32 { return 3; }
+fn HWCAL2_CAT_MEMORY() i32 { return 4; }
+fn HWCAL2_CAT_REG_PRESSURE() i32 { return 5; }
+fn HWCAL2_CAT_PORT_CONTENTION() i32 { return 6; }
+fn HWCAL2_CAT_PRISM_SPATIAL() i32 { return 7; }
+fn HWCAL2_CAT_PRISM_OPT_HASH() i32 { return 8; }
+
+// Dominant residual factor IDs
+fn HWCAL2_FAC_ILP() i32 { return 1; }
+fn HWCAL2_FAC_CACHE_MLP() i32 { return 2; }
+fn HWCAL2_FAC_BRANCH_MISPRED() i32 { return 3; }
+fn HWCAL2_FAC_REG_SPILLS() i32 { return 4; }
+fn HWCAL2_FAC_PORT_CONTENTION() i32 { return 5; }
+
+// ── physical microarchitecture parameters ────────────────────────────────────
+
+struct HwCal2PhysParams {
+    issue_width: i64,
+    ports_alu: i64,
+    ports_mul: i64,
+    ports_load: i64,
+    ports_store: i64,
+    imul_lat_mcyc: i64,
+    imul_tput_mcyc: i64,
+    div_lat_mcyc: i64,
+    div_tput_mcyc: i64,
+    gpr_allocatable: i32,
+    spill_fwd_lat_mcyc: i64,
+    branch_mispred_mcyc: i64,
+    l1d_bytes: i64,
+    l1d_lat_mcyc: i64,
+    l2_bytes: i64,
+    l2_lat_mcyc: i64,
+    l3_bytes: i64,
+    l3_lat_mcyc: i64,
+    dram_lat_mcyc: i64,
+    lfb_entries: i32,
+    prefetch_unit_disc_bps: i64,
+    prefetch_const_disc_bps: i64,
+    prefetch_rand_disc_bps: i64,
+    dram_bw_b_per_cyc_x100: i64,
+    l3_bw_b_per_cyc_x100: i64,
+    l2_bw_b_per_cyc_x100: i64,
+}
+
+// Default physical parameters for modern x86-64 OoO server silicon
+// (Intel Broadwell/Skylake/Cascade Lake / Golden Cove class).
+fn hwcal2_default_x86_phys() HwCal2PhysParams {
+    return HwCal2PhysParams{
+        .issue_width = 4,
+        .ports_alu = 4,
+        .ports_mul = 1,
+        .ports_load = 2,
+        .ports_store = 1,
+        .imul_lat_mcyc = 3000,
+        .imul_tput_mcyc = 1000,
+        .div_lat_mcyc = 26000,
+        .div_tput_mcyc = 18000,
+        .gpr_allocatable = 14,
+        .spill_fwd_lat_mcyc = 5000,
+        .branch_mispred_mcyc = 16000,
+        .l1d_bytes = 32768,
+        .l1d_lat_mcyc = 4000,
+        .l2_bytes = 262144,
+        .l2_lat_mcyc = 12000,
+        .l3_bytes = 33554432,
+        .l3_lat_mcyc = 42000,
+        .dram_lat_mcyc = 195000,
+        .lfb_entries = 10,
+        .prefetch_unit_disc_bps = 800,
+        .prefetch_const_disc_bps = 4000,
+        .prefetch_rand_disc_bps = 10000,
+        .dram_bw_b_per_cyc_x100 = 1800,
+        .l3_bw_b_per_cyc_x100 = 3200,
+        .l2_bw_b_per_cyc_x100 = 6400,
+    };
+}
+
+// ── workload specification & dataset ─────────────────────────────────────────
+
+struct HwCal2Sample {
+    workload_id: i32,
+    pair_group_id: i32,
+    variant_id: i32,
+    category: i32,
+    is_held_out: i32,
+    is_new_prism_ho: i32,
+    trip_count: i64,
+    // Lowered instruction mix per iteration
+    alu_uops: i64,
+    mul_ops: i64,
+    div_ops: i64,
+    load_ops: i64,
+    store_ops: i64,
+    branch_ops: i64,
+    // Critical-path dependency chain per iteration
+    dep_alu_steps: i64,
+    dep_mul_steps: i64,
+    dep_div_steps: i64,
+    // Memory & OoO MLP characteristics
+    working_set_bytes: i64,
+    bytes_per_iter: i64,
+    stride_kind: i32,
+    mlp_factor: i32,
+    // Branch & register pressure characteristics
+    mispred_bps: i32,
+    peak_live_gpr: i32,
+    // Pre-evaluated M0 (Wave 8C) prediction + M1 & M2 computed predictions
+    m0_pred_mcyc: i64,
+    m1_pred_mcyc: i64,
+    m2_pred_mcyc: i64,
+    // Real measured wall-clock ns per 1,000 iterations
+    measured_ns: i64,
+}
+
+struct HwCal2Dataset {
+    samples: ArrayList[HwCal2Sample],
+}
+
+struct HwCal2ScaleFit {
+    valid: i32,
+    model_id: i32,
+    calib_count: i32,
+    median_cyc_per_ns_x10000: i64,
+    wls_cyc_per_ns_x10000: i64,
+    min_ratio_x10000: i64,
+    max_ratio_x10000: i64,
+}
+
+struct HwCal2SubsetSummary {
+    valid: i32,
+    model_id: i32,
+    subset_tag: i32,            // 0 = calib, 1 = full held-out (10), 2 = core Wave 11 held-out (6)
+    sample_count: i32,
+    scale_used_x10000: i64,
+    mape_bps: i64,
+    worst_dev_bps: i64,
+    worst_signed_err_bps: i64,
+    worst_workload_id: i32,
+    worst_category: i32,
+    dominant_factor: i32,
+    bias_bps: i64,
+    pairwise_total: i64,
+    pairwise_agreed: i64,
+    rank_accuracy_bps: i64,
+    decision_groups_total: i32,
+    decision_groups_correct: i32,
+    decision_accuracy_bps: i64,
+}
+
+struct HwCal2ModelReport {
+    model_id: i32,
+    fit: HwCal2ScaleFit,
+    calib: HwCal2SubsetSummary,
+    held_out_core: HwCal2SubsetSummary,
+    held_out_all: HwCal2SubsetSummary,
+}
+
+struct HwCal2Comparison {
+    m0: HwCal2ModelReport,
+    m1: HwCal2ModelReport,
+    m2: HwCal2ModelReport,
+    mape_reduction_m0_to_m2_bps: i64,
+    worst_reduction_m0_to_m2_bps: i64,
+    m2_beats_m0_mape: i32,
+    m2_beats_m1_mape: i32,
+    m2_beats_m0_worst: i32,
+}
+
+// ── naming helpers ───────────────────────────────────────────────────────────
+
+fn hwcal2_model_name(model_id: i32) []u8 {
+    if (model_id == HWCAL2_MODEL_M0()) { return "M0_wave8c_static"; }
+    if (model_id == HWCAL2_MODEL_M1()) { return "M1_roofline_tput"; }
+    if (model_id == HWCAL2_MODEL_M2()) { return "M2_ooo_mlp_lfb"; }
+    return "unknown_model";
+}
+
+fn hwcal2_factor_name(fac: i32) []u8 {
+    if (fac == HWCAL2_FAC_ILP()) { return "ilp_dep_chain"; }
+    if (fac == HWCAL2_FAC_CACHE_MLP()) { return "cache_miss_mlp"; }
+    if (fac == HWCAL2_FAC_BRANCH_MISPRED()) { return "branch_mispredict"; }
+    if (fac == HWCAL2_FAC_REG_SPILLS()) { return "register_spills"; }
+    if (fac == HWCAL2_FAC_PORT_CONTENTION()) { return "port_contention"; }
+    return "unknown";
+}
+
+fn hwcal2_classify_factor(s: HwCal2Sample, phys: HwCal2PhysParams) i32 {
+    if (s.mispred_bps >= 1000 || s.category == HWCAL2_CAT_BRANCH()) {
+        return HWCAL2_FAC_BRANCH_MISPRED();
+    }
+    if (s.peak_live_gpr > phys.gpr_allocatable || s.category == HWCAL2_CAT_REG_PRESSURE()) {
+        return HWCAL2_FAC_REG_SPILLS();
+    }
+    if (s.working_set_bytes > phys.l2_bytes || s.category == HWCAL2_CAT_MEMORY() ||
+        s.category == HWCAL2_CAT_PRISM_SPATIAL()) {
+        return HWCAL2_FAC_CACHE_MLP();
+    }
+    if (s.div_ops > 0 || s.mul_ops >= 4 || s.category == HWCAL2_CAT_PORT_CONTENTION()) {
+        return HWCAL2_FAC_PORT_CONTENTION();
+    }
+    return HWCAL2_FAC_ILP();
+}
+
+// ── overflow-safe fixed-point arithmetic ─────────────────────────────────────
+
+fn hwcal2_ratio_x10000(predicted_mcyc: i64, measured_ns: i64) i64 {
+    if (predicted_mcyc <= 0 || measured_ns <= 0) { return 0; }
+    let q: i64 = predicted_mcyc / measured_ns;
+    let r: i64 = predicted_mcyc % measured_ns;
+    let res: i64 = (q * 10) + ((r * 10 + (measured_ns / 2)) / measured_ns);
+    if (res < 1) { return 1; }
+    return res;
+}
+
+fn hwcal2_ns_to_mcyc(measured_ns: i64, scale_x10000: i64) i64 {
+    if (measured_ns <= 0 || scale_x10000 <= 0) { return 0; }
+    let q: i64 = measured_ns / 10;
+    let r: i64 = measured_ns % 10;
+    let res: i64 = (q * scale_x10000) + ((r * scale_x10000 + 5) / 10);
+    if (res < 1) { return 1; }
+    return res;
+}
+
+fn hwcal2_sort_i64(arr: *ArrayList[i64]) void {
+    let n: i32 = arr.*.len;
+    let i: i32 = 1;
+    while (i < n) {
+        let key: i64 = arr.*.data[i];
+        let j: i32 = i - 1;
+        while (j >= 0 && arr.*.data[j] > key) {
+            arr.*.data[j + 1] = arr.*.data[j];
+            j = j - 1;
+        }
+        arr.*.data[j + 1] = key;
+        i = i + 1;
+    }
+}
+
+fn hwcal2_tier_lat_mcyc(ws_bytes: i64, phys: HwCal2PhysParams) i64 {
+    if (ws_bytes <= phys.l1d_bytes) { return phys.l1d_lat_mcyc; }
+    if (ws_bytes <= phys.l2_bytes) { return phys.l2_lat_mcyc; }
+    if (ws_bytes <= phys.l3_bytes) { return phys.l3_lat_mcyc; }
+    return phys.dram_lat_mcyc;
+}
+
+fn hwcal2_tier_bw_x100(ws_bytes: i64, phys: HwCal2PhysParams) i64 {
+    if (ws_bytes <= phys.l2_bytes) { return phys.l2_bw_b_per_cyc_x100; }
+    if (ws_bytes <= phys.l3_bytes) { return phys.l3_bw_b_per_cyc_x100; }
+    return phys.dram_bw_b_per_cyc_x100;
+}
+
+// ── Physical Cost Model M1: Roofline + Pipelined Throughput-Port Bound ───────
+// Fixes Wave 8C's serial `imul` latency bug (uses 1-cycle reciprocal throughput
+// for independent `imul`s and true lowered serial dependency depth for shift-add),
+// plus realistic 64-bit `idiv` throughput, spills, and branch mispredicts,
+// WITHOUT modeling OoO MLP / LFB overlap on off-core memory misses.
+
+fn hwcal2_predict_m1(s: HwCal2Sample, phys: HwCal2PhysParams) i64 {
+    let spills: i64 = 0;
+    if (s.peak_live_gpr > phys.gpr_allocatable) {
+        spills = (s.peak_live_gpr - phys.gpr_allocatable) as i64;
+    }
+    let spill_uops: i64 = spills * 2 + (spills / 2);
+    let spill_waves: i64 = ma_ceil_div_i64(spills, 2);
+    let spill_mcyc: i64 = 0;
+    if (spills > 0) {
+        spill_mcyc = spill_waves * phys.spill_fwd_lat_mcyc + spills * 500;
+    }
+
+    // Critical-path latency (loop-carried dependency chain)
+    let dep_mcyc: i64 = s.dep_alu_steps * HWCAL2_MCYC_UNIT()
+        + s.dep_mul_steps * phys.imul_lat_mcyc
+        + s.dep_div_steps * phys.div_lat_mcyc;
+
+    // Pipelined execution-port & issue-width throughput bounds
+    let total_uops: i64 = s.alu_uops + s.mul_ops + (s.div_ops * 2)
+        + s.load_ops + s.store_ops + s.branch_ops + spill_uops;
+    let issue_mcyc: i64 = ma_ceil_div_i64(total_uops * HWCAL2_MCYC_UNIT(), phys.issue_width);
+    let alu_p: i64 = ma_ceil_div_i64(s.alu_uops * HWCAL2_MCYC_UNIT(), phys.ports_alu);
+    let mul_p: i64 = ma_ceil_div_i64(s.mul_ops * phys.imul_tput_mcyc, phys.ports_mul);
+    let div_p: i64 = s.div_ops * phys.div_tput_mcyc;
+    let ld_p: i64 = ma_ceil_div_i64((s.load_ops + spills) * HWCAL2_MCYC_UNIT(), phys.ports_load);
+    let st_p: i64 = ma_ceil_div_i64((s.store_ops + spills) * HWCAL2_MCYC_UNIT(), phys.ports_store);
+
+    let port_mcyc: i64 = ma_max_i64(ma_max_i64(alu_p, mul_p), ma_max_i64(div_p, ma_max_i64(ld_p, st_p)));
+    let compute_mcyc: i64 = ma_max_i64(dep_mcyc, ma_max_i64(port_mcyc, issue_mcyc));
+
+    // Branch misprediction penalty
+    let branch_mcyc: i64 = (s.branch_ops * (s.mispred_bps as i64) * phys.branch_mispred_mcyc) / HWCAL2_BPS_UNIT();
+
+    // Static memory excess latency (M1 has NO OoO MLP / LFB overlap!)
+    let mem_mcyc: i64 = 0;
+    if (s.load_ops > 0 && s.working_set_bytes > phys.l1d_bytes) {
+        let tier_lat: i64 = hwcal2_tier_lat_mcyc(s.working_set_bytes, phys);
+        let excess: i64 = tier_lat - phys.l1d_lat_mcyc;
+        if (excess < 0) { excess = 0; }
+        let static_disc: i64 = 10000;
+        if (s.stride_kind == MA_STRIDE_UNIT()) { static_disc = 1500; }
+        else if (s.stride_kind == MA_STRIDE_CONST()) { static_disc = 5000; }
+        mem_mcyc = (s.load_ops * excess * static_disc) / HWCAL2_BPS_UNIT();
+    }
+
+    let iter_mcyc: i64 = compute_mcyc + spill_mcyc + branch_mcyc + mem_mcyc;
+    if (iter_mcyc < 500) { iter_mcyc = 500; }
+    let tc: i64 = s.trip_count;
+    if (tc < 1) { tc = 1; }
+    return iter_mcyc * tc;
+}
+
+// ── Physical Cost Model M2: OoO MLP / LFB + Hardware Stride Prefetcher + Tput ─
+// Models:
+//   1. Critical-path vs pipelined reciprocal throughput (`imul_tput = 1 cyc`)
+//   2. Out-of-order Memory-Level Parallelism (MLP) capped by `lfb_entries`:
+//        eff_miss_lat = (tier_excess_lat / min(lfb_entries, mlp_factor))
+//                       * (prefetch_hit_discount_bps / 10000)
+//      with 64B cache-line amortization on contiguous/strided loads and
+//      tier memory-bandwidth roofline floor
+//   3. Register spill store-to-load forwarding latency
+//   4. Expected branch misprediction pipeline-flush penalty
+
+fn hwcal2_predict_m2(s: HwCal2Sample, phys: HwCal2PhysParams) i64 {
+    let spills: i64 = 0;
+    if (s.peak_live_gpr > phys.gpr_allocatable) {
+        spills = (s.peak_live_gpr - phys.gpr_allocatable) as i64;
+    }
+    let spill_uops: i64 = spills * 2 + (spills / 2);
+    let spill_waves: i64 = ma_ceil_div_i64(spills, 2);
+    let spill_mcyc: i64 = 0;
+    if (spills > 0) {
+        spill_mcyc = spill_waves * phys.spill_fwd_lat_mcyc + spills * 500;
+    }
+
+    // Critical-path latency (loop-carried dependency chain)
+    let dep_mcyc: i64 = s.dep_alu_steps * HWCAL2_MCYC_UNIT()
+        + s.dep_mul_steps * phys.imul_lat_mcyc
+        + s.dep_div_steps * phys.div_lat_mcyc;
+
+    // Pipelined execution-port & issue-width throughput bounds
+    let total_uops: i64 = s.alu_uops + s.mul_ops + (s.div_ops * 2)
+        + s.load_ops + s.store_ops + s.branch_ops + spill_uops;
+    let issue_mcyc: i64 = ma_ceil_div_i64(total_uops * HWCAL2_MCYC_UNIT(), phys.issue_width);
+    let alu_p: i64 = ma_ceil_div_i64(s.alu_uops * HWCAL2_MCYC_UNIT(), phys.ports_alu);
+    let mul_p: i64 = ma_ceil_div_i64(s.mul_ops * phys.imul_tput_mcyc, phys.ports_mul);
+    let div_p: i64 = s.div_ops * phys.div_tput_mcyc;
+    let ld_p: i64 = ma_ceil_div_i64((s.load_ops + spills) * HWCAL2_MCYC_UNIT(), phys.ports_load);
+    let st_p: i64 = ma_ceil_div_i64((s.store_ops + spills) * HWCAL2_MCYC_UNIT(), phys.ports_store);
+
+    let port_mcyc: i64 = ma_max_i64(ma_max_i64(alu_p, mul_p), ma_max_i64(div_p, ma_max_i64(ld_p, st_p)));
+    let compute_mcyc: i64 = ma_max_i64(dep_mcyc, ma_max_i64(port_mcyc, issue_mcyc));
+
+    // Branch misprediction penalty
+    let branch_mcyc: i64 = (s.branch_ops * (s.mispred_bps as i64) * phys.branch_mispred_mcyc) / HWCAL2_BPS_UNIT();
+
+    // OoO MLP / LFB overlap + Hardware Stride Prefetcher + BW Roofline
+    let mem_mcyc: i64 = 0;
+    if (s.load_ops > 0 && s.working_set_bytes > phys.l1d_bytes) {
+        let tier_lat: i64 = hwcal2_tier_lat_mcyc(s.working_set_bytes, phys);
+        let excess: i64 = tier_lat - phys.l1d_lat_mcyc;
+        if (excess < 0) { excess = 0; }
+
+        // Cap MLP concurrency by physical Line-Fill Buffer (LFB) count
+        let eff_mlp: i64 = s.mlp_factor as i64;
+        if (eff_mlp < 1) { eff_mlp = 1; }
+        let lfb_cap: i64 = phys.lfb_entries as i64;
+        if (eff_mlp > lfb_cap) { eff_mlp = lfb_cap; }
+
+        // Hardware stream / stride prefetcher discount
+        let pref_disc: i64 = phys.prefetch_rand_disc_bps;
+        if (s.stride_kind == MA_STRIDE_UNIT()) {
+            pref_disc = phys.prefetch_unit_disc_bps;
+        } else if (s.stride_kind == MA_STRIDE_CONST()) {
+            pref_disc = phys.prefetch_const_disc_bps;
+        }
+
+        // Cache-line miss amortization (64B lines): unit stride shares a line across
+        // consecutive elements; random gather misses a full 64B line per access.
+        let line_miss_bps: i64 = 10000;
+        let line_bytes: i64 = s.bytes_per_iter;
+        if (line_bytes < 8) { line_bytes = 8; }
+        if (s.stride_kind == MA_STRIDE_UNIT()) {
+            line_miss_bps = (line_bytes * 10000) / 64;
+            if (line_miss_bps > 10000) { line_miss_bps = 10000; }
+            if (line_miss_bps < 625) { line_miss_bps = 625; }
+        } else if (s.stride_kind == MA_STRIDE_CONST()) {
+            line_miss_bps = (line_bytes * 10000) / 64;
+            if (line_miss_bps > 10000) { line_miss_bps = 10000; }
+            if (line_miss_bps < 2500) { line_miss_bps = 2500; }
+        } else {
+            // Random access amplifies transfer to full 64B cache line
+            if (line_bytes < 64) { line_bytes = 64; }
+        }
+
+        // eff_miss_lat = (excess / min(lfb_entries, mlp_factor)) * (pref_disc / 10000)
+        let eff_miss_per_line: i64 = (excess * pref_disc) / (eff_mlp * HWCAL2_BPS_UNIT());
+        let lat_bound: i64 = (s.load_ops * eff_miss_per_line * line_miss_bps) / HWCAL2_BPS_UNIT();
+
+        // Bandwidth roofline floor at active cache tier
+        let bw_x100: i64 = hwcal2_tier_bw_x100(s.working_set_bytes, phys);
+        let bw_bound: i64 = (line_bytes * HWCAL2_MCYC_UNIT() * 100) / bw_x100;
+        mem_mcyc = ma_max_i64(lat_bound, bw_bound);
+    }
+
+    // OoO core overlaps memory misses with independent ALU work when mlp_factor > 1
+    let core_work: i64 = compute_mcyc + spill_mcyc + branch_mcyc;
+    let iter_mcyc: i64 = core_work + mem_mcyc;
+    if (s.mlp_factor > 1 && mem_mcyc > 0) {
+        // Out-of-order overlap: dominant bound + 15% of secondary bound for ROB/AGU friction
+        let hi: i64 = ma_max_i64(core_work, mem_mcyc);
+        let lo: i64 = ma_min_i64(core_work, mem_mcyc);
+        iter_mcyc = hi + ((lo * 15) / 100);
+    }
+    if (iter_mcyc < 500) { iter_mcyc = 500; }
+    let tc: i64 = s.trip_count;
+    if (tc < 1) { tc = 1; }
+    return iter_mcyc * tc;
+}
+
+// ── dataset lifecycle & model prediction dispatch ────────────────────────────
+
+fn hwcal2_dataset_new() HwCal2Dataset {
+    return HwCal2Dataset{ .samples = make[HwCal2Sample](16) };
+}
+
+fn hwcal2_dataset_free(ds: *HwCal2Dataset) void {
+    free[HwCal2Sample](&ds.*.samples);
+}
+
+fn hwcal2_add_sample(ds: *HwCal2Dataset, raw: HwCal2Sample, phys: HwCal2PhysParams) void {
+    let s: HwCal2Sample = raw;
+    s.m1_pred_mcyc = hwcal2_predict_m1(s, phys);
+    s.m2_pred_mcyc = hwcal2_predict_m2(s, phys);
+    push[HwCal2Sample](&ds.*.samples, s);
+}
+
+fn hwcal2_sample_pred(s: HwCal2Sample, model_id: i32) i64 {
+    if (model_id == HWCAL2_MODEL_M0()) { return s.m0_pred_mcyc; }
+    if (model_id == HWCAL2_MODEL_M1()) { return s.m1_pred_mcyc; }
+    return s.m2_pred_mcyc;
+}
+
+// ── STRICT ZERO-LEAKAGE calibration fitting (is_held_out == 0 ONLY!) ─────────
+
+fn hwcal2_fit_scale(ds: HwCal2Dataset, model_id: i32) HwCal2ScaleFit {
+    let ratios: ArrayList[i64] = make[i64](16);
+    let sum_pred: i64 = 0;
+    let sum_meas: i64 = 0;
+    let min_r: i64 = 0;
+    let max_r: i64 = 0;
+    let cnt: i32 = 0;
+
+    let i: i32 = 0;
+    while (i < ds.samples.len) {
+        let s: HwCal2Sample = ds.samples.data[i];
+        // STRICT ZERO-LEAKAGE GUARD: ONLY read samples where is_held_out == 0!
+        if (s.is_held_out == 0 && s.measured_ns > 0) {
+            let pm: i64 = hwcal2_sample_pred(s, model_id);
+            if (pm > 0) {
+                let r: i64 = hwcal2_ratio_x10000(pm, s.measured_ns);
+                push[i64](&ratios, r);
+                if (cnt == 0 || r < min_r) { min_r = r; }
+                if (cnt == 0 || r > max_r) { max_r = r; }
+                if (sum_pred > 100000000000000 || pm > 100000000000000) {
+                    sum_pred = (sum_pred / 1000) + (pm / 1000);
+                    sum_meas = (sum_meas / 1000) + (s.measured_ns / 1000);
+                } else {
+                    sum_pred = sum_pred + pm;
+                    sum_meas = sum_meas + s.measured_ns;
+                }
+                cnt = cnt + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    if (cnt <= 0 || sum_meas <= 0) {
+        free[i64](&ratios);
+        return HwCal2ScaleFit{
+            .valid = 0,
+            .model_id = model_id,
+            .calib_count = 0,
+            .median_cyc_per_ns_x10000 = 0,
+            .wls_cyc_per_ns_x10000 = 0,
+            .min_ratio_x10000 = 0,
+            .max_ratio_x10000 = 0,
+        };
+    }
+
+    hwcal2_sort_i64(&ratios);
+    let mid: i32 = cnt / 2;
+    let med: i64 = ratios.data[mid];
+    if ((cnt % 2) == 0 && cnt >= 2) {
+        med = (ratios.data[mid - 1] + ratios.data[mid]) / 2;
+    }
+    let wls: i64 = hwcal2_ratio_x10000(sum_pred, sum_meas);
+    free[i64](&ratios);
+
+    return HwCal2ScaleFit{
+        .valid = 1,
+        .model_id = model_id,
+        .calib_count = cnt,
+        .median_cyc_per_ns_x10000 = med,
+        .wls_cyc_per_ns_x10000 = wls,
+        .min_ratio_x10000 = min_r,
+        .max_ratio_x10000 = max_r,
+    };
+}
+
+// ── subset evaluation (subset_tag: 0=calib, 1=all held-out, 2=core 6 held-out)
+
+fn hwcal2_matches_subset(s: HwCal2Sample, subset_tag: i32) i32 {
+    if (subset_tag == 0) {
+        if (s.is_held_out == 0) { return 1; }
+        return 0;
+    }
+    if (subset_tag == 1) {
+        if (s.is_held_out == 1) { return 1; }
+        return 0;
+    }
+    if (subset_tag == 2) {
+        if (s.is_held_out == 1 && s.is_new_prism_ho == 0) { return 1; }
+        return 0;
+    }
+    return 0;
+}
+
+fn hwcal2_evaluate_subset(
+    ds: HwCal2Dataset,
+    model_id: i32,
+    subset_tag: i32,
+    scale_x10000: i64,
+    phys: HwCal2PhysParams
+) HwCal2SubsetSummary {
+    let idxs: ArrayList[i32] = make[i32](16);
+    let i: i32 = 0;
+    while (i < ds.samples.len) {
+        let s: HwCal2Sample = ds.samples.data[i];
+        let pm: i64 = hwcal2_sample_pred(s, model_id);
+        if (hwcal2_matches_subset(s, subset_tag) == 1 && s.measured_ns > 0 && pm > 0) {
+            push[i32](&idxs, i);
+        }
+        i = i + 1;
+    }
+
+    let n: i32 = idxs.len;
+    if (n <= 0 || scale_x10000 <= 0) {
+        free[i32](&idxs);
+        return HwCal2SubsetSummary{
+            .valid = 0,
+            .model_id = model_id,
+            .subset_tag = subset_tag,
+            .sample_count = 0,
+            .scale_used_x10000 = scale_x10000,
+            .mape_bps = 0,
+            .worst_dev_bps = 0,
+            .worst_signed_err_bps = 0,
+            .worst_workload_id = 0 - 1,
+            .worst_category = 0,
+            .dominant_factor = 0,
+            .bias_bps = 0,
+            .pairwise_total = 0,
+            .pairwise_agreed = 0,
+            .rank_accuracy_bps = 0,
+            .decision_groups_total = 0,
+            .decision_groups_correct = 0,
+            .decision_accuracy_bps = 0,
+        };
+    }
+
+    let sum_ape: i64 = 0;
+    let sum_bias: i64 = 0;
+    let worst_dev: i64 = 0 - 1;
+    let worst_signed: i64 = 0;
+    let worst_wid: i32 = 0 - 1;
+    let worst_cat: i32 = 0;
+    let dom_fac: i32 = HWCAL2_FAC_ILP();
+
+    let k: i32 = 0;
+    while (k < n) {
+        let s: HwCal2Sample = ds.samples.data[idxs.data[k]];
+        let pm: i64 = hwcal2_sample_pred(s, model_id);
+        let meas_mcyc: i64 = hwcal2_ns_to_mcyc(s.measured_ns, scale_x10000);
+        let diff: i64 = pm - meas_mcyc;
+        let adiff: i64 = ma_abs_i64(diff);
+        let ape: i64 = (adiff * HWCAL2_BPS_UNIT() + (meas_mcyc / 2)) / meas_mcyc;
+        let se: i64 = (diff * HWCAL2_BPS_UNIT()) / meas_mcyc;
+        sum_ape = sum_ape + ape;
+        sum_bias = sum_bias + se;
+        if (ape > worst_dev) {
+            worst_dev = ape;
+            worst_signed = se;
+            worst_wid = s.workload_id;
+            worst_cat = s.category;
+            dom_fac = hwcal2_classify_factor(s, phys);
+        }
+        k = k + 1;
+    }
+
+    let mape: i64 = sum_ape / (n as i64);
+    let bias: i64 = sum_bias / (n as i64);
+
+    // Pairwise ranking accuracy across all C(n, 2) pairs
+    let p_tot: i64 = 0;
+    let p_ok: i64 = 0;
+    k = 0;
+    while (k < n) {
+        let si: HwCal2Sample = ds.samples.data[idxs.data[k]];
+        let pi: i64 = hwcal2_sample_pred(si, model_id);
+        let j: i32 = k + 1;
+        while (j < n) {
+            let sj: HwCal2Sample = ds.samples.data[idxs.data[j]];
+            let pj: i64 = hwcal2_sample_pred(sj, model_id);
+            let dp: i64 = pi - pj;
+            let dm: i64 = si.measured_ns - sj.measured_ns;
+            p_tot = p_tot + 1;
+            if ((dp == 0 && dm == 0) || (dp < 0 && dm < 0) || (dp > 0 && dm > 0)) {
+                p_ok = p_ok + 1;
+            }
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    let rank_bps: i64 = HWCAL2_BPS_UNIT();
+    if (p_tot > 0) {
+        rank_bps = (p_ok * HWCAL2_BPS_UNIT()) / p_tot;
+    }
+
+    // Decision accuracy across distinct pair_group_id >= 0
+    let seen_groups: ArrayList[i32] = make[i32](16);
+    let dec_tot: i32 = 0;
+    let dec_ok: i32 = 0;
+
+    k = 0;
+    while (k < n) {
+        let gid: i32 = ds.samples.data[idxs.data[k]].pair_group_id;
+        if (gid >= 0) {
+            let already: i32 = 0;
+            let sg: i32 = 0;
+            while (sg < seen_groups.len) {
+                if (seen_groups.data[sg] == gid) { already = 1; }
+                sg = sg + 1;
+            }
+            if (already == 0) {
+                push[i32](&seen_groups, gid);
+                let g_cnt: i32 = 0;
+                let best_pred_idx: i32 = 0 - 1;
+                let best_pred_val: i64 = 0;
+                let best_meas_val: i64 = 0;
+                let m: i32 = 0;
+                while (m < n) {
+                    let sm: HwCal2Sample = ds.samples.data[idxs.data[m]];
+                    if (sm.pair_group_id == gid) {
+                        let pval: i64 = hwcal2_sample_pred(sm, model_id);
+                        if (g_cnt == 0 || pval < best_pred_val) {
+                            best_pred_val = pval;
+                            best_pred_idx = idxs.data[m];
+                        }
+                        if (g_cnt == 0 || sm.measured_ns < best_meas_val) {
+                            best_meas_val = sm.measured_ns;
+                        }
+                        g_cnt = g_cnt + 1;
+                    }
+                    m = m + 1;
+                }
+                if (g_cnt >= 2 && best_pred_idx >= 0) {
+                    dec_tot = dec_tot + 1;
+                    let chosen_ns: i64 = ds.samples.data[best_pred_idx].measured_ns;
+                    if (chosen_ns == best_meas_val) {
+                        dec_ok = dec_ok + 1;
+                    }
+                }
+            }
+        }
+        k = k + 1;
+    }
+
+    let dec_bps: i64 = HWCAL2_BPS_UNIT();
+    if (dec_tot > 0) {
+        dec_bps = ((dec_ok as i64) * HWCAL2_BPS_UNIT()) / (dec_tot as i64);
+    }
+
+    free[i32](&seen_groups);
+    free[i32](&idxs);
+
+    return HwCal2SubsetSummary{
+        .valid = 1,
+        .model_id = model_id,
+        .subset_tag = subset_tag,
+        .sample_count = n,
+        .scale_used_x10000 = scale_x10000,
+        .mape_bps = mape,
+        .worst_dev_bps = worst_dev,
+        .worst_signed_err_bps = worst_signed,
+        .worst_workload_id = worst_wid,
+        .worst_category = worst_cat,
+        .dominant_factor = dom_fac,
+        .bias_bps = bias,
+        .pairwise_total = p_tot,
+        .pairwise_agreed = p_ok,
+        .rank_accuracy_bps = rank_bps,
+        .decision_groups_total = dec_tot,
+        .decision_groups_correct = dec_ok,
+        .decision_accuracy_bps = dec_bps,
+    };
+}
+
+// ── full 3-model comparison pipeline ─────────────────────────────────────────
+
+fn hwcal2_eval_model(ds: HwCal2Dataset, model_id: i32, phys: HwCal2PhysParams) HwCal2ModelReport {
+    let fit: HwCal2ScaleFit = hwcal2_fit_scale(ds, model_id);
+    let sc: i64 = fit.median_cyc_per_ns_x10000;
+    let cal: HwCal2SubsetSummary = hwcal2_evaluate_subset(ds, model_id, 0, sc, phys);
+    let ho_core: HwCal2SubsetSummary = hwcal2_evaluate_subset(ds, model_id, 2, sc, phys);
+    let ho_all: HwCal2SubsetSummary = hwcal2_evaluate_subset(ds, model_id, 1, sc, phys);
+    return HwCal2ModelReport{
+        .model_id = model_id,
+        .fit = fit,
+        .calib = cal,
+        .held_out_core = ho_core,
+        .held_out_all = ho_all,
+    };
+}
+
+fn hwcal2_compare_all(ds: HwCal2Dataset, phys: HwCal2PhysParams) HwCal2Comparison {
+    let r0: HwCal2ModelReport = hwcal2_eval_model(ds, HWCAL2_MODEL_M0(), phys);
+    let r1: HwCal2ModelReport = hwcal2_eval_model(ds, HWCAL2_MODEL_M1(), phys);
+    let r2: HwCal2ModelReport = hwcal2_eval_model(ds, HWCAL2_MODEL_M2(), phys);
+
+    let red_mape: i64 = r0.held_out_all.mape_bps - r2.held_out_all.mape_bps;
+    let red_worst: i64 = r0.held_out_all.worst_dev_bps - r2.held_out_all.worst_dev_bps;
+    let beats_m0: i32 = 0;
+    if (r2.held_out_all.mape_bps < r0.held_out_all.mape_bps) { beats_m0 = 1; }
+    let beats_m1: i32 = 0;
+    if (r2.held_out_all.mape_bps < r1.held_out_all.mape_bps) { beats_m1 = 1; }
+    let beats_w0: i32 = 0;
+    if (r2.held_out_all.worst_dev_bps < r0.held_out_all.worst_dev_bps) { beats_w0 = 1; }
+
+    return HwCal2Comparison{
+        .m0 = r0,
+        .m1 = r1,
+        .m2 = r2,
+        .mape_reduction_m0_to_m2_bps = red_mape,
+        .worst_reduction_m0_to_m2_bps = red_worst,
+        .m2_beats_m0_mape = beats_m0,
+        .m2_beats_m1_mape = beats_m1,
+        .m2_beats_m0_worst = beats_w0,
+    };
+}

@@ -24,6 +24,7 @@
 @import("../sema.zag")    // analyze(decls)->eff  report_violations(decls,eff)->i32
 @import("../logic.zag")
 @import("../logic_complete.zag")
+@import("../freedom_cli.zag") // unified Freedom-Space CLI subcommands (freedom-laws/discover/adapt)
 @import("../typed.zag")   // shared declared-type authority for every target
 @import("../script_auto.zag") // finite-domain opt-in reference optimization
 @import("../script_auto_lower.zag") // explicit reference call markers
@@ -39,6 +40,7 @@
 @import("../mlir.zag")    // GPU MLIR emitter (lean — no codegen.zag dependency)
 @import("../zir.zag")     // versioned production IR contract and native migration bridge
 @import("../vectorize.zag") // loop/IV/alias analysis + the auto-vectorization transform
+@import("../zir_freedom_pass.zag") // Wave 9A: Freedom-Space ZIR pass (Waves 8B/8C/8D)
 @import("vecwidth.zag")   // CPU-width lowering: 16/8/4 lanes + register splitting
 @import("vregalloc.zag")  // vector liveness and physical register assignment
 @import("../script_projection.zag") // fail-closed promoted-edit projection
@@ -207,6 +209,7 @@ fn lo_operators(decls: ArrayList[*Node]) void {
                     if (is_op == 0) {
                         let lenv: ArrayList[LoEnv] = lo_build_env(f.params);
                         lo_block(f.body, &lenv, decls);
+                        free[LoEnv](&lenv);
                     }
                 }
             }
@@ -594,20 +597,27 @@ struct ZncObjectExport { name:[]u8, label:i32 }
 // Mirror only that deliberately stable compiler-internal contract here so the
 // ET_REL writer can turn encoder label offsets into symbol values.
 fn znc_x86_object_exports(decls:ArrayList[*Node])ArrayList[ZncObjectExport]{
-    let out:ArrayList[ZncObjectExport]=make[ZncObjectExport](4);let label:i32=1;let i:i32=0;
+    let out:ArrayList[ZncObjectExport]=make[ZncObjectExport](4);
+    let seen_ext:ArrayList[[]u8]=make[[]u8](8);
+    let label:i32=1;let i:i32=0;
     while(i<len[*Node](decls)){switch(get[*Node](decls,i).*){.fn_decl=>|f|{
         // Object-mode lowering assigns labels to eligible @cabi imports before
-        // it assigns labels to definitions.  Keep the ELF export mirror in
-        // that same sequence; otherwise an extern declaration such as the
-        // kernel's `schedule` shifts init_module/cleanup_module onto the
-        // preceding private function.
-        if(f.is_extern==1&&starts_with(f.name,"_zag_")==0&&znc_fn_has_annot(f,"@cabi")==1){
-            label=label+1;
+        // it assigns labels to definitions, deduplicating repeated extern
+        // declarations.  Keep the ELF export mirror in that exact sequence;
+        // otherwise duplicate or re-imported extern declarations shift
+        // subsequent @cabi_export labels onto the wrong function.
+        if(f.is_extern==1&&znc_compiler_scalar_intrinsic(f.name)==0&&
+           starts_with(f.name,"_zag_")==0&&znc_fn_has_annot(f,"@cabi")==1){
+            let seen:i32=0;let si:i32=0;
+            while(si<seen_ext.len){if(@strEq(get[[]u8](seen_ext,si),f.name)){seen=1;}si=si+1;}
+            if(seen==0){push[[]u8](&seen_ext,f.name);label=label+1;}
         } else if(f.is_extern==0&&len[[]u8](f.tparams)==0&&len[*Node](f.body)>0&&starts_with(f.name,"__iface_")==0){
             if(znc_fn_has_annot(f,"@cabi_export")==1){push[ZncObjectExport](&out,ZncObjectExport{.name=f.name,.label=label});}
             label=label+1;
         }
-    }else=>{}}i=i+1;}return out;
+    }else=>{}}i=i+1;}
+    free[[]u8](&seen_ext);
+    return out;
 }
 
 fn znc_dynamic_extern_syms(decls: ArrayList[*Node], v2_edition: i32) ArrayList[[]u8] {
@@ -2964,9 +2974,52 @@ fn znc_vector_zero_regs() VRegStats {
     return VRegStats{ .allocated = 0, .reused = 0, .spilled = 0,
         .max_pressure = 0, .report = "" };
 }
+fn znc_prog_has_vec_ops(prog:ArrayList[Instr])i32{
+    let n:i32=len[Instr](prog);
+    let i:i32=0;
+    while(i<n){
+        if(vecw_fields(get[Instr](prog,i).kind)!=0){return 1;}
+        i=i+1;
+    }
+    return 0;
+}
 fn znc_machine_vector_stage(prog:ArrayList[Instr],target:i32,ok:*i32)ArrayList[Instr]{
     let ws:VecWidthStats=znc_vector_zero_width();
     let lowered:ArrayList[Instr]=vecwidth_lower_st(prog,target,&ws);
+    if(ws.rejected!=0){
+        _zag_eprintln("znc: a vector operation has no encoding at the selected CPU width; refusing to emit");
+        _zag_print(ws.report);
+        ok.*=0;
+        return lowered;
+    }
+    let rs:VRegStats=znc_vector_zero_regs();
+    let assigned:ArrayList[Instr]=vregalloc_st(lowered,target,&rs);
+    free[Instr](&lowered);
+    if(rs.spilled!=0){
+        _zag_eprintln("znc: vector register allocation refused this function; refusing to emit");
+        _zag_print(rs.report);
+        ok.*=0;
+        return assigned;
+    }
+    return assigned;
+}
+// Consuming vector stage: bypasses two full-program Instr array clones when the
+// instruction stream has zero vector ops (e.g. scalar/compiler self-hosting),
+// and releases `*prog` before vregalloc when vector ops are present.
+fn znc_machine_vector_stage_consume(prog:*ArrayList[Instr],target:i32,ok:*i32)ArrayList[Instr]{
+    if(znc_prog_has_vec_ops(prog.*)==0){
+        let passthrough:ArrayList[Instr]=prog.*;
+        prog.*.data=null as *Instr;
+        prog.*.len=0;
+        prog.*.cap=0;
+        return passthrough;
+    }
+    let ws:VecWidthStats=znc_vector_zero_width();
+    let lowered:ArrayList[Instr]=vecwidth_lower_st(prog.*,target,&ws);
+    free[Instr](prog);
+    prog.*.data=null as *Instr;
+    prog.*.len=0;
+    prog.*.cap=0;
     if(ws.rejected!=0){
         _zag_eprintln("znc: a vector operation has no encoding at the selected CPU width; refusing to emit");
         _zag_print(ws.report);
@@ -3000,6 +3053,7 @@ fn znc_authority_with_module(a: ZirAuthority, m: ZModule) ZirAuthority {
 // `coverage_complete` that described the pre-vectorization module would be a
 // lie about the module now being lowered.
 fn znc_apply_vectorize(a: ZirAuthority, features: X86Features) ZirAuthority {
+    if (znc_vectorize_requested() == 0) { return a; }
     let vres: ZvecResult = vectorize_module(a.module, znc_vectorize_policy(features));
     if (vres.vectorized == 0) { return a; }
     // The authority was verified BEFORE this pass ran, so its `valid` flag says
@@ -3017,6 +3071,157 @@ fn znc_apply_vectorize(a: ZirAuthority, features: X86Features) ZirAuthority {
         return a;
     }
     return znc_authority_with_module(a, vres.module);
+}
+
+fn znc_freedom_enabled() i32 {
+    return (has_flag("--no-freedom") == 0) as i32;
+}
+
+fn znc_freedom_pin_arch_flag() []u8 {
+    let i: i32 = 1;
+    let ac: i32 = _zag_argc();
+    while (i < ac) {
+        let a: []u8 = _zag_arg(i);
+        if (starts_with(a, "--freedom-pin=") == 1) { return a[14..]; }
+        if (@strEq(a, "--freedom-pin") && i + 1 < ac) { return _zag_arg(i + 1); }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn znc_freedom_reject_mask() i32 {
+    let mask: i32 = 0;
+    let i: i32 = 1;
+    let ac: i32 = _zag_argc();
+    while (i < ac) {
+        let a: []u8 = _zag_arg(i);
+        let v: []u8 = "";
+        if (starts_with(a, "--freedom-reject=") == 1) { v = a[17..]; }
+        else if (@strEq(a, "--freedom-reject") && i + 1 < ac) { v = _zag_arg(i + 1); i = i + 1; }
+        if (v.len > 0) {
+            if (@strEq(v, "const-fold")) { mask = mask | zfp_rej_const_fold(); }
+            else if (@strEq(v, "identity")) { mask = mask | zfp_rej_identity(); }
+            else if (@strEq(v, "bitwise")) { mask = mask | zfp_rej_bitwise(); }
+            else if (@strEq(v, "const-mul")) { mask = mask | zfp_rej_const_mul(); }
+            else if (@strEq(v, "native-mul")) { mask = mask | 16; }
+            else if (@strEq(v, "all")) { mask = mask | 31; }
+        }
+        i = i + 1;
+    }
+    return mask;
+}
+
+fn znc_freedom_arch_id(features: X86Features) i32 {
+    let pinned: []u8 = znc_freedom_pin_arch_flag();
+    if (@strEq(pinned, "zen5")) { return ARCH_X86_ZEN5(); }
+    if (@strEq(pinned, "golden-cove")) { return ARCH_X86_GOLDEN_COVE(); }
+    if (@strEq(pinned, "neoverse-v2")) { return ARCH_ARM64_NEOVERSE_V2(); }
+    if (features.avx512 >= 1) { return ARCH_X86_ZEN5(); }
+    if (features.avx2 >= 1) { return ARCH_X86_GOLDEN_COVE(); }
+    return ARCH_X86_ZEN5();
+}
+
+// Production Freedom-Space ZIR pass (Wave 9A + Wave 11 DX controls): invokes
+// Wave 8B/8C/8D via zir_freedom_pass.zag, supporting programmer --freedom-pin,
+// --freedom-reject, and --freedom-inspect controls, failing closed to raw ZIR
+// if post-pass verify_module or Wave 8D proof verification fails.
+fn znc_apply_freedom(a: ZirAuthority, features: X86Features, out_stats: *ZfpPassStats) ZirAuthority {
+    let arch_id: i32 = znc_freedom_arch_id(features);
+    let rej_mask: i32 = znc_freedom_reject_mask();
+    let fres: ZfpPassResult = zfp_optimize_module_with_policy(a.module, arch_id, rej_mask);
+    out_stats.* = fres.stats;
+    if (has_flag("--freedom-inspect") == 1) {
+        let pi: i32 = 0;
+        while (pi < fres.proofs.len) {
+            let pr: ZfpRewriteProof = fres.proofs.data[pi];
+            _zag_print("znc freedom-inspect: fn_idx=");
+            _zag_print(_zag_i64_to_str(pr.func_index as i64));
+            _zag_print(" op_idx=");
+            _zag_print(_zag_i64_to_str(pr.op_index as i64));
+            _zag_print(" law=");
+            _zag_print(pr.law_name);
+            _zag_print(" result=");
+            _zag_print(pr.result_ssa);
+            _zag_print(" cycles_saved=");
+            _zag_print(_zag_i64_to_str(pr.cycles_saved));
+            _zag_print(" digest=");
+            _zag_println(_zag_i64_to_str(pr.entry_digest));
+            pi = pi + 1;
+        }
+    }
+    free[ZfpRewriteProof](&fres.proofs);
+    if (fres.stats.verified_ok != 1 || fres.stats.spec_proof_verified != 1 ||
+        verify_module(fres.module) != 0 || zir_module_ssa_unique_all(fres.module) == 0) {
+        zir_free_module(&fres.module);
+        out_stats.*.verified_ok = 0;
+        out_stats.*.spec_proof_verified = 0;
+        return a;
+    }
+    if (fres.stats.rewrites_applied == 0) {
+        zir_free_module(&fres.module);
+        return a;
+    }
+    let old_mod: ZModule = a.module;
+    zir_free_module(&old_mod);
+    return znc_authority_with_module(a, fres.module);
+}
+
+fn znc_print_freedom_report(
+    zir_invoked: i32,
+    zir_verified: i32,
+    native_invoked: i32,
+    native_route: i32,
+    stats: ZfpPassStats,
+    native_derived: i32,
+    native_rejected: i32
+) void {
+    let invoked: i32 = ((zir_invoked == 1 || native_invoked == 1) as i32);
+    let route_name: []u8 = "ast";
+    if (native_route == 1) { route_name = "zir"; }
+    let proof_ok: i32 = 0;
+    if (zir_invoked == 1) {
+        if (zir_verified == 1) { proof_ok = 1; }
+    } else if (native_invoked == 1) {
+        proof_ok = 1;
+    }
+    let native_effect: i32 = (((native_route == 1 && stats.rewrites_applied > 0) || native_derived > 0) as i32);
+    let rep_digest: i64 = stats.proof_digest;
+    if (native_derived > 0) {
+        rep_digest = zfp_hash_mix_i64(rep_digest, native_derived as i64);
+        if (rep_digest == 0) { rep_digest = 1; }
+    }
+    _zag_print("znc freedom: invoked=");
+    _zag_print(_zag_i64_to_str(invoked as i64));
+    _zag_print(" zir_invoked=");
+    _zag_print(_zag_i64_to_str(zir_invoked as i64));
+    _zag_print(" zir_verified=");
+    _zag_print(_zag_i64_to_str(zir_verified as i64));
+    _zag_print(" route=");
+    _zag_print(route_name);
+    _zag_print(" rewrites=");
+    _zag_print(_zag_i64_to_str(stats.rewrites_applied as i64));
+    _zag_print(" rejected=");
+    _zag_print(_zag_i64_to_str(stats.rewrites_rejected as i64));
+    _zag_print(" derived=");
+    _zag_print(_zag_i64_to_str(stats.derived_rewrites as i64));
+    _zag_print(" supplied=");
+    _zag_print(_zag_i64_to_str(stats.supplied_rewrites as i64));
+    _zag_print(" native_invoked=");
+    _zag_print(_zag_i64_to_str(native_invoked as i64));
+    _zag_print(" native_derived=");
+    _zag_print(_zag_i64_to_str(native_derived as i64));
+    _zag_print(" native_rejected=");
+    _zag_print(_zag_i64_to_str(native_rejected as i64));
+    _zag_print(" native_effect=");
+    _zag_print(_zag_i64_to_str(native_effect as i64));
+    _zag_print(" microarch_milli_before=");
+    _zag_print(_zag_i64_to_str(stats.microarch_milli_before));
+    _zag_print(" microarch_milli_after=");
+    _zag_print(_zag_i64_to_str(stats.microarch_milli_after));
+    _zag_print(" proof_ok=");
+    _zag_print(_zag_i64_to_str(proof_ok as i64));
+    _zag_print(" digest=");
+    _zag_println(_zag_i64_to_str(rep_digest));
 }
 
 fn validate_x86_cpu_flag() i32 {
@@ -5049,7 +5254,8 @@ fn znc_native_view(path:[]u8,source:[]u8,operation:[]u8)i32 {
     if(vok==0){free[Instr](&staged);_zag_eprintln("znc view: vector lowering refused");return 1;}
     let allocated:ArrayList[Instr]=regalloc(staged);
     free[Instr](&staged);
-    let optimized:ArrayList[Instr]=optimize(allocated);
+    let view_native_derived:i32=0;
+    let optimized:ArrayList[Instr]=optimize_freedom(allocated,znc_freedom_enabled(),&view_native_derived);
     free[Instr](&allocated);
     let selected_instrs:ArrayList[Instr]=peephole(optimized);
     free[Instr](&optimized);
@@ -6683,7 +6889,8 @@ fn znc_hot_patch(path: []u8) i32 {
         v2_edition, 0);
     if (nerr > 0) { _zag_println("znc hot-patch: build failed — unsupported constructs (see messages above)"); return 1; }
     let hp_prog2: ArrayList[Instr] = regalloc(prog);
-    let hp_prog3: ArrayList[Instr] = optimize(hp_prog2);
+    let hp_native_derived: i32 = 0;
+    let hp_prog3: ArrayList[Instr] = optimize_freedom(hp_prog2, znc_freedom_enabled(), &hp_native_derived);
     let hp_opt: ArrayList[Instr] = peephole(hp_prog3);
     let code: ArrayList[u8] = encode(hp_opt);
     free[Instr](&prog);
@@ -6794,6 +7001,12 @@ fn znc_print_help() void {
         _zag_println("       znc batch A.zag B.zag ...   # up to 32 foreground builds, new .batch executables")
         _zag_println("       znc synthesize-logic4 PATTERN  # four inputs, exact through four gates then verified splits");
         _zag_println("       znc synthesize-logic PATTERN   # emit an exact three-input bitwise completion");
+        _zag_println("       znc freedom-laws [--verify] [--format=jsonl]");
+        _zag_println("       znc freedom-discover [--workload=city|prefix|tiny] [--format=jsonl]");
+        _zag_println("       znc freedom-adapt [--target=sse2|avx2|avx512|arm64|vk-igpu|vk-dgpu] [--rows=N] [--realtime] [--format=jsonl]");
+        _zag_println("       znc freedom-derive [--const=N] [--format=jsonl]");
+        _zag_println("       znc freedom-microarch [--arch=zen5|golden-cove|neoverse-v2] [--format=jsonl]");
+        _zag_println("       znc freedom-synth [--spec=adler32|batch] [--format=jsonl]");
         _zag_println("    --complete-logic    resolve logic_complete_i32(pattern,x,y,z) calls");
         _zag_println("    --logic-only=NAME   require one specific function in either logic mode");
         _zag_println("       znc watch [--mode off|light|adaptive|deep]");
@@ -6814,6 +7027,11 @@ fn znc_print_help() void {
         _zag_println("    --profile-report    report profile metadata hit/miss and authority");
         _zag_println("    --no-foreground-cache force fresh backend lowering (recovery/testing)");
         _zag_println("    --cache-report      report validated hit/miss, lowering count, and substitution");
+        _zag_println("    --no-freedom        disable default Freedom-Space ZIR & native derivation pass");
+        _zag_println("    --freedom-report    report Freedom-Space ZIR & native derivation metrics");
+        _zag_println("    --freedom-inspect   emit per-rewrite proof & cycle-savings trace");
+        _zag_println("    --freedom-reject=F  reject a rewrite family (const-fold|identity|bitwise|const-mul|native-mul|all)");
+        _zag_println("    --freedom-pin=ARCH  pin microarch profile (zen5|golden-cove|neoverse-v2)");
         _zag_println("    --foreground-transform const-i32-add-v1  explicitly opt into the checked i32-add rule");
         _zag_println("    --experimental-affine-loops  opt into bounded i32 recurrence lowering on Linux x86-64");
         _zag_println("    --analyze-strict    treat analyzer findings as errors");
@@ -6955,6 +7173,12 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
         if(result.ok!=1){_zag_eprintln("znc: invalid logic pattern");return 1;}
         _zag_print(result.source);return 0;
     }
+    if (@strEq(cmd, "freedom-laws")) { return freedom_cli_laws(); }
+    if (@strEq(cmd, "freedom-discover")) { return freedom_cli_discover(); }
+    if (@strEq(cmd, "freedom-adapt")) { return freedom_cli_adapt(); }
+    if (@strEq(cmd, "freedom-derive")) { return freedom_cli_derive(); }
+    if (@strEq(cmd, "freedom-microarch")) { return freedom_cli_microarch(); }
+    if (@strEq(cmd, "freedom-synth")) { return freedom_cli_synth(); }
     let logic_completion:i32=has_flag("--complete-logic");
     if(logic_completion==1&&(
         (!@strEq(cmd,"check")&&!@strEq(cmd,"build")&&!@strEq(cmd,"script")&&znc_source_path_command(cmd)==0)||
@@ -7234,21 +7458,33 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
     let safety_checked: i32 = has_flag("--safety=checked") | sanitize_memory;
     let v2_edition: i32 = @strEq(v2_project_edition(path), "2027") as i32;
     let foreground_transform:i32=foreground_transform_requested();
-    let zir_authority:ZirAuthority=zir_prepare_production_with_origins(code_decls,eff,unit.origins);
+    let need_zir_module:i32=(foreground_transform==1||snapshot.len>0||
+        has_flag("--emit-zir")==1||has_flag("--freedom-report")==1||
+        has_flag("--freedom-inspect")==1||znc_vectorize_requested()==1||
+        zir_native_ast_subset(code_decls)==1) as i32;
+    let zir_authority:ZirAuthority=zir_prepare_production_with_origins_streaming(
+        code_decls,eff,unit.origins,(need_zir_module==0) as i32);
     if(foreground_transform==1){
         if(unit.profile==ModuleProfile.script||safety_checked==1||v2_edition==1){
+            map.free[i32](&eff);
+            zir_free_module(&zir_authority.module);
             _zag_eprintln("znc: const-i32-add-v1 requires regular unsanitized x86-64 Zag");
             return 1;
         }
+        zir_free_module(&zir_authority.module);
         zir_authority=zir_prepare_const_i32_add_source_policy_with_origins(
             code_decls,eff,unit.origins,
             foreground_transform_policy(path,safety_checked,sanitize_memory));
         if(zir_authority.transform_count!=1){
+            map.free[i32](&eff);
+            zir_free_module(&zir_authority.module);
             _zag_eprintln("znc: requested const-i32-add-v1 had no checked source match; no artifact was emitted");
             return 1;
         }
     }
+    map.free[i32](&eff);
     if(zir_authority.valid==0){
+        zir_free_module(&zir_authority.module);
         _zag_eprintln(_zag_str_concat("znc: Zag IR verification failed; errors=",
             _zag_i64_to_str(zir_authority.verify_errors as i64)));
         return 1;
@@ -7311,6 +7547,31 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
     // owns the width rung) and BEFORE the cache key is built.  Off unless
     // --vectorize asked for it.
     zir_authority=znc_apply_vectorize(zir_authority,selected_cpu.features);
+    // Run the Wave 8B/8C/8D Freedom-Space pass by default on ordinary builds
+    // right after vectorization (unless --no-freedom, safety-checked, or
+    // foreground transform builds), failing closed to raw ZIR on verify fault.
+    let freedom_enabled: i32 = znc_freedom_enabled();
+    let freedom_reject_mask: i32 = znc_freedom_reject_mask();
+    let native_freedom_enabled: i32 = (freedom_enabled == 1 && (freedom_reject_mask & 16) == 0) as i32;
+    let zir_freedom_invoked: i32 = 0;
+    let zir_freedom_verified: i32 = 0;
+    let native_freedom_invoked: i32 = 0;
+    let freedom_stats: ZfpPassStats = zfp_empty_stats();
+    if (freedom_enabled == 1 && safety_checked == 0 && foreground_transform == 0) {
+        if (zir_native_subset_supported(zir_authority) == 1 || has_flag("--freedom-report") == 1 || has_flag("--freedom-inspect") == 1 || has_flag("--emit-zir") == 1) {
+            zir_authority = znc_apply_freedom(zir_authority, selected_cpu.features, &freedom_stats);
+            zir_freedom_invoked = 1;
+            if (freedom_stats.verified_ok == 1 && freedom_stats.spec_proof_verified == 1) {
+                zir_freedom_verified = 1;
+            }
+        }
+    }
+    // When this build will lower through the verified AST bridge rather than
+    // the scalar ZIR emitter or an edit session, release the ZIR module tree
+    // before native codegen allocates its monomorphized/instruction buffers.
+    if(snapshot.len==0&&zir_native_subset_supported(zir_authority)==0){
+        zir_free_module(&zir_authority.module);
+    }
     let data:ArrayList[u8]=make[u8](16);let code:ArrayList[u8]=make[u8](16);
     let project_root:[]u8=znc_project_root(dir_of(path));
     let cache_semantic:ZncForegroundCacheSemantic=ZncForegroundCacheSemantic{
@@ -7347,6 +7608,8 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
     let lower_calls:i64=0;
     let affine_count: i32 = 0;
     let native_route: i32 = 0;
+    let native_derived_count: i32 = 0;
+    let native_rejected_count: i32 = 0;
     if(compiler_identity.bytes>0&&cache_semantic.valid==1){
         let profile_text:[]u8="strict";if(unit.profile==ModuleProfile.script){profile_text="script";}
         let cache_config:PlannerConfig=znc_project_config(project_root,0);
@@ -7388,6 +7651,18 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
                     zvec_choose_lanes(znc_vectorize_policy(selected_cpu.features),"i32") as i64)))));
         abi_text=_zag_str_concat(abi_text,"|dynamic=");
         abi_text=_zag_str_concat(abi_text,_zag_i64_to_str(dynamic_mode));
+        if (freedom_enabled == 1) {
+            abi_text = _zag_str_concat(abi_text, "|freedom=on");
+            if (freedom_reject_mask != 0) {
+                abi_text = _zag_str_concat(abi_text, _zag_str_concat("|frej=", _zag_i64_to_str(freedom_reject_mask as i64)));
+            }
+            let fpin: []u8 = znc_freedom_pin_arch_flag();
+            if (fpin.len > 0) {
+                abi_text = _zag_str_concat(abi_text, _zag_str_concat("|fpin=", fpin));
+            }
+        } else {
+            abi_text = _zag_str_concat(abi_text, "|freedom=off");
+        }
         let policy_text:[]u8=_zag_str_concat("profile=",profile_text);
         policy_text=_zag_str_concat(policy_text,"|script_runtime=");
         policy_text=_zag_str_concat(policy_text,script_runtime_identity);
@@ -7395,22 +7670,24 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
         policy_text=_zag_str_concat(policy_text,_zag_str_concat("|affine-loops=",_zag_i64_to_str(affine_loops as i64)));
         let cache_key:ForegroundCacheKey=fc_key_identity(compiler_identity,zag_version(),project_root,path,src,unit.modules,unit.resources,cache_semantic.graph,selected_cpu.cache_key,abi_text,policy_text);
         let cached:ForegroundCacheResult=foreground_cache_load(project_root,cache_key,cache_config.max_cache_bytes);
-        if(cached.hit==1){free[u8](&code);free[u8](&data);code=cached.code;data=cached.data;cache_expected_code=zagd_content_hash(code.data[0..code.len]);cache_expected_data=zagd_content_hash(data.data[0..data.len]);cache_hit=1;}
+        if(cached.hit==1){zir_free_module(&zir_authority.module);free[u8](&code);free[u8](&data);code=cached.code;data=cached.data;cache_expected_code=zagd_content_hash(code.data[0..code.len]);cache_expected_data=zagd_content_hash(data.data[0..data.len]);cache_hit=1;}
         else{
             free[u8](&cached.code);free[u8](&cached.data);let nerr:i32=0;lower_calls=lower_calls+1;
             let prog: ArrayList[Instr] = lower_zir_program_mode_cpu_affine(zir_authority,
                 &nerr, &data, dynamic_mode, selected_cpu.features.popcnt, selected_cpu.features.bmi1,
                 selected_cpu.features.avx2, safety_checked, sanitize_memory, v2_edition,
                 x86_object_mode, affine_loops, &affine_count, &native_route);
+            zir_free_module(&zir_authority.module);
             if(nerr>0){_zag_println("znc: build aborted — unsupported constructs (see messages above)");return 1;}
             let vtarget:i32=znc_vectorize_target(selected_cpu.features);
             let vok:i32=1;
-            let vstaged:ArrayList[Instr]=znc_machine_vector_stage(prog,vtarget,&vok);
+            let vstaged:ArrayList[Instr]=znc_machine_vector_stage_consume(&prog,vtarget,&vok);
             free[Instr](&prog);
             if(vok==0){free[Instr](&vstaged);_zag_println("znc: hot reload aborted — vector lowering refused (see messages above)");return 1;}
             let prog2:ArrayList[Instr]=regalloc(vstaged);
             free[Instr](&vstaged);
-            let prog3:ArrayList[Instr]=optimize(prog2);
+            if (native_freedom_enabled == 1) { native_freedom_invoked = 1; }
+            let prog3:ArrayList[Instr]=optimize_freedom_consume_stats(&prog2,native_freedom_enabled,&native_derived_count,&native_rejected_count);
             free[Instr](&prog2);
             let opt:ArrayList[Instr]=peephole(prog3);
             free[Instr](&prog3);
@@ -7441,15 +7718,17 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
             selected_cpu.features.avx2, safety_checked, sanitize_memory, v2_edition, x86_object_mode,
                 affine_loops, &affine_count, &native_route);
         }
+        if(snapshot.len==0){zir_free_module(&zir_authority.module);}
         if(nerr>0){_zag_println("znc: build aborted — unsupported constructs (see messages above)");return 1;}
         let vtarget:i32=znc_vectorize_target(selected_cpu.features);
         let vok:i32=1;
-        let vstaged:ArrayList[Instr]=znc_machine_vector_stage(prog,vtarget,&vok);
+        let vstaged:ArrayList[Instr]=znc_machine_vector_stage_consume(&prog,vtarget,&vok);
         free[Instr](&prog);
         if(vok==0){free[Instr](&vstaged);_zag_println("znc: build aborted — vector lowering refused (see messages above)");return 1;}
         let prog2:ArrayList[Instr]=regalloc(vstaged);
         free[Instr](&vstaged);
-        let prog3:ArrayList[Instr]=optimize(prog2);
+        if (native_freedom_enabled == 1) { native_freedom_invoked = 1; }
+        let prog3:ArrayList[Instr]=optimize_freedom_consume_stats(&prog2,native_freedom_enabled,&native_derived_count,&native_rejected_count);
         free[Instr](&prog2);
         let opt:ArrayList[Instr]=peephole(prog3);
         free[Instr](&prog3);
@@ -7473,6 +7752,12 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
             _zag_println(_zag_str_concat("znc profile: METADATA-MISS reason=",
                 _zag_str_concat(foreground_profile_use.reason," codegen_effect=none cache_key_effect=none")));
         }
+    }
+    if (has_flag("--freedom-report") == 1) {
+        znc_print_freedom_report(
+            zir_freedom_invoked, zir_freedom_verified, native_freedom_invoked,
+            native_route, freedom_stats, native_derived_count, native_rejected_count
+        );
     }
 
     let out: []u8 = out_flag();
@@ -7521,6 +7806,10 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
         if(exports.len==0){_zag_eprintln("znc: x86-64 --emit-obj requires at least one pub fn annotated @cabi_export");return 1;}
         let syms:ArrayList[Elf64ObjectSymbol]=make[Elf64ObjectSymbol](exports.len);
         let oi:i32=0;while(oi<exports.len){let e:ZncObjectExport=get[ZncObjectExport](exports,oi);if(e.label<0||e.label>=object_labels.len){_zag_eprintln("znc: internal error: @cabi_export label was not encoded");return 1;}push[Elf64ObjectSymbol](&syms,Elf64ObjectSymbol{.name=e.name,.offset=get[i32](object_labels,e.label),.size=0});oi=oi+1;}
+        // Size each exported function by the next exported entry or the end of
+        // text so multi-symbol ET_REL objects and static archives carry
+        // deterministic non-zero st_size metadata in .symtab.
+        oi=0;while(oi<syms.len){let next:i32=code.len;let sj:i32=0;while(sj<syms.len){if(sj!=oi&&syms.data[sj].offset>syms.data[oi].offset&&syms.data[sj].offset<next){next=syms.data[sj].offset;}sj=sj+1;}syms.data[oi].size=next-syms.data[oi].offset;oi=oi+1;}
         if(object_relocs.len==0){
             if(write_elf_x86_64_object(out,code,syms)!=0){_zag_eprintln("znc: failed to write x86-64 ELF object");return 1;}
             _zag_println(_zag_str_concat("znc: wrote ELF64/x86-64 relocation-free C ABI object ",out));

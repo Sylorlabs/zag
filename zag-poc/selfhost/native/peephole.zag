@@ -1,92 +1,49 @@
 // selfhost/native/peephole.zag — a correctness-preserving, instruction-level
 // PEEPHOLE optimizer for Zag's from-scratch native x86-64 backend.
 //
-// It runs on the flat ArrayList[Instr] (see isa.zag) AFTER codegen and BEFORE
-// the assembler (x86.zag `encode`). It only ever rewrites STRICTLY-ADJACENT
-// instructions in straight-line code, and every rewrite is required to be
+// It runs on the flat ArrayList[Instr] (see isa.zag) AFTER regalloc/optimize
+// and BEFORE the assembler (x86.zag `encode`). Every rewrite is required to be
 // observationally equivalent to the code it replaces (same architectural state,
-// same flags-relevant behavior, same control flow). An optimizer that changes
-// program behavior is a catastrophic bug, so the rule set here is deliberately
-// tiny and each rule carries a soundness argument.
+// same live CPU flags, same memory effects, same control flow). An optimizer
+// that changes program behavior is a catastrophic bug, so every rule below
+// carries a soundness argument and strictly respects basic-block boundaries
+// (`K_LABEL`), calls/syscalls, memory aliasing, `RSP`/`RBP`, and live EFLAGS.
 //
-// ── RULES (each strictly adjacent, straight-line only) ───────────────────────
-//   R1  push r ; pop r        (same reg)  → (nothing)           net no-op
-//   R2  push r1 ; pop r2       (r1 != r2) → mov r2, r1
-//   R3  mov r, r              (K_MOV_RR, dst == src)            → (nothing)
-//   R4  store [b+d], rS ; load rD, [b+d]  (same b, same d)
-//                              → store [b+d], rS ; mov rD, rS   (store-to-load)
-//   R5a mov_imm r, a ; mov_imm r, b   (same r)  → mov_imm r, b  (dead first imm)
-//   R5b mov_imm r, a ; mov_rr  r, x   (x != r)  → mov_rr  r, x  (dead first imm)
-//   R6  consecutive dword extensions, or an extension beside a low mask
+// ── RULES ────────────────────────────────────────────────────────────────────
+//   R1   push r ; pop r        (same reg)   → (nothing)          net no-op
+//   R2   push r1 ; pop r2       (r1 != r2)  → mov r2, r1
+//   R3   mov r, r              (dst == src) → (nothing)
+//   R4   store [b+d], rS ; load rD, [b+d]   → store [b+d], rS ; mov rD, rS
+//   R5a  mov_imm r, a ; mov_imm r, b        → mov_imm r, b       (dead imm)
+//   R5b  mov_imm r, a ; mov_rr  r, x (x!=r) → mov_rr  r, x       (dead imm)
+//   R6   consecutive dword extensions, or an extension beside a low mask
+//   R7a  mov rB, rA ; mov rA, rB            → mov rB, rA         (copy-back)
+//   R7b  dead pure mov_imm/mov_rr/lea before unconditional overwrite of dst
+//   R8a  flag-safe identities: lea r,[r+0] → drop; lea rD,[rS+0] → mov rD,rS;
+//        shr/sar r,0 → drop; and when flags are dead: add/sub r,0 → drop,
+//        and/or r,r → drop, mov_imm r,0 → xor r,r
+//   R8b  flag-safe adjacent add_imm/sub_imm coalescing on the same reg
+//   R8c  flag-safe mov rA, rB ; add/sub rA, imm32 → lea rA, [rB ± imm32]
+//   R9a  3-instr in-place RMW fold: mov rA, rB ; op rA, X ; mov rB, rA → op rB, X
+//        (when rA is provably dead in the same basic block; preserves flags)
+//   R9b  copy-propagation into immediately following consumer when temp is dead
+//        (or self-overwriting load/lea rA, [rA+d] → load/lea rA, [rB+d])
+//   R10  jmp/jcc L ; LABEL L                → LABEL L            (fallthrough)
+//   BB   intra-basic-block store-to-load forwarding, redundant load elim, and
+//        redundant store elim with strict alias & breaker invalidation
 //
-// ── SOUNDNESS ────────────────────────────────────────────────────────────────
-// R1  `push r` writes [rsp-8]=r then rsp-=8; the immediately following `pop r`
-//     reads [rsp]→r (restoring the same value already in r) then rsp+=8. Net
-//     effect: rsp unchanged, r unchanged, and the 8 bytes written below the
-//     (restored) stack pointer are dead (a later push would overwrite them; the
-//     ABI red zone is not relied on here). Neither push nor pop touches RFLAGS.
-//     Because the two are adjacent, nothing observes the transient rsp or the
-//     scratch slot in between → removing both is sound.
-// R2  `push r1 ; pop r2` writes [rsp-8]=r1, rsp-=8, then r2=[rsp]=r1, rsp+=8.
-//     Architectural net effect: r2 = r1, rsp unchanged, flags unchanged. That is
-//     exactly `mov r2, r1` (REX.W 89 /r, which also leaves flags untouched). The
-//     only difference is the dead scratch write to [rsp-8], which — since the
-//     pair is adjacent and rsp is restored — is unobservable. Sound.
-// R3  `mov r, r` copies r into itself: no architectural change, no flags change
-//     (mov never touches flags). Removing it is a pure no-op. Sound.
-// R4  `store [b+d], rS` writes memory cell M=[b+d] := rS; it READS rS and the
-//     base reg b, and WRITES neither (a store mutates memory only — it does not
-//     change rS, b, or any register, and `mov [m],r` touches no flags). The
-//     immediately-following `load rD, [b+d]` reads that SAME cell M back into rD,
-//     so afterwards rD == rS. Because the pair is strictly adjacent with the SAME
-//     (base,disp), nothing between the store and the load can have changed cell
-//     M or the value in rS, so the load is guaranteed to observe exactly rS.
-//     Replacing the load with `mov rD, rS` therefore yields the IDENTICAL rD and
-//     leaves M (the store) untouched and flags untouched. It is sound for EVERY
-//     register choice: if b==rS the store still leaves rS intact; if rD==b the
-//     `mov rD,rS` writes the same value the memory load would have produced; and
-//     if rD==rS it degenerates to `mov r,r` (R3 then deletes it), matching the
-//     original load-of-own-stored-value no-op. Sound.
-// R5a `mov_imm r, a ; mov_imm r, b` (same r): the second UNCONDITIONALLY writes
-//     r := b and its source is an immediate, so it never READS r — the value a is
-//     therefore dead (and, being adjacent, unread by anything in between). Both
-//     movs leave flags untouched. Dropping the first leaves r := b with identical
-//     final state. Sound. (Same dest is required; otherwise both writes matter.)
-// R5b `mov_imm r, a ; mov_rr r, x` with x != r: `mov r, x` reads x (NOT r, since
-//     x != r) and unconditionally writes r := (value of x). The value a is again
-//     dead and unread between. Flags untouched. Dropping the first imm yields the
-//     identical r := x. The x != r guard is ESSENTIAL: if x == r the second is
-//     `mov r,r` (a no-op that R3 removes) and the first imm is the live writer of
-//     r — dropping it would CHANGE behavior. So we only fire when src != dst.
-// R6  Both extensions preserve the same 32 low bits and leave flags alone.
-//     A nonnegative imm32 mask reads just those bits and produces a value that
-//     either extension would leave identical. Keep the AND and its flags.
+// ── FIXPOINT TERMINATION ─────────────────────────────────────────────────────
+// Every rule strictly decreases the well-founded lexicographic measure
+//   (len(prog), load_count, lea_zero_count, mov_imm_zero_count),
+// so the fixpoint loop is guaranteed to terminate.
 //
-// ── WHY ADJACENCY IS SAFE (the place peepholes introduce bugs) ───────────────
-// A pair is "fusable" ONLY when the two instructions sit at consecutive list
-// indices i and i+1 with NOTHING between them. This single-pass shape makes the
-// dangerous cases impossible by construction:
-//   • A K_LABEL between two candidates is itself at index i+1, so the instruction
-//     at i+1 is a label, not the partner we need — the per-rule guard on the
-//     i+1 KIND fails and we leave instruction i alone. This matters because
-//     control can ARRIVE at the label, so the pair is NOT adjacent in execution.
-//   • A branch/transfer (K_JMP/K_JE../K_CALL/K_RET/K_SYSCALL) between them is the
-//     same story: it occupies i+1, so the kind guard fails and nothing is fused.
-// We therefore never need an explicit "is there a label/branch between them?"
-// scan — there is never anything *between* i and i+1 to begin with. Every rule
-// below inspects ONLY get(prog,i) and get(prog,i+1).
-//
-// ── FIXPOINT ─────────────────────────────────────────────────────────────────
-// One pass can expose a new opportunity for the next (e.g. R3 deleting a
-// `mov r,r` can make a surrounding push/pop adjacent; R4 can produce a `mov r,r`
-// that R3 then removes). `peephole` repeats passes until a whole pass makes no
-// change, then returns the result.
-//
-// LANGUAGE SUBSET: stmts end ';'. No `<<`/`>>`, no `|`/`||`. `&`,`%`,`/`,`*`,
-// `+`,`-`, comparisons and `&&` are OK. No break/continue (flag-guarded while).
+// LANGUAGE SUBSET: stmts end ';'. No `<<`/`>>`, no `|`. `&`,`&&`,`||`,`%`,`/`,
+// `*`,`+`,`-`, comparisons are OK. No break/continue (flag-guarded while).
 // Deref a pointer field as `p.*.field`. switch only for unions — here plain if.
 
 @import("isa.zag")
+
+// ── classification helpers ───────────────────────────────────────────────────
 
 fn ph_is_dword_extension(k: i32) i32 {
     return (k == K_MOVSXD() || k == K_ZEXT32()) as i32;
@@ -94,6 +51,223 @@ fn ph_is_dword_extension(k: i32) i32 {
 
 fn ph_is_low_mask(ins: Instr) i32 {
     return (ins.kind == K_AND_RI() && ins.imm >= 0 && ins.imm <= 2147483647) as i32;
+}
+
+// A basic-block breaker: control can arrive (LABEL) or leave (branches, calls,
+// ret, syscall). No liveness, flag, or memory-value assumption crosses a breaker.
+fn ph_is_breaker(k: i32) i32 {
+    if (k == K_LABEL())    { return 1; }
+    if (k == K_JMP())      { return 1; }
+    if (k == K_JE())       { return 1; }
+    if (k == K_JNE())      { return 1; }
+    if (k == K_JL())       { return 1; }
+    if (k == K_JLE())      { return 1; }
+    if (k == K_JG())       { return 1; }
+    if (k == K_JGE())      { return 1; }
+    if (k == K_CALL())     { return 1; }
+    if (k == K_CALL_REG()) { return 1; }
+    if (k == K_CALL_EXT()) { return 1; }
+    if (k == K_RET())      { return 1; }
+    if (k == K_SYSCALL())  { return 1; }
+    return 0;
+}
+
+fn ph_is_jcc(k: i32) i32 {
+    if (k == K_JE())  { return 1; }
+    if (k == K_JNE()) { return 1; }
+    if (k == K_JL())  { return 1; }
+    if (k == K_JLE()) { return 1; }
+    if (k == K_JG())  { return 1; }
+    if (k == K_JGE()) { return 1; }
+    return 0;
+}
+
+// Instructions that unconditionally overwrite ALL arithmetic flags (CF/OF/SF/ZF/PF).
+fn ph_writes_all_flags(k: i32) i32 {
+    if (k == K_ADD_RR() || k == K_SUB_RR() || k == K_CMP_RR()) { return 1; }
+    if (k == K_AND_RR() || k == K_OR_RR()  || k == K_XOR_RR()) { return 1; }
+    if (k == K_ADD_RI() || k == K_SUB_RI() || k == K_CMP_RI()) { return 1; }
+    if (k == K_AND_RI() || k == K_NEG()) { return 1; }
+    return 0;
+}
+
+// Instructions known to neither read nor modify EFLAGS. Anything NOT listed
+// here (and not a breaker/full-flag-writer) is treated conservatively as
+// potentially reading flags.
+fn ph_is_flag_neutral(k: i32) i32 {
+    if (k == K_MOV_IMM() || k == K_MOV_RR() || k == K_MOVSXD() || k == K_ZEXT32()) { return 1; }
+    if (k == K_LOAD()    || k == K_STORE()  || k == K_LEA()    || k == K_LEA_LBL()) { return 1; }
+    if (k == K_LOAD8()   || k == K_STORE8() || k == K_LOAD16() || k == K_STORE16()) { return 1; }
+    if (k == K_LOAD32()  || k == K_STORE32()) { return 1; }
+    if (k == K_PUSH()    || k == K_POP()    || k == K_BSWAP()  || k == K_PREFETCHT0()) { return 1; }
+    if (k == K_FMOVQ_GX() || k == K_FMOVQ_XG() || k == K_FADD() || k == K_FSUB()) { return 1; }
+    if (k == K_FMUL()     || k == K_FDIV()     || k == K_FSI2SD() || k == K_FTSD2SI()) { return 1; }
+    if (k == K_FSD2SS()   || k == K_FSS2SD()   || k == K_FXORPS() || k == K_FSQRTSD()) { return 1; }
+    if (k == K_MOVDQU_LOAD() || k == K_MOVDQU_STORE()) { return 1; }
+    return 0;
+}
+
+// Conservative backward flag-liveness scan: flags_dead[i] == 1 ONLY when
+// EFLAGS after instruction i are provably overwritten before any Jcc, SETCC,
+// LABEL, JMP, or unknown instruction.
+fn ph_prescan_flags(prog: ArrayList[Instr], n: i32, flags_dead: *ArrayList[i32]) void {
+    let live: i32 = 1; // conservative at end of stream
+    let i: i32 = n - 1;
+    while (i >= 0) {
+        let ins: Instr = get[Instr](prog, i);
+        let k: i32 = ins.kind;
+        if (ph_is_breaker(k) == 1) {
+            // Conditional jumps directly read flags; labels and jumps are
+            // treated conservatively as potentially live-in to a flag reader.
+            // Calls/ret/syscall do not consume EFLAGS under System V AMD64.
+            if (ph_is_jcc(k) == 1 || k == K_LABEL() || k == K_JMP()) { live = 1; }
+            else { live = 0; }
+        } else if (k == K_SETCC()) {
+            live = 1;
+        } else if (ph_writes_all_flags(k) == 1) {
+            if (live == 0) { set[i32](flags_dead, i, 1); }
+            live = 0;
+        } else if (ph_is_flag_neutral(k) == 1) {
+            if (live == 0) { set[i32](flags_dead, i, 1); }
+        } else {
+            // Unknown or partial-flag instruction: assume it might read flags.
+            live = 1;
+        }
+        i = i - 1;
+    }
+}
+
+fn ph_fits32(v: i64) i32 {
+    let lo: i64 = 0 - 2147483648;
+    let hi: i64 = 2147483647;
+    if (v < lo) { return 0; }
+    if (v > hi) { return 0; }
+    return 1;
+}
+
+// Conservative GPR read-set: returns 1 if `ins` might read GPR `r`.
+// Unknown kinds return 1 (safe over-approximation).
+fn ph_reads_reg(ins: Instr, r: i32) i32 {
+    let k: i32 = ins.kind;
+    let d: i32 = ins.dst;
+    let s: i32 = ins.src;
+    if (k == K_MOV_IMM() || k == K_SETCC() || k == K_LEA_LBL()) { return 0; }
+    if (k == K_POP()) { return (r == R_RSP()) as i32; }
+    if (k == K_PUSH()) { return (d == r || r == R_RSP()) as i32; }
+    if (k == K_MOV_RR() || k == K_MOVSXD() || k == K_ZEXT32() ||
+        k == K_LOAD()   || k == K_LOAD8()  || k == K_LOAD16() || k == K_LOAD32() ||
+        k == K_LEA()    || k == K_BSR()    || k == K_POPCNT() || k == K_TZCNT()  ||
+        k == K_FMOVQ_GX() || k == K_FSI2SD() || k == K_X87_LOAD() ||
+        k == K_MOVDQU_LOAD() || k == K_VMOVDQU_LOAD()) {
+        return (s == r) as i32;
+    }
+    if (k == K_ADD_RR() || k == K_SUB_RR() || k == K_IMUL_RR() || k == K_CMP_RR() ||
+        k == K_AND_RR() || k == K_OR_RR()  || k == K_XOR_RR()  ||
+        k == K_STORE()  || k == K_STORE8() || k == K_STORE16() || k == K_STORE32() ||
+        k == K_XCHG_MEM() || k == K_XADD_MEM()) {
+        return (d == r || s == r) as i32;
+    }
+    if (k == K_ADD_RI() || k == K_SUB_RI() || k == K_CMP_RI() || k == K_AND_RI() ||
+        k == K_NEG()    || k == K_SHR_RI() || k == K_SAR_RI() || k == K_BSWAP()  ||
+        k == K_PREFETCHT0() || k == K_X87_STORE() || k == K_MOVDQU_STORE()) {
+        return (d == r) as i32;
+    }
+    if (k == K_SHL_CL() || k == K_SAR_CL() || k == K_SHR_CL()) {
+        return (d == r || r == R_RCX()) as i32;
+    }
+    if (k == K_IDIV() || k == K_UDIV()) {
+        return (r == R_RAX() || r == R_RDX() || s == r) as i32;
+    }
+    if (k == K_FMOVQ_XG() || k == K_FTSD2SI() ||
+        k == K_FADD()     || k == K_FSUB()    || k == K_FMUL()    || k == K_FDIV() ||
+        k == K_FUCOMI()   || k == K_FSD2SS()  || k == K_FSS2SD()  || k == K_FXORPS() ||
+        k == K_FSQRTSD()  || k == K_X87_SIN() || k == K_X87_COS() || k == K_X87_SQRT() ||
+        k == K_PADDD()    || k == K_PSUBD()   || k == K_PAND()    || k == K_POR() || k == K_PXOR()) {
+        return 0;
+    }
+    return 1;
+}
+
+// Conservative under-approximation: returns 1 ONLY when `ins` unconditionally
+// overwrites all 64 bits of GPR `r`.
+fn ph_uncond_writes_reg(ins: Instr, r: i32) i32 {
+    let k: i32 = ins.kind;
+    if (k == K_MOV_IMM() || k == K_MOV_RR() || k == K_MOVSXD() || k == K_ZEXT32() ||
+        k == K_POP()     || k == K_LOAD()   || k == K_LOAD8()  || k == K_LOAD16() ||
+        k == K_LOAD32()  || k == K_LEA()    || k == K_LEA_LBL()|| k == K_SETCC()  ||
+        k == K_FMOVQ_XG()|| k == K_FTSD2SI()) {
+        return (ins.dst == r) as i32;
+    }
+    return 0;
+}
+
+// Conservative over-approximation: returns 1 if `ins` might modify GPR `r`.
+// Unknown kinds return 1.
+fn ph_may_write_reg(ins: Instr, r: i32) i32 {
+    let k: i32 = ins.kind;
+    if (k == K_MOV_IMM() || k == K_MOV_RR() || k == K_MOVSXD() || k == K_ZEXT32() ||
+        k == K_ADD_RR()  || k == K_SUB_RR() || k == K_IMUL_RR()|| k == K_AND_RR() ||
+        k == K_OR_RR()   || k == K_XOR_RR() || k == K_ADD_RI() || k == K_SUB_RI() ||
+        k == K_AND_RI()  || k == K_LOAD()   || k == K_LOAD8()  || k == K_LOAD16() ||
+        k == K_LOAD32()  || k == K_LEA()    || k == K_LEA_LBL()|| k == K_SETCC()  ||
+        k == K_NEG()     || k == K_SHR_RI() || k == K_SAR_RI() || k == K_SHL_CL() ||
+        k == K_SAR_CL()  || k == K_SHR_CL() || k == K_BSWAP()  || k == K_BSR()    ||
+        k == K_POPCNT()  || k == K_TZCNT()  || k == K_FMOVQ_XG() || k == K_FTSD2SI()) {
+        return (ins.dst == r) as i32;
+    }
+    if (k == K_POP())  { return (ins.dst == r || r == R_RSP()) as i32; }
+    if (k == K_PUSH()) { return (r == R_RSP()) as i32; }
+    if (k == K_IDIV() || k == K_UDIV()) { return (r == R_RAX() || r == R_RDX()) as i32; }
+    if (k == K_CMP_RR() || k == K_CMP_RI() ||
+        k == K_STORE()  || k == K_STORE8() || k == K_STORE16() || k == K_STORE32() ||
+        k == K_PREFETCHT0() || k == K_FMOVQ_GX() || k == K_FSI2SD() ||
+        k == K_FADD()   || k == K_FSUB()   || k == K_FMUL()    || k == K_FDIV() ||
+        k == K_FUCOMI() || k == K_FSD2SS() || k == K_FSS2SD()  || k == K_FXORPS() ||
+        k == K_FSQRTSD()|| k == K_X87_LOAD() || k == K_X87_STORE() ||
+        k == K_X87_SIN()|| k == K_X87_COS()  || k == K_X87_SQRT() ||
+        k == K_MOVDQU_LOAD() || k == K_MOVDQU_STORE() ||
+        k == K_PADDD()  || k == K_PSUBD()  || k == K_PAND() || k == K_POR() || k == K_PXOR()) {
+        return 0;
+    }
+    return 1;
+}
+
+// Could instruction `k` write memory (other than K_STORE which is handled
+// explicitly by ph_bb_pass)? Unknown kinds return 1 (clears memory cache).
+fn ph_may_write_mem(k: i32) i32 {
+    if (k == K_MOV_IMM() || k == K_MOV_RR() || k == K_MOVSXD() || k == K_ZEXT32() ||
+        k == K_ADD_RR()  || k == K_SUB_RR() || k == K_IMUL_RR()|| k == K_CMP_RR() ||
+        k == K_AND_RR()  || k == K_OR_RR()  || k == K_XOR_RR() ||
+        k == K_ADD_RI()  || k == K_SUB_RI() || k == K_CMP_RI() || k == K_AND_RI() ||
+        k == K_LOAD()    || k == K_LOAD8()  || k == K_LOAD16() || k == K_LOAD32() ||
+        k == K_LEA()     || k == K_LEA_LBL()|| k == K_SETCC()  || k == K_NEG()    ||
+        k == K_POP()     || k == K_IDIV()   || k == K_UDIV()   ||
+        k == K_SHR_RI()  || k == K_SAR_RI() || k == K_SHL_CL() || k == K_SAR_CL() || k == K_SHR_CL() ||
+        k == K_BSWAP()   || k == K_BSR()    || k == K_POPCNT() || k == K_TZCNT()  || k == K_PREFETCHT0() ||
+        k == K_FMOVQ_GX()|| k == K_FMOVQ_XG() || k == K_FADD() || k == K_FSUB()   ||
+        k == K_FMUL()    || k == K_FDIV()   || k == K_FUCOMI() || k == K_FSI2SD() ||
+        k == K_FTSD2SI() || k == K_FSD2SS() || k == K_FSS2SD() || k == K_FXORPS() ||
+        k == K_FSQRTSD() || k == K_X87_LOAD() || k == K_X87_SIN() || k == K_X87_COS() || k == K_X87_SQRT() ||
+        k == K_MOVDQU_LOAD() || k == K_PADDD() || k == K_PSUBD() || k == K_PAND() || k == K_POR() || k == K_PXOR()) {
+        return 0;
+    }
+    return 1;
+}
+
+// Intra-basic-block forward liveness check: returns 1 ONLY when GPR `r` is
+// provably overwritten (without being read first) before the end of the
+// current basic block. Stops at every breaker and returns 0 (live-out).
+fn ph_reg_dead_after(prog: ArrayList[Instr], idx: i32, r: i32, n: i32) i32 {
+    if (r == R_RSP() || r == R_RBP()) { return 0; }
+    let j: i32 = idx + 1;
+    while (j < n) {
+        let ins: Instr = get[Instr](prog, j);
+        if (ph_is_breaker(ins.kind) == 1) { return 0; }
+        if (ph_reads_reg(ins, r) == 1) { return 0; }
+        if (ph_uncond_writes_reg(ins, r) == 1) { return 1; }
+        j = j + 1;
+    }
+    return 0;
 }
 
 // Both instructions write the same register, and the second reads that value.
@@ -115,48 +289,96 @@ fn ph_fold_dword_pair(first: Instr, second: Instr, result: *Instr) i32 {
     return 0;
 }
 
-// ── one optimization pass ────────────────────────────────────────────────────
-// Scans `prog` left-to-right, emitting a new list with all rules applied to
-// strictly-adjacent pairs. Sets `changed.*` to 1 if anything was rewritten.
-//
-// NOTE on length: R2/R4 are length-neutral (1 instr in, 1 instr out via the mov
-// they emit plus the kept store), R1/R3/R5 shrink, and the no-op default copies
-// one. A pass therefore never GROWS the program, so n+1 capacity always suffices.
+// Check if `k` is a unary/immediate RMW op eligible for R9a (mov; op; mov).
+fn ph_is_rmw_imm_op(k: i32) i32 {
+    if (k == K_ADD_RI() || k == K_SUB_RI() || k == K_AND_RI()) { return 1; }
+    if (k == K_SHR_RI() || k == K_SAR_RI() || k == K_NEG())    { return 1; }
+    return 0;
+}
+
+// Check if `k` is a binary reg-reg RMW op eligible for R9a (mov; op; mov).
+fn ph_is_rmw_rr_op(k: i32) i32 {
+    if (k == K_ADD_RR() || k == K_SUB_RR() || k == K_IMUL_RR()) { return 1; }
+    if (k == K_AND_RR() || k == K_OR_RR()  || k == K_XOR_RR())  { return 1; }
+    return 0;
+}
+
+// ── one local peephole pass ──────────────────────────────────────────────────
 fn ph_pass(prog: ArrayList[Instr], changed: *i32) ArrayList[Instr] {
     let n: i32 = len[Instr](prog);
     let out: ArrayList[Instr] = make[Instr](n + 1);
+    let flagsd: ArrayList[i32] = make[i32](n + 1);
+    let fz: i32 = 0;
+    while (fz < n) { push[i32](&flagsd, 0); fz = fz + 1; }
+    ph_prescan_flags(prog, n, &flagsd);
 
     let i: i32 = 0;
     while (i < n) {
         let cur: Instr = get[Instr](prog, i);
+        let k: i32 = cur.kind;
 
-        // ── R3: mov r, r  →  (drop) ──────────────────────────────────────────
-        // Single-instruction rule; no adjacency needed.
-        if (cur.kind == K_MOV_RR() && cur.dst == cur.src) {
+        // ── R3: mov r, r → (drop) ────────────────────────────────────────────
+        if (k == K_MOV_RR() && cur.dst == cur.src) {
             changed.* = 1;
             i = i + 1;
         } else {
-            // ── pair rules need a strictly-adjacent successor at i+1 ─────────
             let have_next: i32 = 0;
             if (i + 1 < n) { have_next = 1; }
-
             let handled: i32 = 0;
 
+            // ── R8a (flag-free): lea r, [r + 0] → drop; lea rD, [rS + 0] → mov ─
+            if (handled == 0 && k == K_LEA() && cur.disp == 0) {
+                if (cur.dst == cur.src) {
+                    changed.* = 1;
+                    i = i + 1;
+                    handled = 1;
+                } else {
+                    push[Instr](&out, i_mov_rr(cur.dst, cur.src));
+                    changed.* = 1;
+                    i = i + 1;
+                    handled = 1;
+                }
+            }
+
+            // ── R8a (flag-free): shift by 0 → drop ───────────────────────────
+            if (handled == 0 && (k == K_SHR_RI() || k == K_SAR_RI()) && (cur.imm & 63) == 0) {
+                changed.* = 1;
+                i = i + 1;
+                handled = 1;
+            }
+
+            // ── R8a (flag-dead): add/sub r, 0 ; and/or r, r → drop ───────────
+            if (handled == 0 && get[i32](flagsd, i) == 1) {
+                if ((k == K_ADD_RI() || k == K_SUB_RI()) && cur.imm == 0) {
+                    changed.* = 1;
+                    i = i + 1;
+                    handled = 1;
+                } else if ((k == K_AND_RR() || k == K_OR_RR()) && cur.dst == cur.src) {
+                    changed.* = 1;
+                    i = i + 1;
+                    handled = 1;
+                }
+            }
+
+            // ── R10: jmp/jcc L ; LABEL L → drop jump (fallthrough to L) ──────
+            if (have_next == 1 && handled == 0 && (k == K_JMP() || ph_is_jcc(k) == 1)) {
+                let nxt10: Instr = get[Instr](prog, i + 1);
+                if (nxt10.kind == K_LABEL() && nxt10.lbl == cur.lbl) {
+                    changed.* = 1;
+                    i = i + 1;
+                    handled = 1;
+                }
+            }
+
             // ── R1 / R2: push then pop ───────────────────────────────────────
-            if (have_next == 1 && handled == 0 && cur.kind == K_PUSH()) {
+            if (have_next == 1 && handled == 0 && k == K_PUSH()) {
                 let nxt: Instr = get[Instr](prog, i + 1);
-                // The instruction at i+1 must itself be the POP — if a K_LABEL,
-                // a branch, or anything else sits there, this guard fails and we
-                // fall through to "emit cur unchanged". That is precisely the
-                // label/branch safety property.
                 if (nxt.kind == K_POP()) {
                     if (cur.dst == nxt.dst) {
-                        // ── R1: push r ; pop r  →  (drop both) ──────────────
                         changed.* = 1;
                         i = i + 2;
                         handled = 1;
                     } else {
-                        // ── R2: push r1 ; pop r2  →  mov r2, r1 ─────────────
                         push[Instr](&out, i_mov_rr(nxt.dst, cur.dst));
                         changed.* = 1;
                         i = i + 2;
@@ -165,17 +387,13 @@ fn ph_pass(prog: ArrayList[Instr], changed: *i32) ArrayList[Instr] {
                 }
             }
 
-            // ── R4: store [b+d], rS ; load rD, [b+d]  (same b, same d) ───────
-            // store: kind=K_STORE, dst=base, src=rS, disp=d   (i_store(base,disp,src))
-            // load : kind=K_LOAD,  dst=rD,   src=base, disp=d  (i_load(dst,base,disp))
-            // Keep the store; replace the load with `mov rD, rS`.
-            if (have_next == 1 && handled == 0 && cur.kind == K_STORE()) {
+            // ── R4: store [b+d], rS ; load rD, [b+d] → store ; mov rD, rS ────
+            if (have_next == 1 && handled == 0 && k == K_STORE()) {
                 let nxt4: Instr = get[Instr](prog, i + 1);
                 if (nxt4.kind == K_LOAD()) {
-                    // SAME base register AND SAME displacement, else do nothing.
                     if (cur.dst == nxt4.src && cur.disp == nxt4.disp) {
-                        push[Instr](&out, cur);                       // keep the store
-                        push[Instr](&out, i_mov_rr(nxt4.dst, cur.src)); // mov rD, rS
+                        push[Instr](&out, cur);
+                        push[Instr](&out, i_mov_rr(nxt4.dst, cur.src));
                         changed.* = 1;
                         i = i + 2;
                         handled = 1;
@@ -183,32 +401,219 @@ fn ph_pass(prog: ArrayList[Instr], changed: *i32) ArrayList[Instr] {
                 }
             }
 
-            // ── R5: mov_imm r, a ; (mov_imm r, b | mov_rr r, x≠r)  → drop first
-            if (have_next == 1 && handled == 0 && cur.kind == K_MOV_IMM()) {
-                let nxt5: Instr = get[Instr](prog, i + 1);
-                let drop_first: i32 = 0;
-                // R5a: next is mov_imm into the SAME register (unconditional
-                // overwrite, immediate source never reads r).
-                if (nxt5.kind == K_MOV_IMM() && nxt5.dst == cur.dst) {
-                    drop_first = 1;
+            // ── R5 / R7b: dead pure reg write (mov_imm / mov_rr / lea) before
+            //    unconditional overwrite of the same destination register ───────
+            if (have_next == 1 && handled == 0 &&
+                (k == K_MOV_IMM() || k == K_MOV_RR() || k == K_LEA())) {
+                if (cur.dst != R_RSP() && cur.dst != R_RBP()) {
+                    let nxt5: Instr = get[Instr](prog, i + 1);
+                    if (ph_uncond_writes_reg(nxt5, cur.dst) == 1 &&
+                        ph_reads_reg(nxt5, cur.dst) == 0) {
+                        changed.* = 1;
+                        i = i + 1;
+                        handled = 1;
+                    }
                 }
-                // R5b: next is mov_rr into the SAME register from a DIFFERENT
-                // source (so it does not read r). src==dst is `mov r,r`, which
-                // would NOT overwrite r meaningfully — we must NOT drop then.
-                if (nxt5.kind == K_MOV_RR() && nxt5.dst == cur.dst && nxt5.src != cur.dst) {
-                    drop_first = 1;
-                }
-                if (drop_first == 1) {
-                    // Skip emitting `cur` (the dead imm); keep the overwriter for
-                    // the next loop iteration to emit/optimize normally.
+            }
+
+            // ── R7a: mov rB, rA ; mov rA, rB → mov rB, rA (copy-back) ────────
+            if (have_next == 1 && handled == 0 && k == K_MOV_RR()) {
+                let nxt7: Instr = get[Instr](prog, i + 1);
+                if (nxt7.kind == K_MOV_RR() && nxt7.dst == cur.src && nxt7.src == cur.dst) {
+                    push[Instr](&out, cur);
                     changed.* = 1;
-                    i = i + 1;
+                    i = i + 2;
                     handled = 1;
                 }
             }
 
+            // ── R9a: 3-instr in-place RMW fold ───────────────────────────────
+            //   mov rA, rB ; op rA, X ; mov rB, rA  →  op rB, X
+            //   (when rA is provably dead after i+2 in the same basic block;
+            //    preserves flags identically!)
+            if (i + 2 < n && handled == 0 && k == K_MOV_RR() &&
+                cur.dst != cur.src && cur.dst != R_RSP() && cur.src != R_RSP()) {
+                let mid: Instr = get[Instr](prog, i + 1);
+                let tail: Instr = get[Instr](prog, i + 2);
+                if (tail.kind == K_MOV_RR() && tail.dst == cur.src && tail.src == cur.dst) {
+                    if (ph_reg_dead_after(prog, i + 2, cur.dst, n) == 1) {
+                        let ok_rmw: i32 = 0;
+                        if (ph_is_rmw_imm_op(mid.kind) == 1 && mid.dst == cur.dst) {
+                            ok_rmw = 1;
+                        }
+                        if (ph_is_rmw_rr_op(mid.kind) == 1 && mid.dst == cur.dst &&
+                            mid.src != cur.dst && mid.src != cur.src) {
+                            ok_rmw = 1;
+                        }
+                        if (ok_rmw == 1) {
+                            let folded9a: Instr = mid;
+                            folded9a.dst = cur.src;
+                            push[Instr](&out, folded9a);
+                            changed.* = 1;
+                            i = i + 3;
+                            handled = 1;
+                        }
+                    }
+                }
+            }
+
+            // ── R8c: flag-safe mov rA, rB ; add/sub rA, imm32 → lea rA,[rB±imm]
+            if (have_next == 1 && handled == 0 && k == K_MOV_RR() &&
+                cur.dst != cur.src && cur.dst != R_RSP() && cur.src != R_RSP()) {
+                let nxt8c: Instr = get[Instr](prog, i + 1);
+                if ((nxt8c.kind == K_ADD_RI() || nxt8c.kind == K_SUB_RI()) &&
+                    nxt8c.dst == cur.dst && get[i32](flagsd, i + 1) == 1) {
+                    let disp8c: i64 = nxt8c.imm;
+                    if (nxt8c.kind == K_SUB_RI()) { disp8c = 0 - nxt8c.imm; }
+                    if (ph_fits32(disp8c) == 1) {
+                        push[Instr](&out, i_lea(cur.dst, cur.src, disp8c as i32));
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    }
+                }
+            }
+
+            // ── R9b: copy-propagation into immediately following consumer ────
+            //   mov rA, rB ; consumer(rA) → consumer(rB)
+            //   (either self-overwriting load/lea rA,[rA+d], or rA dead after i+1)
+            if (have_next == 1 && handled == 0 && k == K_MOV_RR() &&
+                cur.dst != cur.src && cur.dst != R_RSP() && cur.src != R_RSP()) {
+                let rA: i32 = cur.dst;
+                let rB: i32 = cur.src;
+                let nxt9: Instr = get[Instr](prog, i + 1);
+                let nk: i32 = nxt9.kind;
+                // Case 1: self-overwriting load/lea rA, [rA + d]
+                if ((nk == K_LOAD() || nk == K_LOAD8() || nk == K_LOAD16() ||
+                     nk == K_LOAD32() || nk == K_LEA()) &&
+                    nxt9.dst == rA && nxt9.src == rA) {
+                    let repl1: Instr = nxt9;
+                    repl1.src = rB;
+                    push[Instr](&out, repl1);
+                    changed.* = 1;
+                    i = i + 2;
+                    handled = 1;
+                } else if (ph_reg_dead_after(prog, i + 1, rA, n) == 1) {
+                    // Case 2: rA is dead after nxt9 in the same basic block
+                    if ((nk == K_LOAD() || nk == K_LOAD8() || nk == K_LOAD16() ||
+                         nk == K_LOAD32() || nk == K_LEA()) && nxt9.src == rA) {
+                        let repl2: Instr = nxt9;
+                        repl2.src = rB;
+                        push[Instr](&out, repl2);
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    } else if ((nk == K_STORE() || nk == K_STORE8() ||
+                                nk == K_STORE16() || nk == K_STORE32()) &&
+                               (nxt9.dst == rA || nxt9.src == rA)) {
+                        let repl3: Instr = nxt9;
+                        if (repl3.dst == rA) { repl3.dst = rB; }
+                        if (repl3.src == rA) { repl3.src = rB; }
+                        push[Instr](&out, repl3);
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    } else if (nk == K_CMP_RR() && (nxt9.dst == rA || nxt9.src == rA)) {
+                        let repl4: Instr = nxt9;
+                        if (repl4.dst == rA) { repl4.dst = rB; }
+                        if (repl4.src == rA) { repl4.src = rB; }
+                        push[Instr](&out, repl4);
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    } else if (nk == K_CMP_RI() && nxt9.dst == rA) {
+                        let repl5: Instr = nxt9;
+                        repl5.dst = rB;
+                        push[Instr](&out, repl5);
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    } else if (nk == K_MOV_RR() && nxt9.src == rA && nxt9.dst != rA) {
+                        let repl6: Instr = nxt9;
+                        repl6.src = rB;
+                        push[Instr](&out, repl6);
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    } else if (ph_is_rmw_rr_op(nk) == 1 && nxt9.src == rA && nxt9.dst != rA) {
+                        let repl7: Instr = nxt9;
+                        repl7.src = rB;
+                        push[Instr](&out, repl7);
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    }
+                }
+            }
+
+            // ── R9c: general address-mode displacement folding ───────────────
+            //   lea rA, [rB + d1] ; load*/lea rD, [rA + d2] → load*/lea rD, [rB + (d1+d2)]
+            //   lea rA, [rB + d1] ; store* [rA + d2], rS    → store* [rB + (d1+d2)], rS
+            //   (flag-neutral; requires rA overwritten or dead after i+1 and d1+d2 fits disp32)
+            if (have_next == 1 && handled == 0 && k == K_LEA() &&
+                cur.dst != R_RSP() && cur.src != R_RSP()) {
+                let rA: i32 = cur.dst;
+                let rB: i32 = cur.src;
+                let nxt9c: Instr = get[Instr](prog, i + 1);
+                let nk9c: i32 = nxt9c.kind;
+                let sum_disp: i64 = (cur.disp as i64) + (nxt9c.disp as i64);
+                if (ph_fits32(sum_disp) == 1) {
+                    if ((nk9c == K_LOAD() || nk9c == K_LOAD8() || nk9c == K_LOAD16() ||
+                         nk9c == K_LOAD32() || nk9c == K_LEA()) &&
+                        nxt9c.src == rA &&
+                        (nxt9c.dst == rA || ph_reg_dead_after(prog, i + 1, rA, n) == 1)) {
+                        let repl9c: Instr = nxt9c;
+                        repl9c.src = rB;
+                        repl9c.disp = sum_disp as i32;
+                        push[Instr](&out, repl9c);
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    } else if ((nk9c == K_STORE() || nk9c == K_STORE8() ||
+                                nk9c == K_STORE16() || nk9c == K_STORE32()) &&
+                               nxt9c.dst == rA && nxt9c.src != rA &&
+                               ph_reg_dead_after(prog, i + 1, rA, n) == 1) {
+                        let repl9cs: Instr = nxt9c;
+                        repl9cs.dst = rB;
+                        repl9cs.disp = sum_disp as i32;
+                        push[Instr](&out, repl9cs);
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    }
+                }
+            }
+
+            // ── R8b: flag-safe adjacent add_imm/sub_imm coalescing ───────────
             if (have_next == 1 && handled == 0 &&
-                (ph_is_dword_extension(cur.kind) == 1 || ph_is_low_mask(cur) == 1)) {
+                (k == K_ADD_RI() || k == K_SUB_RI()) &&
+                cur.dst != R_RSP() && cur.dst != R_RBP()) {
+                let nxt8b: Instr = get[Instr](prog, i + 1);
+                if ((nxt8b.kind == K_ADD_RI() || nxt8b.kind == K_SUB_RI()) &&
+                    nxt8b.dst == cur.dst && get[i32](flagsd, i + 1) == 1) {
+                    let d1: i64 = cur.imm;
+                    if (k == K_SUB_RI()) { d1 = 0 - cur.imm; }
+                    let d2: i64 = nxt8b.imm;
+                    if (nxt8b.kind == K_SUB_RI()) { d2 = 0 - nxt8b.imm; }
+                    let sum: i64 = d1 + d2;
+                    if (sum == 0) {
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    } else if (ph_fits32(sum) == 1) {
+                        if (sum > 0) { push[Instr](&out, i_add_imm(cur.dst, sum)); }
+                        else if (0 - sum <= 2147483647) { push[Instr](&out, i_sub_imm(cur.dst, 0 - sum)); }
+                        else { push[Instr](&out, i_add_imm(cur.dst, sum)); }
+                        changed.* = 1;
+                        i = i + 2;
+                        handled = 1;
+                    }
+                }
+            }
+
+            // ── R6: dword extension / low-mask folding ───────────────────────
+            if (have_next == 1 && handled == 0 &&
+                (ph_is_dword_extension(k) == 1 || ph_is_low_mask(cur) == 1)) {
                 let folded: Instr = cur;
                 if (ph_fold_dword_pair(cur, get[Instr](prog, i + 1), &folded) == 1) {
                     push[Instr](&out, folded);
@@ -218,27 +623,207 @@ fn ph_pass(prog: ArrayList[Instr], changed: *i32) ArrayList[Instr] {
                 }
             }
 
+            // ── R8a (encoding shrink): mov_imm r, 0 → xor r, r (flags dead) ──
+            if (handled == 0 && k == K_MOV_IMM() && cur.imm == 0 &&
+                cur.dst != R_RSP() && get[i32](flagsd, i) == 1) {
+                push[Instr](&out, i_xor(cur.dst, cur.dst));
+                changed.* = 1;
+                i = i + 1;
+                handled = 1;
+            }
+
             if (handled == 0) {
-                // No rule applied at this position: emit the instruction as-is.
                 push[Instr](&out, cur);
                 i = i + 1;
             }
         }
     }
 
+    free[i32](&flagsd);
     return out;
 }
 
-// ── public entry: apply the rules to a FIXPOINT ──────────────────────────────
-// Repeats single passes until one pass makes no change, then returns the
-// optimized list. Terminates because every pass either shrinks the program
-// (R1/R3/R5 remove instructions; R2/R4 are length-neutral) or makes no change —
-// and a no-change pass stops the loop.
+// ── intra-basic-block memory value-forwarding pass ───────────────────────────
+// Tracks up to 16 live 64-bit memory slots `[base + disp] == val_reg` within a
+// single straight-line basic block:
+//   • Store-then-reload across intervening non-aliasing instructions:
+//       store [rbp-32], rS ; ... ; load rD, [rbp-32]  →  mov rD, rS (or drop if rD==rS)
+//   • Redundant reload of an already-loaded slot in the same basic block:
+//       load r1, [rbp-32] ; ... ; load r2, [rbp-32]   →  mov r2, r1 (or drop if r2==r1)
+//   • Redundant identical store after an earlier store to the same slot:
+//       store [rbp-32], rS ; ... ; store [rbp-32], rS →  drop second store
+// Strictly cleared on every breaker (LABEL, branch, call, ret, syscall) and on
+// any potentially aliasing store/atomic/push/unknown memory write.
+fn ph_bb_clear(m_valid: *ArrayList[i32], cap: i32) void {
+    let j: i32 = 0;
+    while (j < cap) { set[i32](m_valid, j, 0); j = j + 1; }
+}
+
+fn ph_bb_inval_reg(m_valid: *ArrayList[i32], m_base: ArrayList[i32],
+                   m_reg: ArrayList[i32], cap: i32, r: i32) void {
+    let j: i32 = 0;
+    while (j < cap) {
+        if (get[i32](m_valid.*, j) == 1) {
+            if (get[i32](m_base, j) == r || get[i32](m_reg, j) == r) {
+                set[i32](m_valid, j, 0);
+            }
+        }
+        j = j + 1;
+    }
+}
+
+fn ph_bb_find(m_valid: ArrayList[i32], m_base: ArrayList[i32],
+              m_disp: ArrayList[i32], cap: i32, base: i32, disp: i32) i32 {
+    let j: i32 = 0;
+    while (j < cap) {
+        if (get[i32](m_valid, j) == 1) {
+            if (get[i32](m_base, j) == base && get[i32](m_disp, j) == disp) {
+                return j;
+            }
+        }
+        j = j + 1;
+    }
+    return 0 - 1;
+}
+
+fn ph_bb_insert(m_valid: *ArrayList[i32], m_base: *ArrayList[i32],
+                m_disp: *ArrayList[i32], m_reg: *ArrayList[i32],
+                m_store: *ArrayList[i32], next_evict: *i32, cap: i32,
+                base: i32, disp: i32, reg: i32, from_store: i32) void {
+    let slot: i32 = ph_bb_find(m_valid.*, m_base.*, m_disp.*, cap, base, disp);
+    if (slot < 0) {
+        let j: i32 = 0;
+        let found_free: i32 = 0;
+        while (j < cap && found_free == 0) {
+            if (get[i32](m_valid.*, j) == 0) { slot = j; found_free = 1; }
+            j = j + 1;
+        }
+        if (slot < 0) {
+            slot = next_evict.*;
+            next_evict.* = (next_evict.* + 1) % cap;
+        }
+    }
+    set[i32](m_valid, slot, 1);
+    set[i32](m_base,  slot, base);
+    set[i32](m_disp,  slot, disp);
+    set[i32](m_reg,   slot, reg);
+    set[i32](m_store, slot, from_store);
+}
+
+fn ph_bb_pass(prog: ArrayList[Instr], changed: *i32) ArrayList[Instr] {
+    let n: i32 = len[Instr](prog);
+    let out: ArrayList[Instr] = make[Instr](n + 1);
+    let cap: i32 = 16;
+    let m_valid: ArrayList[i32] = make[i32](cap);
+    let m_base:  ArrayList[i32] = make[i32](cap);
+    let m_disp:  ArrayList[i32] = make[i32](cap);
+    let m_reg:   ArrayList[i32] = make[i32](cap);
+    let m_store: ArrayList[i32] = make[i32](cap);
+    let z: i32 = 0;
+    while (z < cap) {
+        push[i32](&m_valid, 0);
+        push[i32](&m_base,  0);
+        push[i32](&m_disp,  0);
+        push[i32](&m_reg,   0);
+        push[i32](&m_store, 0);
+        z = z + 1;
+    }
+    let next_evict: i32 = 0;
+
+    let i: i32 = 0;
+    while (i < n) {
+        let ins: Instr = get[Instr](prog, i);
+        let k: i32 = ins.kind;
+
+        if (ph_is_breaker(k) == 1) {
+            push[Instr](&out, ins);
+            ph_bb_clear(&m_valid, cap);
+        } else if (k == K_STORE()) {
+            let base: i32 = ins.dst;
+            let disp: i32 = ins.disp;
+            let src:  i32 = ins.src;
+            let hit: i32 = ph_bb_find(m_valid, m_base, m_disp, cap, base, disp);
+            if (hit >= 0 && get[i32](m_reg, hit) == src && get[i32](m_store, hit) == 1) {
+                // Identical store to a slot already proven writable & holding src.
+                changed.* = 1;
+            } else {
+                push[Instr](&out, ins);
+                if (base == R_RBP()) {
+                    // Only disjoint 8-byte rbp slots survive; any non-rbp slot
+                    // or overlapping rbp slot is invalidated.
+                    let j: i32 = 0;
+                    while (j < cap) {
+                        if (get[i32](m_valid, j) == 1) {
+                            let eb: i32 = get[i32](m_base, j);
+                            let ed: i32 = get[i32](m_disp, j);
+                            if (eb != R_RBP()) {
+                                set[i32](&m_valid, j, 0);
+                            } else if (ed + 8 > disp && disp + 8 > ed) {
+                                set[i32](&m_valid, j, 0);
+                            }
+                        }
+                        j = j + 1;
+                    }
+                } else {
+                    // Arbitrary-base store may alias any tracked slot.
+                    ph_bb_clear(&m_valid, cap);
+                }
+                ph_bb_insert(&m_valid, &m_base, &m_disp, &m_reg, &m_store,
+                             &next_evict, cap, base, disp, src, 1);
+            }
+        } else if (k == K_LOAD()) {
+            let dst:  i32 = ins.dst;
+            let base: i32 = ins.src;
+            let disp: i32 = ins.disp;
+            let hit: i32 = ph_bb_find(m_valid, m_base, m_disp, cap, base, disp);
+            if (hit >= 0) {
+                let held: i32 = get[i32](m_reg, hit);
+                changed.* = 1;
+                if (dst != held) {
+                    push[Instr](&out, i_mov_rr(dst, held));
+                    ph_bb_inval_reg(&m_valid, m_base, m_reg, cap, dst);
+                }
+            } else {
+                push[Instr](&out, ins);
+                ph_bb_inval_reg(&m_valid, m_base, m_reg, cap, dst);
+                if (dst != base) {
+                    ph_bb_insert(&m_valid, &m_base, &m_disp, &m_reg, &m_store,
+                                 &next_evict, cap, base, disp, dst, 0);
+                }
+            }
+        } else {
+            push[Instr](&out, ins);
+            if (ph_may_write_mem(k) == 1) {
+                ph_bb_clear(&m_valid, cap);
+            } else {
+                let j: i32 = 0;
+                while (j < cap) {
+                    if (get[i32](m_valid, j) == 1) {
+                        if (ph_may_write_reg(ins, get[i32](m_base, j)) == 1 ||
+                            ph_may_write_reg(ins, get[i32](m_reg, j)) == 1) {
+                            set[i32](&m_valid, j, 0);
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    free[i32](&m_valid);
+    free[i32](&m_base);
+    free[i32](&m_disp);
+    free[i32](&m_reg);
+    free[i32](&m_store);
+    return out;
+}
+
+// ── public entry: apply local + basic-block passes to a FIXPOINT ─────────────
 fn peephole(prog: ArrayList[Instr]) ArrayList[Instr] {
     let cur: ArrayList[Instr] = prog;
     // `prog` is borrowed (optimizer tests inspect it after this call), while
-    // every later `cur` was allocated by ph_pass and can be reclaimed once the
-    // next pass has copied it.
+    // every later `cur` was allocated by ph_pass/ph_bb_pass and reclaimed.
     let owns_cur: i32 = 0;
     let going: i32 = 1;
     while (going == 1) {
@@ -247,6 +832,11 @@ fn peephole(prog: ArrayList[Instr]) ArrayList[Instr] {
         if (owns_cur == 1) { free[Instr](&cur); }
         cur = next;
         owns_cur = 1;
+        let bb_changed: i32 = 0;
+        let next2: ArrayList[Instr] = ph_bb_pass(cur, &bb_changed);
+        free[Instr](&cur);
+        cur = next2;
+        if (bb_changed == 1) { changed = 1; }
         if (changed == 0) { going = 0; }
     }
     return cur;

@@ -231,6 +231,9 @@ nt  "nested struct as arg" 'struct P { x: i32, y: i32 } fn sum(p: P) i32 { retur
 nt  "&s.field write-thru"  'struct P { x: i32, y: i32 } fn setx(p: *i32) void { p.* = 42; } fn main() i32 { let s: P = P{ .x = 1, .y = 0 }; setx(&s.x); return s.x; }' 42
 nt  "optional orelse val"  'fn f(b: i32) ?i32 { if (b == 1) { return 42; } return null; } fn main() i32 { return f(1) orelse 7; }' 42
 nt  "optional orelse def"  'fn f(b: i32) ?i32 { if (b == 1) { return 42; } return null; } fn main() i32 { return f(0) orelse 7; }' 7
+nt  "optional orelse struct val" 'struct P { x: i32, y: i32 } fn f(b: i32) ?P { if (b == 1) { return P{ .x = 30, .y = 12 }; } return null; } fn main() i32 { let p: P = f(1) orelse P{ .x = 1, .y = 2 }; return p.x + p.y; }' 42
+nt  "optional orelse struct def" 'struct P { x: i32, y: i32 } fn f(b: i32) ?P { if (b == 1) { return P{ .x = 30, .y = 12 }; } return null; } fn main() i32 { let fb: P = P{ .x = 20, .y = 22 }; let p: P = f(0) orelse fb; return p.x + p.y; }' 42
+nt  "optional orelse slice def"  'fn f(b: i32) ?[]u8 { if (b == 1) { return "hello"; } return null; } fn main() i32 { let s1: []u8 = f(1) orelse "no"; let s2: []u8 = f(0) orelse "fallback"; return s1.len + s2.len; }' 13
 nt  "while-let sum"        'fn cnt(x: *i32) ?i32 { if (x.* > 0) { let v: i32 = x.*; x.* = x.* - 1; return v; } return null; } fn main() i32 { let n: i32 = 3; let s: i32 = 0; while (cnt(&n)) |v| { s = s + v; } return s; }' 6
 nt  "if-let present"       'fn f(b: i32) ?i32 { if (b == 1) { return 42; } return null; } fn main() i32 { let r: i32 = 0; if (f(1)) |v| { r = v; } return r; }' 42
 nt  "if-let null skip"     'fn f(b: i32) ?i32 { if (b == 1) { return 5; } return null; } fn main() i32 { let r: i32 = 99; if (f(0)) |v| { r = v; } return r; }' 99
@@ -600,6 +603,13 @@ if ZNC="$ZNC" bash tests/run_affine_loops.sh; then
     pass=$((pass+1))
 else
     echo "  XX  experimental affine loop regression failed"; fail=$((fail+1))
+fi
+
+echo "── Freedom-Space & Wave 5–10 executable CI gate (run_freedom_ci_gate.sh) ──"
+if ZNC="$ZNC" ZAG_REQUIRE_FREEDOM_INTEGRATION=1 ZAG_REQUIRE_WAVE10=1 bash tests/run_freedom_ci_gate.sh; then
+    echo "  ok  Freedom-Space & Wave 5–10 executable CI gate"; pass=$((pass+1))
+else
+    echo "  XX  Freedom-Space & Wave 5–10 executable CI gate failed"; fail=$((fail+1))
 fi
 
 echo "════ native pass=$pass fail=$fail ════"

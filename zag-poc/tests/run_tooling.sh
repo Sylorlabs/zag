@@ -135,6 +135,10 @@ check_lsp() {
     ZAG_LSP="$tmp/zag-lsp" bash tests/test_lsp.sh >/dev/null
 }
 
+check_freedom_ci_gate() {
+    ZNC="$ZNC" bash tests/run_freedom_ci_gate.sh
+}
+
 check "version command" check_version
 check "formatter idempotence" check_format
 check "formatter preserves prefix declaration annotations" check_format_prefix_annotations
@@ -146,6 +150,7 @@ check "whitespace-only source line" check_whitespace_line
 check "LSP build has clean diagnostics" check_lsp_clean
 check "DWARF emission" check_dwarf
 check "LSP build and protocol" check_lsp
+check "Freedom-Space and Wave 5-8 executable CI gate" check_freedom_ci_gate
 
 echo "════ tooling pass=$pass fail=$fail ════"
 [ "$fail" -eq 0 ]

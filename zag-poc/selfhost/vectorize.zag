@@ -108,7 +108,7 @@ fn zloop_reject_text(code: i32) []u8 {
     if (code == ZR_NOCOND()) { return "loop has no condition region or no scf.condition"; }
     if (code == ZR_NOIV()) { return "induction variable not recognised"; }
     if (code == ZR_NOACC()) { return "accumulator slot not recognised"; }
-    if (code == ZR_NOOP()) { return "accumulator is not a wrapping integer sum"; }
+    if (code == ZR_NOOP()) { return "accumulator is not a wrapping integer sum or difference"; }
     if (code == ZR_NOTY()) { return "element type is not a packable word lane"; }
     if (code == ZR_ESCAPE()) { return "accumulator address escapes the loop"; }
     if (code == ZR_BASEALIAS()) { return "indexed base is not a single unit-stride access"; }
@@ -778,7 +778,18 @@ fn zloop_analyze(f: ZFunc, op_index: i32) ZLoopCandidate {
         }
         k = k + 1;
     }
-    if (ei < 0) { c.reject = ZR_NOACC(); return c; }
+    if (ei < 0) {
+        let uk: i32 = 0;
+        while (uk < body.ops.len - 1) {
+            if (zv_is_body_safe(body.ops.data[uk]) == 0) {
+                c.reject = ZR_UNSUPPORTED();
+                return c;
+            }
+            uk = uk + 1;
+        }
+        c.reject = ZR_NOACC();
+        return c;
+    }
     let eo: ZOp = body.ops.data[ei];
     let accv: ZVal = zv_other_operand(eo, xr.name);
     let alo: ZOp = zv_load_def(body, accv.name);
@@ -804,11 +815,22 @@ fn zloop_analyze(f: ZFunc, op_index: i32) ZLoopCandidate {
     if (nload != 1 || nstore != 1 || store_ok != 1) { c.reject = ZR_NOACC(); return c; }
     c.elem = attr_val(alo, "elem");
 
-    // (5) The generated vector starts at zero and folds with addition.
-    // Only wrapping integer addition makes that identity and fold equivalent
-    // to the original loop, regardless of its initial scalar accumulator.
-    if (!@strEq(eo.name, "arith.addi")) { c.reject = ZR_NOOP(); return c; }
-    c.vector_op = zvec_op_add();
+    // (5) The generated vector starts at zero and folds with horizontal
+    // addition. Wrapping integer addition (`acc + a[i]` or `a[i] + acc`) and
+    // wrapping integer subtraction (`acc - a[i]` ONLY; `a[i] - acc` is
+    // alternating-sign and not associative) are both bit-identical to the
+    // scalar loop mod 2^32, regardless of the initial scalar accumulator.
+    if (@strEq(eo.name, "arith.addi")) {
+        c.vector_op = zvec_op_add();
+    } else if (@strEq(eo.name, "arith.subi") &&
+               @strEq(eo.operands.data[0].name, accv.name) &&
+               @strEq(eo.operands.data[1].name, xr.name)) {
+        c.vector_op = zvec_op_sub();
+    } else {
+        c.reject = ZR_NOOP();
+        return c;
+    }
+    if (zvec_op_is_additive_reduction(c.vector_op) == 0) { c.reject = ZR_NOOP(); return c; }
 
     // (6) the element type must be one the backend can pack, and the load, the
     // elementwise op and the indexed access must agree on it.  Disagreement
@@ -1347,9 +1369,13 @@ fn zv_build_vector_loop(f: ZFunc, c: ZLoopCandidate, lanes: i32,
     w.origin = f.body.ops.data[c.op_index].origin;
     // The native lowering may keep this exact synthesized loop's carries in
     // registers. The regions still describe the complete vector computation.
-    push[ZAttr](&w.attrs, ZAttr{ .key="native-vector-loop", .val="i32-word-sum" });
-    if (lanes >= 4 && zv_is_reduction_leaf(f, c) == 1) {
-        push[ZAttr](&w.attrs, ZAttr{ .key="native-reduction-leaf", .val="i32-word-sum" });
+    if (@strEq(c.vector_op, zvec_op_add())) {
+        push[ZAttr](&w.attrs, ZAttr{ .key="native-vector-loop", .val="i32-word-sum" });
+        if (lanes >= 4 && zv_is_reduction_leaf(f, c) == 1) {
+            push[ZAttr](&w.attrs, ZAttr{ .key="native-reduction-leaf", .val="i32-word-sum" });
+        }
+    } else if (@strEq(c.vector_op, zvec_op_sub())) {
+        push[ZAttr](&w.attrs, ZAttr{ .key="native-vector-loop", .val="i32-word-sub" });
     }
     push[ZRegion](&w.regions, zv_region(cblk));
     push[ZRegion](&w.regions, zv_region(bblk));
@@ -1384,6 +1410,14 @@ struct ZvecResult { module: ZModule, vectorized: i32, loops: i32, rejected: i32,
 // Insert a vector main loop before every recognized, un-rejected loop.  The
 // input module is never mutated: a rewritten function gets a fresh op list, and
 // every other function is carried across by value with its op list untouched.
+fn zv_buf_puts(buf: *ArrayList[u8], s: []u8) void {
+    let i: i32 = 0;
+    while (i < s.len) {
+        push[u8](buf, s[i]);
+        i = i + 1;
+    }
+}
+
 fn vectorize_module(m: ZModule, policy: ZvecPolicy) ZvecResult {
     // A module no longer has one lane count: it depends on each loop's element
     // stride, so the per-loop count lives in the candidate and this is only the
@@ -1391,7 +1425,7 @@ fn vectorize_module(m: ZModule, policy: ZvecPolicy) ZvecResult {
     let lanes: i32 = zvec_choose_lanes(policy, "i32");
     let ltext: []u8 = _zag_i64_to_str(lanes as i64);
     let funcs: ArrayList[ZFunc] = make[ZFunc](m.funcs.len);
-    let report: []u8 = "";
+    let rbuf: ArrayList[u8] = make[u8](256);
     let vectorized: i32 = 0;
     let loops: i32 = 0;
     let rejected: i32 = 0;
@@ -1441,34 +1475,34 @@ fn vectorize_module(m: ZModule, policy: ZvecPolicy) ZvecResult {
                         free[ZOp](&post);
                         changed = 1;
                         vectorized = vectorized + 1;
-                        report = _zag_str_concat(report, f.name);
-                        report = _zag_str_concat(report, ": vectorized lanes=");
-                        report = _zag_str_concat(report, ltext);
-                        report = _zag_str_concat(report, " op=");
-                        report = _zag_str_concat(report, c.vector_op);
-                        report = _zag_str_concat(report, " elem=");
-                        report = _zag_str_concat(report, c.elem);
-                        report = _zag_str_concat(report, "\n");
+                        zv_buf_puts(&rbuf, f.name);
+                        zv_buf_puts(&rbuf, ": vectorized lanes=");
+                        zv_buf_puts(&rbuf, ltext);
+                        zv_buf_puts(&rbuf, " op=");
+                        zv_buf_puts(&rbuf, c.vector_op);
+                        zv_buf_puts(&rbuf, " elem=");
+                        zv_buf_puts(&rbuf, c.elem);
+                        zv_buf_puts(&rbuf, "\n");
                     } else {
                         rejected = rejected + 1;
-                        report = _zag_str_concat(report, f.name);
-                        report = _zag_str_concat(report, ": ");
+                        zv_buf_puts(&rbuf, f.name);
+                        zv_buf_puts(&rbuf, ": ");
                         if (c.reject != 0) {
-                            report = _zag_str_concat(report, "rejected ");
-                            report = _zag_str_concat(report, _zag_i64_to_str(c.reject as i64));
-                            report = _zag_str_concat(report, ": ");
-                            report = _zag_str_concat(report, zloop_reject_text(c.reject));
+                            zv_buf_puts(&rbuf, "rejected ");
+                            zv_buf_puts(&rbuf, _zag_i64_to_str(c.reject as i64));
+                            zv_buf_puts(&rbuf, ": ");
+                            zv_buf_puts(&rbuf, zloop_reject_text(c.reject));
                         } else {
                             if (policy.enabled == 0 || lanes < 1) {
-                                report = _zag_str_concat(report, "skipped: policy disabled");
+                                zv_buf_puts(&rbuf, "skipped: policy disabled");
                             } else {
-                                report = _zag_str_concat(report, "rejected ");
-                                report = _zag_str_concat(report, _zag_i64_to_str(ZR_SHORTTRIP() as i64));
-                                report = _zag_str_concat(report, ": ");
-                                report = _zag_str_concat(report, zloop_reject_text(ZR_SHORTTRIP()));
+                                zv_buf_puts(&rbuf, "rejected ");
+                                zv_buf_puts(&rbuf, _zag_i64_to_str(ZR_SHORTTRIP() as i64));
+                                zv_buf_puts(&rbuf, ": ");
+                                zv_buf_puts(&rbuf, zloop_reject_text(ZR_SHORTTRIP()));
                             }
                         }
-                        report = _zag_str_concat(report, "\n");
+                        zv_buf_puts(&rbuf, "\n");
                     }
             }
             push[ZOp](&ops, f.body.ops.data[oi]);
@@ -1485,15 +1519,16 @@ fn vectorize_module(m: ZModule, policy: ZvecPolicy) ZvecResult {
         fi = fi + 1;
     }
 
-    report = _zag_str_concat(report, "totals: loops=");
-    report = _zag_str_concat(report, _zag_i64_to_str(loops as i64));
-    report = _zag_str_concat(report, " vectorized=");
-    report = _zag_str_concat(report, _zag_i64_to_str(vectorized as i64));
-    report = _zag_str_concat(report, " rejected=");
-    report = _zag_str_concat(report, _zag_i64_to_str(rejected as i64));
-    report = _zag_str_concat(report, " target=");
-    report = _zag_str_concat(report, zt_name(policy.target));
-    report = _zag_str_concat(report, "\n");
+    zv_buf_puts(&rbuf, "totals: loops=");
+    zv_buf_puts(&rbuf, _zag_i64_to_str(loops as i64));
+    zv_buf_puts(&rbuf, " vectorized=");
+    zv_buf_puts(&rbuf, _zag_i64_to_str(vectorized as i64));
+    zv_buf_puts(&rbuf, " rejected=");
+    zv_buf_puts(&rbuf, _zag_i64_to_str(rejected as i64));
+    zv_buf_puts(&rbuf, " target=");
+    zv_buf_puts(&rbuf, zt_name(policy.target));
+    zv_buf_puts(&rbuf, "\n");
+    let report: []u8 = rbuf.data[0..rbuf.len];
 
     return ZvecResult{ .module=ZModule{ .funcs=funcs, .schema_version=m.schema_version,
         .transform_version=m.transform_version, .coverage_complete=m.coverage_complete,

@@ -1,0 +1,309 @@
+// selfhost/std/gpu_launch_contract.zag — typed v2 GPU launch & buffer
+// capability contract for edition-2027 native Zag code.
+//
+// This module defines fail-closed preflight validation for 3D grid/workgroup
+// launch geometry against recorded device limits, checked device buffer
+// descriptor bounds/alignment validation, guard-canary integrity checks, and
+// deterministic CPU fallback recovery.
+//
+// Honesty boundary: validating launch parameters, buffer envelopes, and
+// readback recovery here does NOT execute work on a physical GPU and does NOT
+// certify Linux native AMDGPU DRM command submission. Physical GPU evidence
+// still requires an explicit hardware-backed adapter run.
+
+error {
+    InvalidLaunchGeometry,
+    DeviceLimitExceeded,
+    InvalidBufferDescriptor,
+    GuardCanaryCorrupted,
+}
+
+enum GpuDispatchVerdict {
+    DeviceVerified,
+    CpuFallbackRecovered,
+    RejectedContract,
+    GuardCanaryCorrupted,
+}
+
+struct GpuDeviceLimits {
+    max_workgroup_x: i64,
+    max_workgroup_y: i64,
+    max_workgroup_z: i64,
+    max_invocations: i64,
+    max_storage_range: i64,
+}
+
+struct GpuLaunchGeometry {
+    grid_x: i64,
+    grid_y: i64,
+    grid_z: i64,
+    workgroup_x: i64,
+    workgroup_y: i64,
+    workgroup_z: i64,
+}
+
+struct GpuCheckedLaunch {
+    geometry: GpuLaunchGeometry,
+    workgroup_invocations: i64,
+    total_workgroups: i64,
+    total_invocations: i64,
+}
+
+struct GpuBufferDescriptor {
+    base_offset: i64,
+    element_count: i64,
+    element_size: i64,
+    alignment: i64,
+    guard_canary: i32,
+    has_guard_word: bool,
+}
+
+struct GpuCheckedBuffer {
+    base_offset: i64,
+    payload_bytes: i64,
+    total_bytes: i64,
+    element_count: i64,
+    element_size: i64,
+    alignment: i64,
+    guard_canary: i32,
+    has_guard_word: bool,
+}
+
+struct GpuFillOutcome {
+    verdict: GpuDispatchVerdict,
+    verified_elements: i64,
+    driver_rc: i32,
+}
+
+fn gpu_i64_max() i64 @pure {
+    return 9223372036854775807;
+}
+
+fn gpu_is_power_of_two(v: i64) bool @pure {
+    return v > 0 && (v & (v - 1)) == 0;
+}
+
+fn gpu_checked_mul_geometry(a: i64, b: i64) !i64 @pure {
+    if (a <= 0 || b <= 0) { return error.InvalidLaunchGeometry; }
+    if (a > gpu_i64_max() / b) { return error.InvalidLaunchGeometry; }
+    return a * b;
+}
+
+fn gpu_checked_mul_buffer(a: i64, b: i64) !i64 @pure {
+    if (a <= 0 || b <= 0) { return error.InvalidBufferDescriptor; }
+    if (a > gpu_i64_max() / b) { return error.InvalidBufferDescriptor; }
+    return a * b;
+}
+
+fn gpu_checked_add_buffer(a: i64, b: i64) !i64 @pure {
+    if (a < 0 || b < 0) { return error.InvalidBufferDescriptor; }
+    if (a > gpu_i64_max() - b) { return error.InvalidBufferDescriptor; }
+    return a + b;
+}
+
+// Validate a 3D grid/workgroup launch geometry against recorded device limits.
+// Zero, negative, or overflowing dimensions fail closed with
+// `error.InvalidLaunchGeometry`. Uninitialized/non-positive limits or requests
+// exceeding recorded hardware caps fail closed with `error.DeviceLimitExceeded`.
+fn gpu_validate_launch(limits: GpuDeviceLimits, geom: GpuLaunchGeometry) !GpuCheckedLaunch @pure {
+    if (limits.max_workgroup_x <= 0 || limits.max_workgroup_y <= 0 ||
+        limits.max_workgroup_z <= 0 || limits.max_invocations <= 0 ||
+        limits.max_storage_range <= 0) {
+        return error.DeviceLimitExceeded;
+    }
+    if (geom.grid_x <= 0 || geom.grid_y <= 0 || geom.grid_z <= 0) {
+        return error.InvalidLaunchGeometry;
+    }
+    if (geom.workgroup_x <= 0 || geom.workgroup_y <= 0 || geom.workgroup_z <= 0) {
+        return error.InvalidLaunchGeometry;
+    }
+
+    let wg_xy: i64 = try gpu_checked_mul_geometry(geom.workgroup_x, geom.workgroup_y);
+    let wg_invocations: i64 = try gpu_checked_mul_geometry(wg_xy, geom.workgroup_z);
+
+    let grid_xy: i64 = try gpu_checked_mul_geometry(geom.grid_x, geom.grid_y);
+    let total_workgroups: i64 = try gpu_checked_mul_geometry(grid_xy, geom.grid_z);
+
+    let total_invocations: i64 = try gpu_checked_mul_geometry(total_workgroups, wg_invocations);
+
+    if (geom.grid_x > limits.max_workgroup_x ||
+        geom.grid_y > limits.max_workgroup_y ||
+        geom.grid_z > limits.max_workgroup_z) {
+        return error.DeviceLimitExceeded;
+    }
+    if (geom.workgroup_x > limits.max_workgroup_x ||
+        geom.workgroup_y > limits.max_workgroup_y ||
+        geom.workgroup_z > limits.max_workgroup_z) {
+        return error.DeviceLimitExceeded;
+    }
+    if (wg_invocations > limits.max_invocations) {
+        return error.DeviceLimitExceeded;
+    }
+
+    return GpuCheckedLaunch{
+        .geometry = geom,
+        .workgroup_invocations = wg_invocations,
+        .total_workgroups = total_workgroups,
+        .total_invocations = total_invocations,
+    };
+}
+
+// Validate a device buffer descriptor for non-negative aligned base offset,
+// positive element count/size, overflow-free byte footprint (including the
+// trailing i32 guard-canary word when enabled), and recorded storage-range cap.
+fn gpu_validate_buffer(limits: GpuDeviceLimits, desc: GpuBufferDescriptor) !GpuCheckedBuffer @pure {
+    if (limits.max_storage_range <= 0) {
+        return error.DeviceLimitExceeded;
+    }
+    if (desc.base_offset < 0 || desc.element_count <= 0 || desc.element_size <= 0) {
+        return error.InvalidBufferDescriptor;
+    }
+    if (!gpu_is_power_of_two(desc.alignment)) {
+        return error.InvalidBufferDescriptor;
+    }
+    if ((desc.base_offset % desc.alignment) != 0) {
+        return error.InvalidBufferDescriptor;
+    }
+    if (desc.has_guard_word && desc.element_size < 4) {
+        return error.InvalidBufferDescriptor;
+    }
+
+    let payload_bytes: i64 = try gpu_checked_mul_buffer(desc.element_count, desc.element_size);
+    let total_bytes: i64 = payload_bytes;
+    if (desc.has_guard_word) {
+        total_bytes = try gpu_checked_add_buffer(payload_bytes, 4);
+    }
+    let end_offset: i64 = try gpu_checked_add_buffer(desc.base_offset, total_bytes);
+    if (end_offset > limits.max_storage_range) {
+        return error.DeviceLimitExceeded;
+    }
+
+    return GpuCheckedBuffer{
+        .base_offset = desc.base_offset,
+        .payload_bytes = payload_bytes,
+        .total_bytes = total_bytes,
+        .element_count = desc.element_count,
+        .element_size = desc.element_size,
+        .alignment = desc.alignment,
+        .guard_canary = desc.guard_canary,
+        .has_guard_word = desc.has_guard_word,
+    };
+}
+
+// Combined preflight check enforcing both launch geometry and buffer envelope
+// against recorded device limits before any backend submission is attempted.
+fn gpu_validate_dispatch(limits: GpuDeviceLimits, geom: GpuLaunchGeometry, desc: GpuBufferDescriptor) !GpuCheckedLaunch @pure {
+    let launch: GpuCheckedLaunch = try gpu_validate_launch(limits, geom);
+    let _buf: GpuCheckedBuffer = try gpu_validate_buffer(limits, desc);
+    return launch;
+}
+
+// Arm the trailing guard-canary word immediately past the payload slice.
+fn gpu_arm_guard_canary(output: @borrows_mut *i32, count: i64, canary: i32) !void {
+    if (output == null as *i32 || count <= 0 || count > 2147483646) {
+        return error.InvalidBufferDescriptor;
+    }
+    output[count as i32] = canary;
+    return;
+}
+
+// Verify that the trailing guard-canary word was not overwritten.
+fn gpu_verify_guard_canary(output: @borrows *i32, count: i64, canary: i32) !void {
+    if (output == null as *i32 || count <= 0 || count > 2147483646) {
+        return error.InvalidBufferDescriptor;
+    }
+    if (output[count as i32] != canary) {
+        return error.GuardCanaryCorrupted;
+    }
+    return;
+}
+
+// Validate a bounded fill readback with guard-canary checking and deterministic
+// CPU fallback recovery.
+//
+// Policy:
+// - Invalid buffer pointer/count => RejectedContract.
+// - Corrupted trailing guard canary => GuardCanaryCorrupted (hard failure;
+//   never silently papered over by CPU fallback).
+// - driver_rc == 0 with all payload words matching and intact canary =>
+//   DeviceVerified.
+// - Nonzero driver_rc or mismatched payload word with intact canary =>
+//   deterministically recompute the bounded fill on CPU, re-verify every slot
+//   and the guard canary, and return CpuFallbackRecovered.
+fn gpu_finish_fill(output: @borrows_mut *i32, count: i64, expected_value: i32, guard_canary: i32, driver_rc: i32) GpuFillOutcome {
+    if (output == null as *i32 || count <= 0 || count > 2147483646) {
+        return GpuFillOutcome{
+            .verdict = GpuDispatchVerdict.RejectedContract,
+            .verified_elements = 0,
+            .driver_rc = driver_rc,
+        };
+    }
+    let n: i32 = count as i32;
+    if (output[n] != guard_canary) {
+        return GpuFillOutcome{
+            .verdict = GpuDispatchVerdict.GuardCanaryCorrupted,
+            .verified_elements = 0,
+            .driver_rc = driver_rc,
+        };
+    }
+
+    let i: i32 = 0;
+    let device_ok: bool = driver_rc == 0;
+    while (i < n) {
+        if (output[i] != expected_value) {
+            device_ok = false;
+        }
+        i = i + 1;
+    }
+    if (device_ok) {
+        return GpuFillOutcome{
+            .verdict = GpuDispatchVerdict.DeviceVerified,
+            .verified_elements = count,
+            .driver_rc = driver_rc,
+        };
+    }
+
+    // Deterministic CPU fallback recovery for driver error or wrong payload
+    // while the guard canary remains intact.
+    i = 0;
+    while (i < n) {
+        output[i] = expected_value;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (output[i] != expected_value) {
+            return GpuFillOutcome{
+                .verdict = GpuDispatchVerdict.RejectedContract,
+                .verified_elements = 0,
+                .driver_rc = driver_rc,
+            };
+        }
+        i = i + 1;
+    }
+    if (output[n] != guard_canary) {
+        return GpuFillOutcome{
+            .verdict = GpuDispatchVerdict.GuardCanaryCorrupted,
+            .verified_elements = 0,
+            .driver_rc = driver_rc,
+        };
+    }
+    return GpuFillOutcome{
+        .verdict = GpuDispatchVerdict.CpuFallbackRecovered,
+        .verified_elements = count,
+        .driver_rc = driver_rc,
+    };
+}
+
+// Error-union wrapper over `gpu_finish_fill` so callers using `try` fail closed
+// on invalid buffer descriptors or guard-canary corruption.
+fn gpu_finish_fill_checked(output: @borrows_mut *i32, count: i64, expected_value: i32, guard_canary: i32, driver_rc: i32) !GpuFillOutcome {
+    let outcome: GpuFillOutcome = gpu_finish_fill(output, count, expected_value, guard_canary, driver_rc);
+    if (outcome.verdict == GpuDispatchVerdict.RejectedContract) {
+        return error.InvalidBufferDescriptor;
+    }
+    if (outcome.verdict == GpuDispatchVerdict.GuardCanaryCorrupted) {
+        return error.GuardCanaryCorrupted;
+    }
+    return outcome;
+}

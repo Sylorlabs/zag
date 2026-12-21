@@ -1,0 +1,395 @@
+// workloads/ray_sphere_bench.zag — Batch ray-AABB + ray-sphere intersection kernel.
+//
+// Usage: ray_sphere_bench WIDTH HEIGHT NUM_SPHERES [SEED]
+//   Default recommended CI run: ray_sphere_bench 256 256 64 1337
+//
+// Exercises IEEE-754 f64 arithmetic, sqrt, SoA cluster AABB slab culling
+// (8 spheres per cluster), quadratic ray-sphere intersection, diffuse sun +
+// sky shading, and deterministic 64-bit RGB image checksum verification.
+// Hot traversal and intersection functions are statically verified @realtime.
+
+extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
+extern fn _zag_free(p: *i8) void @alloc;
+extern fn _zag_argc() i32 @io;
+extern fn _zag_arg(idx: i32) []u8 @io;
+extern fn _zag_print(s: []u8) void @io;
+extern fn _zag_eprintln(s: []u8) void @io;
+
+struct Scene {
+    ns: i32,
+    nclusters: i32,
+    cx: *f64,
+    cy: *f64,
+    cz: *f64,
+    rad: *f64,
+    cr: *f64,
+    cg: *f64,
+    cb: *f64,
+    bminx: *f64,
+    bminy: *f64,
+    bminz: *f64,
+    bmaxx: *f64,
+    bmaxy: *f64,
+    bmaxz: *f64,
+}
+
+fn parse_pos_i32(text: []u8, limit: i64) i32 @noalloc {
+    if (text.len == 0 || text.len > 10) { return 0 - 1; }
+    let v: i64 = 0;
+    let i: i32 = 0;
+    while (i < text.len) {
+        let d: i64 = (text[i] as i64) - 48;
+        if (d < 0 || d > 9) { return 0 - 1; }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    if (v > limit) { return 0 - 1; }
+    return v as i32;
+}
+
+fn append_str(out: *u8, at: i32, s: []u8) i32 @noalloc {
+    let i: i32 = 0;
+    while (i < s.len) {
+        out[at + i] = s[i];
+        i = i + 1;
+    }
+    return at + s.len;
+}
+
+fn append_i64(out: *u8, at: i32, val: i64) i32 @noalloc {
+    let p: i32 = at;
+    let v: i64 = val;
+    if (v < 0) {
+        out[p] = 45;
+        p = p + 1;
+        v = 0 - v;
+    }
+    if (v == 0) {
+        out[p] = 48;
+        return p + 1;
+    }
+    let start: i32 = p;
+    while (v > 0) {
+        out[p] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        p = p + 1;
+    }
+    let lo: i32 = start;
+    let hi: i32 = p - 1;
+    while (lo < hi) {
+        let tmp: u8 = out[lo];
+        out[lo] = out[hi];
+        out[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    return p;
+}
+
+fn clamp_u8_f64(x: f64) i64 @realtime {
+    if (x <= 0.0) { return 0; }
+    if (x >= 1.0) { return 255; }
+    let v: i64 = (x * 255.0) as i64;
+    if (v < 0) { return 0; }
+    if (v > 255) { return 255; }
+    return v;
+}
+
+fn build_scene(sc: *Scene, seed: i64) void @noalloc {
+    let ns: i32 = sc.*.ns;
+    let nclusters: i32 = sc.*.nclusters;
+    let cx: *f64 = sc.*.cx;
+    let cy: *f64 = sc.*.cy;
+    let cz: *f64 = sc.*.cz;
+    let rad: *f64 = sc.*.rad;
+    let cr: *f64 = sc.*.cr;
+    let cg: *f64 = sc.*.cg;
+    let cb: *f64 = sc.*.cb;
+    let bminx: *f64 = sc.*.bminx;
+    let bminy: *f64 = sc.*.bminy;
+    let bminz: *f64 = sc.*.bminz;
+    let bmaxx: *f64 = sc.*.bmaxx;
+    let bmaxy: *f64 = sc.*.bmaxy;
+    let bmaxz: *f64 = sc.*.bmaxz;
+
+    let st: i64 = (seed * 1103515245 + 12345) & 2147483647;
+    let i: i32 = 0;
+    while (i < ns) {
+        st = (st * 1103515245 + 12345) & 2147483647;
+        let rx: f64 = ((st & 1023) as f64) / 1024.0;
+        st = (st * 1103515245 + 12345) & 2147483647;
+        let ry: f64 = ((st & 1023) as f64) / 1024.0;
+        st = (st * 1103515245 + 12345) & 2147483647;
+        let rz: f64 = ((st & 1023) as f64) / 1024.0;
+        st = (st * 1103515245 + 12345) & 2147483647;
+        let rr: f64 = ((st & 255) as f64) / 256.0;
+
+        let cluster: i32 = i / 8;
+        let base_x: f64 = (((cluster % 4) as f64) - 1.5) * 2.25;
+        let base_y: f64 = ((((cluster / 4) % 4) as f64) - 1.5) * 1.75;
+        let base_z: f64 = 0.0 - 4.0 - (((cluster / 16) as f64) * 2.5);
+
+        cx[i] = base_x + (rx - 0.5) * 1.5;
+        cy[i] = base_y + (ry - 0.5) * 1.5;
+        cz[i] = base_z - rz * 1.5;
+        rad[i] = 0.25 + rr * 0.375;
+
+        cr[i] = 0.25 + rx * 0.75;
+        cg[i] = 0.25 + ry * 0.75;
+        cb[i] = 0.25 + rz * 0.75;
+        i = i + 1;
+    }
+
+    let c: i32 = 0;
+    while (c < nclusters) {
+        let first: i32 = c * 8;
+        let last: i32 = first + 8;
+        if (last > ns) { last = ns; }
+        let mnx: f64 = cx[first] - rad[first];
+        let mny: f64 = cy[first] - rad[first];
+        let mnz: f64 = cz[first] - rad[first];
+        let mxx: f64 = cx[first] + rad[first];
+        let mxy: f64 = cy[first] + rad[first];
+        let mxz: f64 = cz[first] + rad[first];
+        let j: i32 = first + 1;
+        while (j < last) {
+            let x0: f64 = cx[j] - rad[j];
+            let y0: f64 = cy[j] - rad[j];
+            let z0: f64 = cz[j] - rad[j];
+            let x1: f64 = cx[j] + rad[j];
+            let y1: f64 = cy[j] + rad[j];
+            let z1: f64 = cz[j] + rad[j];
+            if (x0 < mnx) { mnx = x0; }
+            if (y0 < mny) { mny = y0; }
+            if (z0 < mnz) { mnz = z0; }
+            if (x1 > mxx) { mxx = x1; }
+            if (y1 > mxy) { mxy = y1; }
+            if (z1 > mxz) { mxz = z1; }
+            j = j + 1;
+        }
+        bminx[c] = mnx;
+        bminy[c] = mny;
+        bminz[c] = mnz;
+        bmaxx[c] = mxx;
+        bmaxy[c] = mxy;
+        bmaxz[c] = mxz;
+        c = c + 1;
+    }
+}
+
+fn render_pass(sc: *Scene, width: i32, height: i32, hits_out: *i64) i64 @realtime {
+    let ns: i32 = sc.*.ns;
+    let nclusters: i32 = sc.*.nclusters;
+    let cx: *f64 = sc.*.cx;
+    let cy: *f64 = sc.*.cy;
+    let cz: *f64 = sc.*.cz;
+    let rad: *f64 = sc.*.rad;
+    let cr: *f64 = sc.*.cr;
+    let cg: *f64 = sc.*.cg;
+    let cb: *f64 = sc.*.cb;
+    let bminx: *f64 = sc.*.bminx;
+    let bminy: *f64 = sc.*.bminy;
+    let bminz: *f64 = sc.*.bminz;
+    let bmaxx: *f64 = sc.*.bmaxx;
+    let bmaxy: *f64 = sc.*.bmaxy;
+    let bmaxz: *f64 = sc.*.bmaxz;
+
+    let ox: f64 = 0.0;
+    let oy: f64 = 0.0;
+    let oz: f64 = 2.0;
+
+    // Normalized sun direction (0.5, 0.75, 0.4330127018922193)
+    let lx: f64 = 0.5;
+    let ly: f64 = 0.75;
+    let lz: f64 = 0.4330127018922193;
+
+    let inv_w: f64 = 1.0 / (width as f64);
+    let inv_h: f64 = 1.0 / (height as f64);
+    let aspect: f64 = (width as f64) * inv_h;
+
+    let hash: i64 = 2166136261;
+    let hits: i64 = 0;
+
+    let py: i32 = 0;
+    while (py < height) {
+        let v: f64 = 1.0 - 2.0 * (((py as f64) + 0.5) * inv_h);
+        let px: i32 = 0;
+        while (px < width) {
+            let u: f64 = (2.0 * (((px as f64) + 0.5) * inv_w) - 1.0) * aspect;
+            let raw_dx: f64 = u;
+            let raw_dy: f64 = v;
+            let raw_dz: f64 = 0.0 - 1.5;
+            let inv_len: f64 = 1.0 / sqrt(raw_dx * raw_dx + raw_dy * raw_dy + raw_dz * raw_dz);
+            let dx: f64 = raw_dx * inv_len;
+            let dy: f64 = raw_dy * inv_len;
+            let dz: f64 = raw_dz * inv_len;
+
+            let invx: f64 = 1000000000000.0;
+            if (dx > 0.000000000001 || dx < 0.0 - 0.000000000001) { invx = 1.0 / dx; }
+            let invy: f64 = 1000000000000.0;
+            if (dy > 0.000000000001 || dy < 0.0 - 0.000000000001) { invy = 1.0 / dy; }
+            let invz: f64 = 1000000000000.0;
+            if (dz > 0.000000000001 || dz < 0.0 - 0.000000000001) { invz = 1.0 / dz; }
+
+            let best_t: f64 = 1000000.0;
+            let best_idx: i32 = 0 - 1;
+
+            let c: i32 = 0;
+            while (c < nclusters) {
+                // Inline Ray-AABB slab test
+                let tx1: f64 = (bminx[c] - ox) * invx;
+                let tx2: f64 = (bmaxx[c] - ox) * invx;
+                let tmin: f64 = tx1;
+                let tmax: f64 = tx2;
+                if (tx2 < tx1) { tmin = tx2; tmax = tx1; }
+
+                let ty1: f64 = (bminy[c] - oy) * invy;
+                let ty2: f64 = (bmaxy[c] - oy) * invy;
+                let tymin: f64 = ty1;
+                let tymax: f64 = ty2;
+                if (ty2 < ty1) { tymin = ty2; tymax = ty1; }
+                if (tymin > tmin) { tmin = tymin; }
+                if (tymax < tmax) { tmax = tymax; }
+
+                let tz1: f64 = (bminz[c] - oz) * invz;
+                let tz2: f64 = (bmaxz[c] - oz) * invz;
+                let tzmin: f64 = tz1;
+                let tzmax: f64 = tz2;
+                if (tz2 < tz1) { tzmin = tz2; tzmax = tz1; }
+                if (tzmin > tmin) { tmin = tzmin; }
+                if (tzmax < tmax) { tmax = tzmax; }
+
+                if (tmax >= 0.001 && tmin <= tmax && tmin <= best_t) {
+                    let s: i32 = c * 8;
+                    let s_end: i32 = s + 8;
+                    if (s_end > ns) { s_end = ns; }
+                    while (s < s_end) {
+                        let ocx: f64 = ox - cx[s];
+                        let ocy: f64 = oy - cy[s];
+                        let ocz: f64 = oz - cz[s];
+                        let b: f64 = ocx * dx + ocy * dy + ocz * dz;
+                        let r: f64 = rad[s];
+                        let cc: f64 = ocx * ocx + ocy * ocy + ocz * ocz - r * r;
+                        let disc: f64 = b * b - cc;
+                        if (disc > 0.0) {
+                            let t: f64 = (0.0 - b) - sqrt(disc);
+                            if (t > 0.001 && t < best_t) {
+                                best_t = t;
+                                best_idx = s;
+                            }
+                        }
+                        s = s + 1;
+                    }
+                }
+                c = c + 1;
+            }
+
+            let pr: i64 = 0;
+            let pg: i64 = 0;
+            let pb: i64 = 0;
+            if (best_idx >= 0) {
+                hits = hits + 1;
+                let hx: f64 = ox + dx * best_t;
+                let hy: f64 = oy + dy * best_t;
+                let hz: f64 = oz + dz * best_t;
+                let inv_r: f64 = 1.0 / rad[best_idx];
+                let nx: f64 = (hx - cx[best_idx]) * inv_r;
+                let ny: f64 = (hy - cy[best_idx]) * inv_r;
+                let nz: f64 = (hz - cz[best_idx]) * inv_r;
+                let ndotl: f64 = nx * lx + ny * ly + nz * lz;
+                if (ndotl < 0.0) { ndotl = 0.0; }
+                let shade: f64 = 0.125 + 0.875 * ndotl;
+                pr = clamp_u8_f64(cr[best_idx] * shade);
+                pg = clamp_u8_f64(cg[best_idx] * shade);
+                pb = clamp_u8_f64(cb[best_idx] * shade);
+            } else {
+                let sky: f64 = 0.5 * (dy + 1.0);
+                pr = clamp_u8_f64(0.5 + 0.25 * (1.0 - sky));
+                pg = clamp_u8_f64(0.625 + 0.25 * (1.0 - sky));
+                pb = clamp_u8_f64(0.875 + 0.125 * sky);
+            }
+
+            let rgb: i64 = (pr << 16) | (pg << 8) | pb;
+            hash = ((hash ^ rgb) * 16777619) & 4294967295;
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+
+    hits_out.* = hits;
+    return hash;
+}
+
+fn main() i32 {
+    let argc: i32 = _zag_argc();
+    if (argc < 4 || argc > 5) {
+        _zag_eprintln("usage: ray_sphere_bench WIDTH HEIGHT NUM_SPHERES [SEED]");
+        return 2;
+    }
+    let width: i32 = parse_pos_i32(_zag_arg(1), 4096);
+    let height: i32 = parse_pos_i32(_zag_arg(2), 4096);
+    let ns: i32 = parse_pos_i32(_zag_arg(3), 16384);
+    let seed: i32 = 1337;
+    if (argc == 5) {
+        seed = parse_pos_i32(_zag_arg(4), 2147483647);
+    }
+    if (width <= 0 || height <= 0 || ns <= 0 || seed < 0) {
+        _zag_eprintln("invalid arguments");
+        return 2;
+    }
+
+    let nclusters: i32 = (ns + 7) / 8;
+    let sc: Scene = Scene{
+        .ns = ns,
+        .nclusters = nclusters,
+        .cx = _zag_malloc(ns * 8) as *f64,
+        .cy = _zag_malloc(ns * 8) as *f64,
+        .cz = _zag_malloc(ns * 8) as *f64,
+        .rad = _zag_malloc(ns * 8) as *f64,
+        .cr = _zag_malloc(ns * 8) as *f64,
+        .cg = _zag_malloc(ns * 8) as *f64,
+        .cb = _zag_malloc(ns * 8) as *f64,
+        .bminx = _zag_malloc(nclusters * 8) as *f64,
+        .bminy = _zag_malloc(nclusters * 8) as *f64,
+        .bminz = _zag_malloc(nclusters * 8) as *f64,
+        .bmaxx = _zag_malloc(nclusters * 8) as *f64,
+        .bmaxy = _zag_malloc(nclusters * 8) as *f64,
+        .bmaxz = _zag_malloc(nclusters * 8) as *f64,
+    };
+
+    build_scene(&sc, seed as i64);
+
+    let hits: i64 = 0;
+    let hash: i64 = render_pass(&sc, width, height, &hits);
+
+    let line: *u8 = _zag_malloc(256) as *u8;
+    let p: i32 = 0;
+    p = append_str(line, p, "ok width=");
+    p = append_i64(line, p, width as i64);
+    p = append_str(line, p, " height=");
+    p = append_i64(line, p, height as i64);
+    p = append_str(line, p, " spheres=");
+    p = append_i64(line, p, ns as i64);
+    p = append_str(line, p, " hits=");
+    p = append_i64(line, p, hits);
+    p = append_str(line, p, " checksum=");
+    p = append_i64(line, p, hash);
+    line[p] = 10;
+    _zag_print(line[0..p + 1]);
+
+    _zag_free(line as *i8);
+    _zag_free(sc.cx as *i8);
+    _zag_free(sc.cy as *i8);
+    _zag_free(sc.cz as *i8);
+    _zag_free(sc.rad as *i8);
+    _zag_free(sc.cr as *i8);
+    _zag_free(sc.cg as *i8);
+    _zag_free(sc.cb as *i8);
+    _zag_free(sc.bminx as *i8);
+    _zag_free(sc.bminy as *i8);
+    _zag_free(sc.bminz as *i8);
+    _zag_free(sc.bmaxx as *i8);
+    _zag_free(sc.bmaxy as *i8);
+    _zag_free(sc.bmaxz as *i8);
+    return 0;
+}

@@ -1,0 +1,352 @@
+// Unseen Domain 2 — Network Packet Filter Observability Collapse (Section 17 Acceptance)
+// Models a 3-predicate packet classifier (is_ipv4, is_tcp, has_payload) where a
+// downstream firewall caller only observes the result when is_ipv4 == 1 (mask M=170).
+// Exercises masked algebraic equivalence collapse, proof certificate verification,
+// revocation when a second logging observer sees all packets (M=255), and O(1) ZFL1
+// amortized law table lookup with tamper rejection.
+@import("../std/list.zag")
+@import("../selfhost/evidence_codec.zag")
+
+struct SuiteState {
+    checks: i32,
+    failures: i32,
+}
+
+struct CollapsePlan {
+    found: i32,
+    orig_tt: i32,
+    mask: i32,
+    simp_tt: i32,
+    orig_gates: i32,
+    simp_gates: i32,
+    op: i32,      // 0=const/var, 1=AND, 2=OR, 3=XOR
+    lhs: i32,     // 0=0, 1=255, 2=ipv4, 3=tcp, 4=payload
+    rhs: i32,
+}
+
+struct RevocationWitness {
+    revoked: i32,
+    row: i32,
+    is_ipv4: i32,
+    is_tcp: i32,
+    has_payload: i32,
+    orig_bit: i32,
+    simp_bit: i32,
+}
+
+struct Zfl1Entry {
+    occupied: i32,
+    orig_tt: i32,
+    mask: i32,
+    simp_tt: i32,
+    simp_gates: i32,
+    cert: []u8,
+    pin: []u8,
+}
+
+fn pf_check(ok: i32, label: []u8, st: *SuiteState) void {
+    st.*.checks = st.*.checks + 1;
+    if (ok == 1) {
+        _zag_println(label);
+    } else {
+        let msg: []u8 = _zag_str_concat("FAIL: ", label);
+        _zag_eprintln(msg);
+        _zag_str_free(msg);
+        st.*.failures = st.*.failures + 1;
+    }
+}
+
+fn pf_tamper(record: []u8) []u8 {
+    let out: []u8 = _zag_str_concat("", record);
+    if (out.len > 10) {
+        out[10] = ((out[10] as i32) + 1) as u8;
+    }
+    return out;
+}
+
+// ── Observability mask algebra over 3-predicate truth tables (8 rows) ────────
+// Row r = is_ipv4 + 2*is_tcp + 4*has_payload
+// Basis tables: is_ipv4 = 170 (0xAA), is_tcp = 204 (0xCC), has_payload = 240 (0xF0)
+fn pf_observe(reachable: i32, obs0: i32, obs1: i32) i32 @pure {
+    return reachable & (obs0 ^ obs1);
+}
+
+fn pf_context(result: i32, obs0: i32, obs1: i32) i32 @pure {
+    return ((255 ^ result) & obs0) | (result & obs1);
+}
+
+fn pf_raw_filter_tt() i32 @pure {
+    let ipv4: i32 = 170;
+    let tcp: i32 = 204;
+    let payload: i32 = 240;
+    let not_ipv4: i32 = 255 ^ ipv4;
+    // Raw 5-gate filter: (is_ipv4 & is_tcp & has_payload) | ((~is_ipv4) & (is_tcp ^ has_payload))
+    return (ipv4 & tcp & payload) | (not_ipv4 & (tcp ^ payload));
+}
+
+fn pf_basis_tt(id: i32) i32 @pure {
+    if (id == 0) { return 0; }
+    if (id == 1) { return 255; }
+    if (id == 2) { return 170; }
+    if (id == 3) { return 204; }
+    return 240;
+}
+
+fn pf_apply_op(op: i32, a: i32, b: i32) i32 @pure {
+    if (op == 1) { return a & b; }
+    if (op == 2) { return a | b; }
+    return a ^ b;
+}
+
+// Bounded Freedom-Space e-graph / circuit collapse under caller observability mask M
+fn pf_collapse_under_mask(orig_tt: i32, orig_gates: i32, mask: i32) CollapsePlan {
+    // 1. Check 0-gate candidates (constants and single predicates)
+    let i: i32 = 0;
+    while (i < 5) {
+        let cand: i32 = pf_basis_tt(i);
+        if (((cand ^ orig_tt) & mask) == 0) {
+            return CollapsePlan{
+                .found = 1, .orig_tt = orig_tt, .mask = mask, .simp_tt = cand,
+                .orig_gates = orig_gates, .simp_gates = 0, .op = 0, .lhs = i, .rhs = i,
+            };
+        }
+        i = i + 1;
+    }
+    // 2. Check 1-gate binary candidates (AND=1, OR=2, XOR=3) over inputs {ipv4, tcp, payload}
+    let op: i32 = 1;
+    while (op <= 3) {
+        let a: i32 = 2;
+        while (a < 5) {
+            let b: i32 = a + 1;
+            while (b < 5) {
+                let cand: i32 = pf_apply_op(op, pf_basis_tt(a), pf_basis_tt(b));
+                if (((cand ^ orig_tt) & mask) == 0) {
+                    return CollapsePlan{
+                        .found = 1, .orig_tt = orig_tt, .mask = mask, .simp_tt = cand,
+                        .orig_gates = orig_gates, .simp_gates = 1, .op = op, .lhs = a, .rhs = b,
+                    };
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        op = op + 1;
+    }
+    return CollapsePlan{
+        .found = 0, .orig_tt = orig_tt, .mask = mask, .simp_tt = orig_tt,
+        .orig_gates = orig_gates, .simp_gates = orig_gates, .op = 0, .lhs = 0, .rhs = 0,
+    };
+}
+
+// Check whether a combined mask revokes a previously valid collapse and return counterexample
+fn pf_check_revocation(orig_tt: i32, simp_tt: i32, combined_mask: i32) RevocationWitness {
+    let diff: i32 = (orig_tt ^ simp_tt) & combined_mask;
+    if (diff == 0) {
+        return RevocationWitness{
+            .revoked = 0, .row = -1, .is_ipv4 = 0, .is_tcp = 0,
+            .has_payload = 0, .orig_bit = 0, .simp_bit = 0,
+        };
+    }
+    let r: i32 = 0;
+    while (r < 8) {
+        let bit: i32 = 1 << r;
+        if ((diff & bit) != 0) {
+            return RevocationWitness{
+                .revoked = 1,
+                .row = r,
+                .is_ipv4 = r & 1,
+                .is_tcp = (r >> 1) & 1,
+                .has_payload = (r >> 2) & 1,
+                .orig_bit = ((orig_tt & bit) != 0) as i32,
+                .simp_bit = ((simp_tt & bit) != 0) as i32,
+            };
+        }
+        r = r + 1;
+    }
+    return RevocationWitness{
+        .revoked = 1, .row = -1, .is_ipv4 = 0, .is_tcp = 0,
+        .has_payload = 0, .orig_bit = 0, .simp_bit = 0,
+    };
+}
+
+// ── ZFL1 Proof-Carrying Law Certificate & Amortized O(1) Law Table ───────────
+fn zfl1_encode(plan: CollapsePlan, expr: []u8) []u8 {
+    let f: ArrayList[[]u8] = make[[]u8](8);
+    ev_add(&f, "ZFL1");
+    ev_add(&f, "pkt_filter_ipv4_mask");
+    ev_add_int(&f, plan.orig_tt);
+    ev_add_int(&f, plan.mask);
+    ev_add_int(&f, plan.simp_tt);
+    ev_add_int(&f, plan.orig_gates);
+    ev_add_int(&f, plan.simp_gates);
+    ev_add(&f, expr);
+    let encoded: []u8 = ev_encode(f);
+    ev_fields_free(&f);
+    return encoded;
+}
+
+fn zfl1_verify(cert: []u8, pin: []u8, expect_orig: i32, expect_mask: i32) i32 {
+    let r: EvidenceRecord = ev_decode(cert, pin);
+    let ok: i32 = 0;
+    if (r.valid == 1 && r.fields.len == 8 && ev_equal(ev_get(r, 0), "ZFL1") == 1) {
+        let ott: i32 = ev_uint(ev_get(r, 2), 255);
+        let msk: i32 = ev_uint(ev_get(r, 3), 255);
+        let stt: i32 = ev_uint(ev_get(r, 4), 255);
+        let og: i32 = ev_uint(ev_get(r, 5), 64);
+        let sg: i32 = ev_uint(ev_get(r, 6), 64);
+        if (ott == expect_orig && msk == expect_mask && stt >= 0 &&
+            sg >= 0 && sg <= og && (((stt ^ ott) & msk) == 0)) {
+            ok = 1;
+        }
+    }
+    ev_fields_free(&r.fields);
+    return ok;
+}
+
+fn zfl1_slot(orig_tt: i32, mask: i32, cap: i32) i32 @pure {
+    return ((orig_tt * 31 + mask * 17) & 2147483647) % cap;
+}
+
+fn zfl1_table_make(cap: i32) ArrayList[Zfl1Entry] {
+    let tbl: ArrayList[Zfl1Entry] = make[Zfl1Entry](cap);
+    let i: i32 = 0;
+    while (i < cap) {
+        push[Zfl1Entry](&tbl, Zfl1Entry{
+            .occupied = 0, .orig_tt = 0, .mask = 0, .simp_tt = 0,
+            .simp_gates = 0, .cert = ev_empty(), .pin = ev_empty(),
+        });
+        i = i + 1;
+    }
+    return tbl;
+}
+
+fn zfl1_table_free(tbl: *ArrayList[Zfl1Entry]) void {
+    let i: i32 = 0;
+    while (i < tbl.*.len) {
+        _zag_str_free(tbl.*.data[i].cert);
+        _zag_str_free(tbl.*.data[i].pin);
+        i = i + 1;
+    }
+    free[Zfl1Entry](tbl);
+}
+
+fn zfl1_table_insert(tbl: *ArrayList[Zfl1Entry], plan: CollapsePlan, cert: []u8, pin: []u8) i32 {
+    if (zfl1_verify(cert, pin, plan.orig_tt, plan.mask) == 0) { return 0; }
+    let cap: i32 = tbl.*.len;
+    let idx: i32 = zfl1_slot(plan.orig_tt, plan.mask, cap);
+    let probes: i32 = 0;
+    while (probes < cap) {
+        let cur: Zfl1Entry = tbl.*.data[idx];
+        if (cur.occupied == 0 || (cur.orig_tt == plan.orig_tt && cur.mask == plan.mask)) {
+            _zag_str_free(cur.cert);
+            _zag_str_free(cur.pin);
+            tbl.*.data[idx] = Zfl1Entry{
+                .occupied = 1,
+                .orig_tt = plan.orig_tt,
+                .mask = plan.mask,
+                .simp_tt = plan.simp_tt,
+                .simp_gates = plan.simp_gates,
+                .cert = _zag_str_concat("", cert),
+                .pin = _zag_str_concat("", pin),
+            };
+            return 1;
+        }
+        idx = (idx + 1) % cap;
+        probes = probes + 1;
+    }
+    return 0;
+}
+
+fn zfl1_table_lookup(tbl: ArrayList[Zfl1Entry], orig_tt: i32, mask: i32, probes_out: *i32) i32 {
+    let cap: i32 = tbl.len;
+    let idx: i32 = zfl1_slot(orig_tt, mask, cap);
+    let probes: i32 = 0;
+    while (probes < cap) {
+        probes = probes + 1;
+        let cur: Zfl1Entry = tbl.data[idx];
+        if (cur.occupied == 0) {
+            probes_out.* = probes;
+            return -1;
+        }
+        if (cur.orig_tt == orig_tt && cur.mask == mask) {
+            probes_out.* = probes;
+            if (zfl1_verify(cur.cert, cur.pin, orig_tt, mask) == 1) {
+                return cur.simp_tt;
+            }
+            return -1;
+        }
+        idx = (idx + 1) % cap;
+    }
+    probes_out.* = probes;
+    return -1;
+}
+
+fn main() i32 {
+    let st: SuiteState = SuiteState{ .checks = 0, .failures = 0 };
+
+    // 1. Construct raw 3-predicate packet classifier and downstream firewall mask
+    let orig_tt: i32 = pf_raw_filter_tt();
+    let firewall_mask: i32 = pf_observe(255, 0, 170);
+    pf_check((orig_tt == 148 && firewall_mask == 170) as i32,
+        "packet-filter: raw 3-predicate classifier (tt=148) and IPv4 firewall mask (M=170)", &st);
+
+    // 2. Collapse filter predicate under firewall observability mask M=170
+    let plan: CollapsePlan = pf_collapse_under_mask(orig_tt, 5, firewall_mask);
+    pf_check((plan.found == 1 && plan.simp_tt == 192 && plan.simp_gates == 1 &&
+              plan.op == 1 && plan.lhs == 3 && plan.rhs == 4) as i32,
+        "packet-filter: collapses 5-gate filter to 1-gate (is_tcp & has_payload, tt=192) under M=170", &st);
+
+    // Exhaustively verify firewall observable equivalence across all 8 packet classes
+    let obs_orig: i32 = pf_context(orig_tt, 0, 170);
+    let obs_simp: i32 = pf_context(plan.simp_tt, 0, 170);
+    pf_check((obs_orig == obs_simp && obs_orig == 128) as i32,
+        "packet-filter: firewall observable output matches bit-for-bit across all 8 packet classes", &st);
+
+    // 3. Second logging observer sees all packets (M_log=255) -> revoke collapse with counterexample
+    let logger_mask: i32 = pf_observe(255, 0, 255);
+    let combined_mask: i32 = firewall_mask | logger_mask;
+    let rev: RevocationWitness = pf_check_revocation(orig_tt, plan.simp_tt, combined_mask);
+    pf_check((combined_mask == 255 && rev.revoked == 1 && rev.row == 2 &&
+              rev.is_ipv4 == 0 && rev.is_tcp == 1 && rev.has_payload == 0 &&
+              rev.orig_bit == 1 && rev.simp_bit == 0) as i32,
+        "packet-filter: full-visibility logger revokes collapse with counterexample (ipv4=0,tcp=1,payload=0)", &st);
+
+    // 4. Encode ZFL1 proof certificate and verify amortized O(1) law table lookup
+    let cert: []u8 = zfl1_encode(plan, "is_tcp & has_payload");
+    let pin: []u8 = ev_hash(cert);
+    pf_check((cert.len > 0 && zfl1_verify(cert, pin, orig_tt, firewall_mask) == 1) as i32,
+        "packet-filter: ZFL1 proof certificate verifies under SHA-256 pin", &st);
+
+    let tbl: ArrayList[Zfl1Entry] = zfl1_table_make(64);
+    let ins_ok: i32 = zfl1_table_insert(&tbl, plan, cert, pin);
+    let probes: i32 = 0;
+    let hit_tt: i32 = zfl1_table_lookup(tbl, orig_tt, firewall_mask, &probes);
+    pf_check((ins_ok == 1 && hit_tt == 192 && probes == 1) as i32,
+        "packet-filter: ZFL1 table resolves (tt=148, M=170) -> tt=192 in O(1) (1 probe)", &st);
+
+    // Lookup under revoked full-visibility mask M=255 must miss cleanly
+    let miss_probes: i32 = 0;
+    let miss_tt: i32 = zfl1_table_lookup(tbl, orig_tt, combined_mask, &miss_probes);
+    pf_check((miss_tt == -1) as i32,
+        "packet-filter: ZFL1 table misses cleanly on revoked full-visibility mask M=255", &st);
+
+    // Tampered ZFL1 certificate rejected fail-closed
+    let bad: []u8 = pf_tamper(cert);
+    pf_check((zfl1_verify(bad, pin, orig_tt, firewall_mask) == 0) as i32,
+        "packet-filter: tampered ZFL1 law certificate rejected fail-closed", &st);
+
+    zfl1_table_free(&tbl);
+    _zag_str_free(cert);
+    _zag_str_free(pin);
+    _zag_str_free(bad);
+
+    let c_str: []u8 = _zag_i64_to_str(st.checks as i64);
+    let f_str: []u8 = _zag_i64_to_str(st.failures as i64);
+    _zag_print("unseen-packet-filter checks=");
+    _zag_print(c_str);
+    _zag_print(" fail=");
+    _zag_println(f_str);
+    _zag_str_free(c_str);
+    _zag_str_free(f_str);
+    return (st.failures != 0) as i32;
+}

@@ -1,0 +1,657 @@
+// selfhost/freedom_hw_calibration.zag — Wave 11 Section 8: Empirical Hardware
+// Cost-Model Calibration Engine for Zag's Microarchitectural Evaluator.
+//
+// Treats modeled microarchitectural speedups (e.g., Wave 10's SSE2 31.57x,
+// AVX2 34.70x, AVX-512 41.47x, Apple Silicon 14.13x, Neoverse V2 23.37x)
+// strictly as UNMEASURED HYPOTHESES until empirically validated against
+// real wall-clock timings on physical silicon.
+//
+// Capabilities (100% pure Zag, exact deterministic 64-bit integer fixed-point):
+//   1. Ingests (predicted_mcyc, measured_ns) pairs alongside MaEvalResult
+//      microarchitectural diagnostics across diverse workload categories:
+//        - Compute-bound (ALU / MUL throughput)
+//        - Dependency-chain-bound (serial latency vs ILP unrolling)
+//        - Branch-mispredict-bound (unpredictable branch vs branchless cmov/mask)
+//        - Memory/cache-bound (AoS stride vs SoA contiguous cache-line traffic)
+//        - Register-pressure-bound (GPR spill cliff vs staged low-live schedules)
+//        - Port-contention-bound (non-pipelined divider vs reciprocal multiply)
+//      strictly partitioned into calibration (is_held_out == 0) and unseen
+//      held-out test (is_held_out == 1) sets.
+//   2. Fits the linear hardware scale factor (cycles/ns, scaled x10000 so
+//      2.2000 GHz = 22000) STRICTLY on the calibration set (never touching
+//      held-out samples), providing both:
+//        - Median-ratio scale (L1-optimal for relative percentage error / MAPE)
+//        - Zero-intercept WLS ratio-of-sums scale (total mcyc / total ns)
+//   3. Evaluates Calibration and Unseen Held-Out accuracy independently:
+//        - Mean Absolute Percentage Error (MAPE in basis points, 10000 = 100.00%)
+//        - Worst-Case Deviation (max APE in basis points + signed error)
+//        - Pairwise Ranking Accuracy (% of all C(n,2) pairs ordered identically)
+//        - Decision Accuracy (% of paired workload groups where
+//          argmin(predicted_mcyc) selects the actual fastest measured variant)
+//   4. Residual diagnostic breakdown classifying per-factor errors across
+//      ILP, Cache/Memory, Branch Mispredict, Register Spills, and Port Contention
+//      to identify which microarchitectural factor dominates worst-case error.
+//   5. Explicit Wave 10 hypothesis registry preventing modeled projections from
+//      ever being misclassified as measured hardware results.
+
+@import("freedom_microarch.zag")
+
+// ── fixed-point scales & status constants ────────────────────────────────────
+fn HWCAL_SCALE_UNIT() i64 { return 10000; }   // 1.0000 cycles/ns (1.0000 GHz)
+fn HWCAL_BPS_UNIT() i64 { return 10000; }     // 100.00% = 10000 bps
+
+// Epistemic classification tags (strict separation of hypotheses vs measured)
+fn HW_STATUS_HYPOTHESIS() i32 { return 0; }
+fn HW_STATUS_MEASURED() i32 { return 1; }
+
+// Workload categories
+fn HW_CAT_COMPUTE() i32 { return 1; }
+fn HW_CAT_DEP_CHAIN() i32 { return 2; }
+fn HW_CAT_BRANCH() i32 { return 3; }
+fn HW_CAT_MEMORY() i32 { return 4; }
+fn HW_CAT_REG_PRESSURE() i32 { return 5; }
+fn HW_CAT_PORT_CONTENTION() i32 { return 6; }
+
+// Microarchitectural residual factor IDs
+fn HW_FAC_ILP() i32 { return 1; }
+fn HW_FAC_CACHE_MISS() i32 { return 2; }
+fn HW_FAC_BRANCH_MISPRED() i32 { return 3; }
+fn HW_FAC_REG_SPILLS() i32 { return 4; }
+fn HW_FAC_PORT_CONTENTION() i32 { return 5; }
+
+// ── data structures ──────────────────────────────────────────────────────────
+
+struct HwCalibEntry {
+    workload_id: i32,
+    pair_group_id: i32,          // >= 0 groups competing candidates of one workload
+    variant_id: i32,             // 0 = baseline/slow, 1 = optimized/fast
+    category: i32,               // HW_CAT_*
+    is_held_out: i32,            // 0 = calibration set, 1 = unseen held-out test set
+    predicted_mcyc: i64,         // predicted millicycles (1000 = 1.000 cycle)
+    measured_ns: i64,            // empirical host wall-clock nanoseconds (> 0)
+    // Microarchitectural diagnostic snapshot from MaEvalResult
+    critical_path_mcyc: i64,
+    port_bound_mcyc: i64,
+    mem_bw_bound_mcyc: i64,
+    spill_penalty_mcyc: i64,
+    branch_penalty_mcyc: i64,
+    ilp_x1000: i64,
+    gpr_spills: i32,
+    cache_tier: i32,
+    bottleneck_port: i32,
+}
+
+struct HwCalibDataset {
+    entries: ArrayList[HwCalibEntry],
+}
+
+struct HwScaleFit {
+    valid: i32,
+    calib_count: i32,
+    median_cyc_per_ns_x10000: i64,  // L1-optimal scale: cycles/ns * 10000
+    wls_cyc_per_ns_x10000: i64,     // ratio-of-sums scale: cycles/ns * 10000
+    min_ratio_x10000: i64,
+    max_ratio_x10000: i64,
+}
+
+struct HwFactorError {
+    factor_id: i32,
+    sample_count: i32,
+    mape_bps: i64,
+    max_err_bps: i64,
+    signed_bias_bps: i64,
+}
+
+struct HwCalibSummary {
+    valid: i32,
+    subset_is_held_out: i32,
+    sample_count: i32,
+    scale_used_x10000: i64,
+    mape_bps: i64,
+    worst_dev_bps: i64,
+    worst_signed_err_bps: i64,
+    worst_workload_id: i32,
+    worst_category: i32,
+    bias_bps: i64,
+    pairwise_total: i64,
+    pairwise_agreed: i64,
+    rank_accuracy_bps: i64,
+    decision_groups_total: i32,
+    decision_groups_correct: i32,
+    decision_accuracy_bps: i64,
+    dominant_error_factor: i32,
+    // Per-factor residual diagnostic breakdown
+    fac_ilp: HwFactorError,
+    fac_cache: HwFactorError,
+    fac_branch: HwFactorError,
+    fac_spill: HwFactorError,
+    fac_port: HwFactorError,
+}
+
+struct HwFullCalibrationReport {
+    fit: HwScaleFit,
+    calib_metrics: HwCalibSummary,
+    held_out_metrics: HwCalibSummary,
+    ma_calib_check: MaCalibReport,  // cross-check via freedom_microarch.zag
+}
+
+struct HwWave10Hypothesis {
+    target_name: []u8,
+    arch_id: i32,
+    predicted_speedup_x100: i64,    // e.g. 3157 = 31.57x
+    epistemic_status: i32,          // ALWAYS HW_STATUS_HYPOTHESIS unless measured on target
+    measured_speedup_x100: i64,     // 0 when unmeasured on target silicon
+}
+
+// ── naming helpers ───────────────────────────────────────────────────────────
+
+fn hwcal_factor_name(factor_id: i32) []u8 {
+    if (factor_id == HW_FAC_ILP()) { return "ilp_dep_chain"; }
+    if (factor_id == HW_FAC_CACHE_MISS()) { return "cache_miss_stride"; }
+    if (factor_id == HW_FAC_BRANCH_MISPRED()) { return "branch_mispredict"; }
+    if (factor_id == HW_FAC_REG_SPILLS()) { return "register_spills"; }
+    if (factor_id == HW_FAC_PORT_CONTENTION()) { return "port_contention"; }
+    return "unknown";
+}
+
+fn hwcal_category_name(cat: i32) []u8 {
+    if (cat == HW_CAT_COMPUTE()) { return "compute_alu_mul"; }
+    if (cat == HW_CAT_DEP_CHAIN()) { return "dep_chain_ilp"; }
+    if (cat == HW_CAT_BRANCH()) { return "branch_mispred"; }
+    if (cat == HW_CAT_MEMORY()) { return "memory_cache"; }
+    if (cat == HW_CAT_REG_PRESSURE()) { return "register_pressure"; }
+    if (cat == HW_CAT_PORT_CONTENTION()) { return "port_contention"; }
+    return "other";
+}
+
+// ── dataset lifecycle & ingestion ────────────────────────────────────────────
+
+fn hwcal_dataset_new() HwCalibDataset {
+    return HwCalibDataset{ .entries = make[HwCalibEntry](16) };
+}
+
+fn hwcal_dataset_free(ds: *HwCalibDataset) void {
+    free[HwCalibEntry](&ds.*.entries);
+}
+
+fn hwcal_add_sample(
+    ds: *HwCalibDataset,
+    workload_id: i32,
+    pair_group_id: i32,
+    variant_id: i32,
+    category: i32,
+    is_held_out: i32,
+    predicted_mcyc: i64,
+    measured_ns: i64,
+    ev: MaEvalResult
+) void {
+    let e: HwCalibEntry = HwCalibEntry{
+        .workload_id = workload_id,
+        .pair_group_id = pair_group_id,
+        .variant_id = variant_id,
+        .category = category,
+        .is_held_out = is_held_out,
+        .predicted_mcyc = predicted_mcyc,
+        .measured_ns = measured_ns,
+        .critical_path_mcyc = ev.critical_path_mcyc,
+        .port_bound_mcyc = ev.port_bound_mcyc,
+        .mem_bw_bound_mcyc = ev.mem_bw_bound_mcyc,
+        .spill_penalty_mcyc = ev.spill_penalty_mcyc,
+        .branch_penalty_mcyc = ev.branch_penalty_mcyc,
+        .ilp_x1000 = ev.ilp_x1000,
+        .gpr_spills = ev.gpr_spills,
+        .cache_tier = ev.cache_tier,
+        .bottleneck_port = ev.bottleneck_port,
+    };
+    push[HwCalibEntry](&ds.*.entries, e);
+}
+
+// ── overflow-safe fixed-point scale arithmetic ───────────────────────────────
+// Compute (predicted_mcyc * 10) / measured_ns = (cycles / ns) * 10000
+// using split quotient/remainder to prevent 64-bit overflow on large mcyc.
+fn hwcal_ratio_x10000(predicted_mcyc: i64, measured_ns: i64) i64 {
+    if (predicted_mcyc <= 0 || measured_ns <= 0) { return 0; }
+    let q: i64 = predicted_mcyc / measured_ns;
+    let r: i64 = predicted_mcyc % measured_ns;
+    let part_q: i64 = q * 10;
+    let part_r: i64 = (r * 10 + (measured_ns / 2)) / measured_ns;
+    let res: i64 = part_q + part_r;
+    if (res < 1) { return 1; }
+    return res;
+}
+
+// Convert measured_ns to calibrated measured_mcyc using fitted scale (cycles/ns * 10000):
+//   measured_mcyc = measured_ns * (cycles/ns) * 1000 = (measured_ns * scale_x10000) / 10
+fn hwcal_ns_to_mcyc(measured_ns: i64, scale_x10000: i64) i64 {
+    if (measured_ns <= 0 || scale_x10000 <= 0) { return 0; }
+    let q: i64 = measured_ns / 10;
+    let r: i64 = measured_ns % 10;
+    let res: i64 = (q * scale_x10000) + ((r * scale_x10000 + 5) / 10);
+    if (res < 1) { return 1; }
+    return res;
+}
+
+// Convert predicted_mcyc to predicted_ns using fitted scale (cycles/ns * 10000):
+//   predicted_ns = (predicted_mcyc * 10) / scale_x10000
+fn hwcal_mcyc_to_ns(predicted_mcyc: i64, scale_x10000: i64) i64 {
+    if (predicted_mcyc <= 0 || scale_x10000 <= 0) { return 0; }
+    let q: i64 = predicted_mcyc / scale_x10000;
+    let r: i64 = predicted_mcyc % scale_x10000;
+    let res: i64 = (q * 10) + ((r * 10 + (scale_x10000 / 2)) / scale_x10000);
+    if (res < 1) { return 1; }
+    return res;
+}
+
+// Insertion sort for small i64 arrays (deterministic, zero recursion)
+fn hwcal_sort_i64(arr: *ArrayList[i64]) void {
+    let n: i32 = arr.*.len;
+    let i: i32 = 1;
+    while (i < n) {
+        let key: i64 = arr.*.data[i];
+        let j: i32 = i - 1;
+        while (j >= 0 && arr.*.data[j] > key) {
+            arr.*.data[j + 1] = arr.*.data[j];
+            j = j - 1;
+        }
+        arr.*.data[j + 1] = key;
+        i = i + 1;
+    }
+}
+
+// ── strict calibration-set linear scale fitting ──────────────────────────────
+// Fits linear scale factor (cycles/ns * 10000) STRICTLY on entries with
+// is_held_out == 0. Held-out entries (is_held_out == 1) are NEVER read here.
+fn hwcal_fit_scale(ds: HwCalibDataset) HwScaleFit {
+    let ratios: ArrayList[i64] = make[i64](16);
+    let sum_pred: i64 = 0;
+    let sum_meas: i64 = 0;
+    let min_r: i64 = 0;
+    let max_r: i64 = 0;
+    let cnt: i32 = 0;
+
+    let i: i32 = 0;
+    while (i < ds.entries.len) {
+        let e: HwCalibEntry = ds.entries.data[i];
+        if (e.is_held_out == 0 && e.predicted_mcyc > 0 && e.measured_ns > 0) {
+            let r: i64 = hwcal_ratio_x10000(e.predicted_mcyc, e.measured_ns);
+            push[i64](&ratios, r);
+            if (cnt == 0 || r < min_r) { min_r = r; }
+            if (cnt == 0 || r > max_r) { max_r = r; }
+            // Keep sums in safe headroom by dividing down by 1000 if huge
+            let p_add: i64 = e.predicted_mcyc;
+            let m_add: i64 = e.measured_ns;
+            if (sum_pred > 100000000000000 || p_add > 100000000000000) {
+                sum_pred = (sum_pred / 1000) + (p_add / 1000);
+                sum_meas = (sum_meas / 1000) + (m_add / 1000);
+            } else {
+                sum_pred = sum_pred + p_add;
+                sum_meas = sum_meas + m_add;
+            }
+            cnt = cnt + 1;
+        }
+        i = i + 1;
+    }
+
+    if (cnt <= 0 || sum_meas <= 0) {
+        free[i64](&ratios);
+        return HwScaleFit{
+            .valid = 0,
+            .calib_count = 0,
+            .median_cyc_per_ns_x10000 = 0,
+            .wls_cyc_per_ns_x10000 = 0,
+            .min_ratio_x10000 = 0,
+            .max_ratio_x10000 = 0,
+        };
+    }
+
+    hwcal_sort_i64(&ratios);
+    let mid: i32 = cnt / 2;
+    let med: i64 = ratios.data[mid];
+    if ((cnt % 2) == 0 && cnt >= 2) {
+        med = (ratios.data[mid - 1] + ratios.data[mid]) / 2;
+    }
+    let wls: i64 = hwcal_ratio_x10000(sum_pred, sum_meas);
+    free[i64](&ratios);
+
+    return HwScaleFit{
+        .valid = 1,
+        .calib_count = cnt,
+        .median_cyc_per_ns_x10000 = med,
+        .wls_cyc_per_ns_x10000 = wls,
+        .min_ratio_x10000 = min_r,
+        .max_ratio_x10000 = max_r,
+    };
+}
+
+// ── residual microarchitectural factor classifier ────────────────────────────
+// Attributes an entry's residual error to the dominant active microarchitectural
+// factor from MaEvalResult diagnostics + workload category.
+fn hwcal_classify_factor(e: HwCalibEntry) i32 {
+    if (e.branch_penalty_mcyc > 0 || e.category == HW_CAT_BRANCH()) {
+        return HW_FAC_BRANCH_MISPRED();
+    }
+    if (e.gpr_spills > 0 || e.spill_penalty_mcyc > 0 || e.category == HW_CAT_REG_PRESSURE()) {
+        return HW_FAC_REG_SPILLS();
+    }
+    if (e.cache_tier >= MA_TIER_L2() || e.mem_bw_bound_mcyc >= e.critical_path_mcyc ||
+        e.category == HW_CAT_MEMORY()) {
+        return HW_FAC_CACHE_MISS();
+    }
+    if (e.bottleneck_port == PORT_DIV() || e.bottleneck_port == PORT_MUL() ||
+        e.category == HW_CAT_PORT_CONTENTION() || e.port_bound_mcyc > e.critical_path_mcyc) {
+        return HW_FAC_PORT_CONTENTION();
+    }
+    return HW_FAC_ILP();
+}
+
+fn hwcal_empty_factor_err(fac_id: i32) HwFactorError {
+    return HwFactorError{
+        .factor_id = fac_id,
+        .sample_count = 0,
+        .mape_bps = 0,
+        .max_err_bps = 0,
+        .signed_bias_bps = 0,
+    };
+}
+
+fn hwcal_factor_accum(
+    ds: HwCalibDataset,
+    target_held_out: i32,
+    scale_x10000: i64,
+    fac_id: i32
+) HwFactorError {
+    let cnt: i32 = 0;
+    let sum_ape: i64 = 0;
+    let sum_signed: i64 = 0;
+    let max_e: i64 = 0;
+
+    let i: i32 = 0;
+    while (i < ds.entries.len) {
+        let e: HwCalibEntry = ds.entries.data[i];
+        if (e.is_held_out == target_held_out && e.measured_ns > 0 && e.predicted_mcyc > 0) {
+            if (hwcal_classify_factor(e) == fac_id) {
+                let meas_mcyc: i64 = hwcal_ns_to_mcyc(e.measured_ns, scale_x10000);
+                let diff: i64 = e.predicted_mcyc - meas_mcyc;
+                let adiff: i64 = ma_abs_i64(diff);
+                let ape: i64 = (adiff * HWCAL_BPS_UNIT() + (meas_mcyc / 2)) / meas_mcyc;
+                let se: i64 = (diff * HWCAL_BPS_UNIT()) / meas_mcyc;
+                sum_ape = sum_ape + ape;
+                sum_signed = sum_signed + se;
+                if (ape > max_e) { max_e = ape; }
+                cnt = cnt + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    if (cnt <= 0) { return hwcal_empty_factor_err(fac_id); }
+    return HwFactorError{
+        .factor_id = fac_id,
+        .sample_count = cnt,
+        .mape_bps = sum_ape / (cnt as i64),
+        .max_err_bps = max_e,
+        .signed_bias_bps = sum_signed / (cnt as i64),
+    };
+}
+
+// ── subset evaluation: MAPE, worst-case deviation, rank & decision accuracy ──
+
+fn hwcal_evaluate_subset(
+    ds: HwCalibDataset,
+    target_held_out: i32,
+    scale_x10000: i64
+) HwCalibSummary {
+    let idxs: ArrayList[i32] = make[i32](16);
+    let i: i32 = 0;
+    while (i < ds.entries.len) {
+        let e: HwCalibEntry = ds.entries.data[i];
+        if (e.is_held_out == target_held_out && e.measured_ns > 0 && e.predicted_mcyc > 0) {
+            push[i32](&idxs, i);
+        }
+        i = i + 1;
+    }
+
+    let n: i32 = idxs.len;
+    if (n <= 0 || scale_x10000 <= 0) {
+        free[i32](&idxs);
+        return HwCalibSummary{
+            .valid = 0,
+            .subset_is_held_out = target_held_out,
+            .sample_count = 0,
+            .scale_used_x10000 = scale_x10000,
+            .mape_bps = 0,
+            .worst_dev_bps = 0,
+            .worst_signed_err_bps = 0,
+            .worst_workload_id = 0 - 1,
+            .worst_category = 0,
+            .bias_bps = 0,
+            .pairwise_total = 0,
+            .pairwise_agreed = 0,
+            .rank_accuracy_bps = 0,
+            .decision_groups_total = 0,
+            .decision_groups_correct = 0,
+            .decision_accuracy_bps = 0,
+            .dominant_error_factor = 0,
+            .fac_ilp = hwcal_empty_factor_err(HW_FAC_ILP()),
+            .fac_cache = hwcal_empty_factor_err(HW_FAC_CACHE_MISS()),
+            .fac_branch = hwcal_empty_factor_err(HW_FAC_BRANCH_MISPRED()),
+            .fac_spill = hwcal_empty_factor_err(HW_FAC_REG_SPILLS()),
+            .fac_port = hwcal_empty_factor_err(HW_FAC_PORT_CONTENTION()),
+        };
+    }
+
+    // 1. MAPE, Worst-Case Deviation, Signed Bias, and Worst-Case Factor
+    let sum_ape: i64 = 0;
+    let sum_bias: i64 = 0;
+    let worst_dev: i64 = 0 - 1;
+    let worst_signed: i64 = 0;
+    let worst_wid: i32 = 0 - 1;
+    let worst_cat: i32 = 0;
+    let dom_fac: i32 = HW_FAC_ILP();
+
+    let k: i32 = 0;
+    while (k < n) {
+        let e: HwCalibEntry = ds.entries.data[idxs.data[k]];
+        let meas_mcyc: i64 = hwcal_ns_to_mcyc(e.measured_ns, scale_x10000);
+        let diff: i64 = e.predicted_mcyc - meas_mcyc;
+        let adiff: i64 = ma_abs_i64(diff);
+        let ape: i64 = (adiff * HWCAL_BPS_UNIT() + (meas_mcyc / 2)) / meas_mcyc;
+        let se: i64 = (diff * HWCAL_BPS_UNIT()) / meas_mcyc;
+        sum_ape = sum_ape + ape;
+        sum_bias = sum_bias + se;
+        if (ape > worst_dev) {
+            worst_dev = ape;
+            worst_signed = se;
+            worst_wid = e.workload_id;
+            worst_cat = e.category;
+            dom_fac = hwcal_classify_factor(e);
+        }
+        k = k + 1;
+    }
+
+    let mape: i64 = sum_ape / (n as i64);
+    let bias: i64 = sum_bias / (n as i64);
+
+    // 2. Pairwise Ranking Accuracy across all C(n, 2) pairs
+    let p_tot: i64 = 0;
+    let p_ok: i64 = 0;
+    k = 0;
+    while (k < n) {
+        let ei: HwCalibEntry = ds.entries.data[idxs.data[k]];
+        let j: i32 = k + 1;
+        while (j < n) {
+            let ej: HwCalibEntry = ds.entries.data[idxs.data[j]];
+            let dp: i64 = ei.predicted_mcyc - ej.predicted_mcyc;
+            let dm: i64 = ei.measured_ns - ej.measured_ns;
+            p_tot = p_tot + 1;
+            if ((dp == 0 && dm == 0) || (dp < 0 && dm < 0) || (dp > 0 && dm > 0)) {
+                p_ok = p_ok + 1;
+            }
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    let rank_bps: i64 = HWCAL_BPS_UNIT();
+    if (p_tot > 0) {
+        rank_bps = (p_ok * HWCAL_BPS_UNIT()) / p_tot;
+    }
+
+    // 3. Decision Accuracy: across each distinct pair_group_id >= 0 with >= 2
+    //    candidates in this subset, check if argmin(predicted_mcyc) selects a
+    //    candidate achieving the actual minimum measured_ns!
+    let seen_groups: ArrayList[i32] = make[i32](16);
+    let dec_tot: i32 = 0;
+    let dec_ok: i32 = 0;
+
+    k = 0;
+    while (k < n) {
+        let gid: i32 = ds.entries.data[idxs.data[k]].pair_group_id;
+        if (gid >= 0) {
+            let already: i32 = 0;
+            let s: i32 = 0;
+            while (s < seen_groups.len) {
+                if (seen_groups.data[s] == gid) { already = 1; }
+                s = s + 1;
+            }
+            if (already == 0) {
+                push[i32](&seen_groups, gid);
+                let g_cnt: i32 = 0;
+                let best_pred_idx: i32 = 0 - 1;
+                let best_pred_val: i64 = 0;
+                let best_meas_val: i64 = 0;
+                let m: i32 = 0;
+                while (m < n) {
+                    let em: HwCalibEntry = ds.entries.data[idxs.data[m]];
+                    if (em.pair_group_id == gid) {
+                        if (g_cnt == 0 || em.predicted_mcyc < best_pred_val) {
+                            best_pred_val = em.predicted_mcyc;
+                            best_pred_idx = idxs.data[m];
+                        }
+                        if (g_cnt == 0 || em.measured_ns < best_meas_val) {
+                            best_meas_val = em.measured_ns;
+                        }
+                        g_cnt = g_cnt + 1;
+                    }
+                    m = m + 1;
+                }
+                if (g_cnt >= 2 && best_pred_idx >= 0) {
+                    dec_tot = dec_tot + 1;
+                    let chosen_ns: i64 = ds.entries.data[best_pred_idx].measured_ns;
+                    if (chosen_ns == best_meas_val) {
+                        dec_ok = dec_ok + 1;
+                    }
+                }
+            }
+        }
+        k = k + 1;
+    }
+
+    let dec_bps: i64 = HWCAL_BPS_UNIT();
+    if (dec_tot > 0) {
+        dec_bps = ((dec_ok as i64) * HWCAL_BPS_UNIT()) / (dec_tot as i64);
+    }
+
+    free[i32](&seen_groups);
+    free[i32](&idxs);
+
+    return HwCalibSummary{
+        .valid = 1,
+        .subset_is_held_out = target_held_out,
+        .sample_count = n,
+        .scale_used_x10000 = scale_x10000,
+        .mape_bps = mape,
+        .worst_dev_bps = worst_dev,
+        .worst_signed_err_bps = worst_signed,
+        .worst_workload_id = worst_wid,
+        .worst_category = worst_cat,
+        .bias_bps = bias,
+        .pairwise_total = p_tot,
+        .pairwise_agreed = p_ok,
+        .rank_accuracy_bps = rank_bps,
+        .decision_groups_total = dec_tot,
+        .decision_groups_correct = dec_ok,
+        .decision_accuracy_bps = dec_bps,
+        .dominant_error_factor = dom_fac,
+        .fac_ilp = hwcal_factor_accum(ds, target_held_out, scale_x10000, HW_FAC_ILP()),
+        .fac_cache = hwcal_factor_accum(ds, target_held_out, scale_x10000, HW_FAC_CACHE_MISS()),
+        .fac_branch = hwcal_factor_accum(ds, target_held_out, scale_x10000, HW_FAC_BRANCH_MISPRED()),
+        .fac_spill = hwcal_factor_accum(ds, target_held_out, scale_x10000, HW_FAC_REG_SPILLS()),
+        .fac_port = hwcal_factor_accum(ds, target_held_out, scale_x10000, HW_FAC_PORT_CONTENTION()),
+    };
+}
+
+// ── end-to-end calibration pipeline (fit on calib, evaluate both subsets) ────
+
+fn hwcal_run_full(ds: HwCalibDataset) HwFullCalibrationReport {
+    let fit: HwScaleFit = hwcal_fit_scale(ds);
+    let scale: i64 = fit.median_cyc_per_ns_x10000;
+    let cal_sum: HwCalibSummary = hwcal_evaluate_subset(ds, 0, scale);
+    let ho_sum: HwCalibSummary = hwcal_evaluate_subset(ds, 1, scale);
+
+    // Cross-check held-out samples directly against freedom_microarch.zag's MaCalibration
+    let ma_cal: MaCalibration = ma_calib_new();
+    let i: i32 = 0;
+    while (i < ds.entries.len) {
+        let e: HwCalibEntry = ds.entries.data[i];
+        if (e.is_held_out == 1 && e.measured_ns > 0 && e.predicted_mcyc > 0 && scale > 0) {
+            let meas_mcyc: i64 = hwcal_ns_to_mcyc(e.measured_ns, scale);
+            ma_calib_add(&ma_cal, e.predicted_mcyc, meas_mcyc);
+        }
+        i = i + 1;
+    }
+    let ma_rep: MaCalibReport = ma_calib_report(ma_cal);
+    ma_calib_free(&ma_cal);
+
+    return HwFullCalibrationReport{
+        .fit = fit,
+        .calib_metrics = cal_sum,
+        .held_out_metrics = ho_sum,
+        .ma_calib_check = ma_rep,
+    };
+}
+
+// ── Wave 10 modeled speedup hypothesis registry (NEVER treated as measured!) ─
+
+fn hwcal_wave10_hypotheses() ArrayList[HwWave10Hypothesis] {
+    let list: ArrayList[HwWave10Hypothesis] = make[HwWave10Hypothesis](5);
+    push[HwWave10Hypothesis](&list, HwWave10Hypothesis{
+        .target_name = "x86-64-baseline-sse2",
+        .arch_id = ARCH_X86_GOLDEN_COVE(),
+        .predicted_speedup_x100 = 3157,
+        .epistemic_status = HW_STATUS_HYPOTHESIS(),
+        .measured_speedup_x100 = 0,
+    });
+    push[HwWave10Hypothesis](&list, HwWave10Hypothesis{
+        .target_name = "x86-64-avx2",
+        .arch_id = ARCH_X86_GOLDEN_COVE(),
+        .predicted_speedup_x100 = 3470,
+        .epistemic_status = HW_STATUS_HYPOTHESIS(),
+        .measured_speedup_x100 = 0,
+    });
+    push[HwWave10Hypothesis](&list, HwWave10Hypothesis{
+        .target_name = "x86-64-avx512",
+        .arch_id = ARCH_X86_ZEN5(),
+        .predicted_speedup_x100 = 4147,
+        .epistemic_status = HW_STATUS_HYPOTHESIS(),
+        .measured_speedup_x100 = 0,
+    });
+    push[HwWave10Hypothesis](&list, HwWave10Hypothesis{
+        .target_name = "arm64-apple-silicon",
+        .arch_id = ARCH_ARM64_NEOVERSE_V2(),
+        .predicted_speedup_x100 = 1413,
+        .epistemic_status = HW_STATUS_HYPOTHESIS(),
+        .measured_speedup_x100 = 0,
+    });
+    push[HwWave10Hypothesis](&list, HwWave10Hypothesis{
+        .target_name = "arm64-neoverse-v2",
+        .arch_id = ARCH_ARM64_NEOVERSE_V2(),
+        .predicted_speedup_x100 = 2337,
+        .epistemic_status = HW_STATUS_HYPOTHESIS(),
+        .measured_speedup_x100 = 0,
+    });
+    return list;
+}
+
+fn hwcal_wave10_hypotheses_free(list: *ArrayList[HwWave10Hypothesis]) void {
+    free[HwWave10Hypothesis](list);
+}
