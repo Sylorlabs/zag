@@ -201,7 +201,7 @@ run_signal_trap "large-alloc-guard-page-fault" "--sanitize=memory --dynamic --ne
 # 9. Exit-time memory leak trap
 run_trap "exit-memory-leak" "--sanitize=memory" \
   "zag sanitizer: live ordinary allocation at process exit [kind=memory-leak]" \
-  'extern fn _zag_malloc(n:i64)*u8; fn main() i32 { unsafe { let p:*u8=_zag_malloc(24); p.*=1; return 0; } }'
+  'extern fn _zag_malloc(n:i64)*u8; fn leak_raw(n:i64) i64 { unsafe { return (_zag_malloc(n) as i64)+0; } } fn main() i32 { unsafe { let p:*u8=leak_raw(24) as *u8; p.*=1; return 0; } }'
 
 # 10. Clean positive workloads under --sanitize=memory
 run_clean "clean-exact-boundary-small" "--sanitize=memory" 42 \

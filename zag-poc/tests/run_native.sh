@@ -605,5 +605,12 @@ else
     echo "  XX  experimental affine loop regression failed"; fail=$((fail+1))
 fi
 
+echo "── Freedom-Space & Wave 5–10 executable CI gate (run_freedom_ci_gate.sh) ──"
+if ZNC="$ZNC" ZAG_REQUIRE_FREEDOM_INTEGRATION=1 ZAG_REQUIRE_WAVE10=1 bash tests/run_freedom_ci_gate.sh; then
+    echo "  ok  Freedom-Space & Wave 5–10 executable CI gate"; pass=$((pass+1))
+else
+    echo "  XX  Freedom-Space & Wave 5–10 executable CI gate failed"; fail=$((fail+1))
+fi
+
 echo "════ native pass=$pass fail=$fail ════"
 [ "$fail" -eq 0 ]

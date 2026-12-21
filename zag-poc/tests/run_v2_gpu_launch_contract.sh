@@ -145,12 +145,12 @@ fn test_buffer_err(limits: GpuDeviceLimits, desc: GpuBufferDescriptor) !i32 {
     return 0;
 }
 
-fn test_arm_canary(out: *i32, count: i64, canary: i32) !i32 {
+fn test_arm_canary(out: @borrows *i32, count: i64, canary: i32) !i32 {
     try gpu_arm_guard_canary(out, count, canary);
     return 0;
 }
 
-fn test_finish_checked(out: *i32, count: i64, expected: i32, canary: i32, driver_rc: i32) !i32 {
+fn test_finish_checked(out: @borrows *i32, count: i64, expected: i32, canary: i32, driver_rc: i32) !i32 {
     let outcome: GpuFillOutcome = try gpu_finish_fill_checked(out, count, expected, canary, driver_rc);
     return outcome.driver_rc;
 }
@@ -205,34 +205,33 @@ fn main() i32 {
     if (err_range != err_over_x) { return 22; }
 
     // 6. Guard-canary verification and deterministic CPU fallback recovery
-    let raw: *u8 = _zag_malloc(64);
-    if (raw == null as *u8) { return 30; }
-    let out: *i32 = raw as *i32;
+    let out: *i32 = _zag_malloc(64) as *i32;
+    if (out == null as *i32) { return 30; }
     let canary: i32 = -13579;
 
     // 6a. DeviceVerified path (driver_rc == 0, all payload slots match, canary intact)
     out[0] = 42; out[1] = 42; out[2] = 42; out[3] = 42;
-    if ((test_arm_canary(out, 4, canary) catch -1) != 0) { _zag_free(raw); return 31; }
+    if ((test_arm_canary(out, 4, canary) catch -1) != 0) { _zag_free(out as *u8); return 31; }
     let o_ok: GpuFillOutcome = gpu_finish_fill(out, 4, 42, canary, 0);
-    if (o_ok.verdict != GpuDispatchVerdict.DeviceVerified || o_ok.verified_elements != 4) { _zag_free(raw); return 32; }
+    if (o_ok.verdict != GpuDispatchVerdict.DeviceVerified || o_ok.verified_elements != 4) { _zag_free(out as *u8); return 32; }
 
     // 6b. CpuFallbackRecovered on driver error (driver_rc != 0, canary intact)
     out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
     let o_drv: GpuFillOutcome = gpu_finish_fill(out, 4, -7, canary, -1);
-    if (o_drv.verdict != GpuDispatchVerdict.CpuFallbackRecovered || o_drv.verified_elements != 4) { _zag_free(raw); return 33; }
-    if (out[0] != -7 || out[1] != -7 || out[2] != -7 || out[3] != -7 || out[4] != canary) { _zag_free(raw); return 34; }
+    if (o_drv.verdict != GpuDispatchVerdict.CpuFallbackRecovered || o_drv.verified_elements != 4) { _zag_free(out as *u8); return 33; }
+    if (out[0] != -7 || out[1] != -7 || out[2] != -7 || out[3] != -7 || out[4] != canary) { _zag_free(out as *u8); return 34; }
 
     // 6c. CpuFallbackRecovered on corrupted payload word with intact canary
     out[2] = 999;
     let o_val: GpuFillOutcome = gpu_finish_fill(out, 4, -7, canary, 0);
-    if (o_val.verdict != GpuDispatchVerdict.CpuFallbackRecovered || out[2] != -7 || out[4] != canary) { _zag_free(raw); return 35; }
+    if (o_val.verdict != GpuDispatchVerdict.CpuFallbackRecovered || out[2] != -7 || out[4] != canary) { _zag_free(out as *u8); return 35; }
 
     // 6d. GuardCanaryCorrupted hard failure (never silently recovered by CPU fallback)
     out[4] = 0;
     let o_guard: GpuFillOutcome = gpu_finish_fill(out, 4, -7, canary, 0);
-    if (o_guard.verdict != GpuDispatchVerdict.GuardCanaryCorrupted) { _zag_free(raw); return 36; }
+    if (o_guard.verdict != GpuDispatchVerdict.GuardCanaryCorrupted) { _zag_free(out as *u8); return 36; }
     let err_guard: i32 = test_finish_checked(out, 4, -7, canary, 0) catch |e| e;
-    _zag_free(raw);
+    _zag_free(out as *u8);
     if (err_guard <= 0 || err_guard == err_align) { return 37; }
     _zag_println("PASS typed v2 GPU launch contract (CPU-side contract witness; no physical GPU claimed)");
     return 0;

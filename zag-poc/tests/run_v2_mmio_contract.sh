@@ -146,45 +146,29 @@ make_case bounds_reject
 cat <<'EOF' >"$tmp/bounds_reject/main.zag"
 @import("std/mmio.zag")
 
-fn expect_err_u16(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u16 = mmio_read16(r, off) catch |e| { return e; };
-    return 0;
-}
+fn _try_expect_err_u16(r: @borrows MmioRegion, off: i64) !i32 { let _v: u16 = try mmio_read16(r, off); return 0; }
+fn expect_err_u16(r: @borrows MmioRegion, off: i64) i32 { return _try_expect_err_u16(r, off) catch |e| e; }
 
-fn expect_err_u32(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u32 = mmio_read32(r, off) catch |e| { return e; };
-    return 0;
-}
+fn _try_expect_err_u32(r: @borrows MmioRegion, off: i64) !i32 { let _v: u32 = try mmio_read32(r, off); return 0; }
+fn expect_err_u32(r: @borrows MmioRegion, off: i64) i32 { return _try_expect_err_u32(r, off) catch |e| e; }
 
-fn expect_err_u64(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u64 = mmio_read64(r, off) catch |e| { return e; };
-    return 0;
-}
+fn _try_expect_err_u64(r: @borrows MmioRegion, off: i64) !i32 { let _v: u64 = try mmio_read64(r, off); return 0; }
+fn expect_err_u64(r: @borrows MmioRegion, off: i64) i32 { return _try_expect_err_u64(r, off) catch |e| e; }
 
-fn expect_err_w16(r: @borrows MmioRegion, off: i64) i32 {
-    mmio_write16(r, off, 1) catch |e| { return e; };
-    return 0;
-}
+fn _try_expect_err_w16(r: @borrows MmioRegion, off: i64) !i32 { try mmio_write16(r, off, 1); return 0; }
+fn expect_err_w16(r: @borrows MmioRegion, off: i64) i32 { return _try_expect_err_w16(r, off) catch |e| e; }
 
-fn expect_err_w32(r: @borrows MmioRegion, off: i64) i32 {
-    mmio_write32(r, off, 1) catch |e| { return e; };
-    return 0;
-}
+fn _try_expect_err_w32(r: @borrows MmioRegion, off: i64) !i32 { try mmio_write32(r, off, 1); return 0; }
+fn expect_err_w32(r: @borrows MmioRegion, off: i64) i32 { return _try_expect_err_w32(r, off) catch |e| e; }
 
-fn expect_err_w64(r: @borrows MmioRegion, off: i64) i32 {
-    mmio_write64(r, off, 1) catch |e| { return e; };
-    return 0;
-}
+fn _try_expect_err_w64(r: @borrows MmioRegion, off: i64) !i32 { try mmio_write64(r, off, 1); return 0; }
+fn expect_err_w64(r: @borrows MmioRegion, off: i64) i32 { return _try_expect_err_w64(r, off) catch |e| e; }
 
-fn expect_err_set32(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u32 = mmio_set_bits32(r, off, 1) catch |e| { return e; };
-    return 0;
-}
+fn _try_expect_err_set32(r: @borrows MmioRegion, off: i64) !i32 { let _v: u32 = try mmio_set_bits32(r, off, 1); return 0; }
+fn expect_err_set32(r: @borrows MmioRegion, off: i64) i32 { return _try_expect_err_set32(r, off) catch |e| e; }
 
-fn expect_err_clr32(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u32 = mmio_clear_bits32(r, off, 1) catch |e| { return e; };
-    return 0;
-}
+fn _try_expect_err_clr32(r: @borrows MmioRegion, off: i64) !i32 { let _v: u32 = try mmio_clear_bits32(r, off, 1); return 0; }
+fn expect_err_clr32(r: @borrows MmioRegion, off: i64) i32 { return _try_expect_err_clr32(r, off) catch |e| e; }
 
 fn work() !i32 {
     let word: u64 = 0;
@@ -226,45 +210,29 @@ cat <<'EOF' >"$tmp/align_reject/main.zag"
 
 struct TwoWords { a: u64, b: u64 }
 
-fn code_r16(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u16 = mmio_read16(r, off) catch |e| { return e; };
-    return 0;
-}
+fn _try_code_r16(r: @borrows MmioRegion, off: i64) !i32 { let _v: u16 = try mmio_read16(r, off); return 0; }
+fn code_r16(r: @borrows MmioRegion, off: i64) i32 { return _try_code_r16(r, off) catch |e| e; }
 
-fn code_w16(r: @borrows MmioRegion, off: i64) i32 {
-    mmio_write16(r, off, 7) catch |e| { return e; };
-    return 0;
-}
+fn _try_code_w16(r: @borrows MmioRegion, off: i64) !i32 { try mmio_write16(r, off, 7); return 0; }
+fn code_w16(r: @borrows MmioRegion, off: i64) i32 { return _try_code_w16(r, off) catch |e| e; }
 
-fn code_r32(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u32 = mmio_read32(r, off) catch |e| { return e; };
-    return 0;
-}
+fn _try_code_r32(r: @borrows MmioRegion, off: i64) !i32 { let _v: u32 = try mmio_read32(r, off); return 0; }
+fn code_r32(r: @borrows MmioRegion, off: i64) i32 { return _try_code_r32(r, off) catch |e| e; }
 
-fn code_w32(r: @borrows MmioRegion, off: i64) i32 {
-    mmio_write32(r, off, 7) catch |e| { return e; };
-    return 0;
-}
+fn _try_code_w32(r: @borrows MmioRegion, off: i64) !i32 { try mmio_write32(r, off, 7); return 0; }
+fn code_w32(r: @borrows MmioRegion, off: i64) i32 { return _try_code_w32(r, off) catch |e| e; }
 
-fn code_r64(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u64 = mmio_read64(r, off) catch |e| { return e; };
-    return 0;
-}
+fn _try_code_r64(r: @borrows MmioRegion, off: i64) !i32 { let _v: u64 = try mmio_read64(r, off); return 0; }
+fn code_r64(r: @borrows MmioRegion, off: i64) i32 { return _try_code_r64(r, off) catch |e| e; }
 
-fn code_w64(r: @borrows MmioRegion, off: i64) i32 {
-    mmio_write64(r, off, 7) catch |e| { return e; };
-    return 0;
-}
+fn _try_code_w64(r: @borrows MmioRegion, off: i64) !i32 { try mmio_write64(r, off, 7); return 0; }
+fn code_w64(r: @borrows MmioRegion, off: i64) i32 { return _try_code_w64(r, off) catch |e| e; }
 
-fn code_set32(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u32 = mmio_set_bits32(r, off, 1) catch |e| { return e; };
-    return 0;
-}
+fn _try_code_set32(r: @borrows MmioRegion, off: i64) !i32 { let _v: u32 = try mmio_set_bits32(r, off, 1); return 0; }
+fn code_set32(r: @borrows MmioRegion, off: i64) i32 { return _try_code_set32(r, off) catch |e| e; }
 
-fn code_clr32(r: @borrows MmioRegion, off: i64) i32 {
-    let _v: u32 = mmio_clear_bits32(r, off, 1) catch |e| { return e; };
-    return 0;
-}
+fn _try_code_clr32(r: @borrows MmioRegion, off: i64) !i32 { let _v: u32 = try mmio_clear_bits32(r, off, 1); return 0; }
+fn code_clr32(r: @borrows MmioRegion, off: i64) i32 { return _try_code_clr32(r, off) catch |e| e; }
 
 fn work() !i32 {
     let pair: TwoWords = TwoWords{ .a = 0, .b = 0 };

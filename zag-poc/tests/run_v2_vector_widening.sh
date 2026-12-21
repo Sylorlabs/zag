@@ -213,7 +213,7 @@ fn check_one(base: i32, n: i32) i32 {
     let v: i32 = vec_sub(p, n);
     let r: i32 = sub_with_call(p, n);
     if (v != r) { return 1; }
-    if (n > 0 && r == 0) { return 2; }
+    if (n > 0) { if (r == 0) { return 2; } }
     let int_max: i32 = 2147483647;
     let int_min: i32 = 0 - 2147483647 - 1;
     if (vec_sub_seeded(p, n, int_max) != ref_sub_seeded(p, n, int_max)) { return 3; }

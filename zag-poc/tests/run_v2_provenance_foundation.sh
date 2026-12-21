@@ -358,7 +358,9 @@ fn safe_early(cond:i32) *const i32 {
 fn main() i32 {
     let a:*const i32 = safe_both(1);
     let b:*const i32 = safe_early(0);
-    if (a != (null as *const i32) || b != (null as *const i32)) { return 1; }
+    unsafe {
+        if (a != (null as *const i32) || b != (null as *const i32)) { return 1; }
+    }
     return 0;
 }
 ZAG

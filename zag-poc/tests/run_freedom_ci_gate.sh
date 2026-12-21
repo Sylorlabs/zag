@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# tests/run_freedom_ci_gate.sh — Wave 9B Executable CI Gate for All Freedom-Space
-# & Wave 5–8 Components (plus Wave 9A live ordinary-compilation integration).
+# tests/run_freedom_ci_gate.sh — Executable CI Gate for All Freedom-Space
+# & Wave 5–10 Components (Waves 5A–5D, 6A–6B, 7A, 8B–8D, 9A + precise
+# `--freedom-report` telemetry, and upgraded Wave 10A-v2, 10B-v2, 10C-v2).
 #
-# Solves Founder Directive #3:
+# Solves Founder Directive #3 & Wave 10 Scientific Standards:
 #   "Add executable CI coverage for every new Freedom component. Existing CI
 #    does not explicitly exercise them."
 #
-# Pure Zag + bash (zero Python/C/JS/Rust/Zig dependencies, zero daemon, zero network).
+# Pure Zag + bash (zero Python/C/JS/Rust/Zig dependencies, zero daemon).
 # Fail-closed: prints a per-component ok / XX scorecard and exits non-zero if ANY
-# required component fails compilation, execution, output verification, static
-# provenance hygiene, or CLI fail-closed checks.
+# required component fails compilation, execution, output verification, telemetry
+# validation, provenance hygiene, or CLI fail-closed checks.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -35,6 +36,7 @@ fi
 export ZAG_NO_ZAGD=1
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/zag-freedom-ci-gate.XXXXXX")
+TMP_DIR="$WORK"
 trap 'rm -rf "$WORK"' EXIT
 
 PASS=0
@@ -96,6 +98,33 @@ assert_contains() {
         echo "FAIL [$label]: missing expected substring: $needle"
         return 1
     fi
+    return 0
+}
+
+extract_kv() {
+    local line=$1
+    local key=$2
+    local tok=""
+    for tok in $line; do
+        case "$tok" in
+            "${key}="*)
+                printf '%s\n' "${tok#*=}"
+                return 0
+                ;;
+        esac
+    done
+    printf '\n'
+}
+
+assert_nonneg_int() {
+    local val=$1
+    local label=$2
+    case "$val" in
+        ''|*[!0-9]*)
+            echo "FAIL [$label]: expected non-negative integer, got '$val'"
+            return 1
+            ;;
+    esac
     return 0
 }
 
@@ -404,31 +433,174 @@ check_wave9a_integration() {
     ZNC="$ZNC" bash tests/run_freedom_integration.sh
 }
 
+# ── Wave 9A+: Precise `znc --freedom-report` Telemetry Contract Gate ─────────
 
-# ── Wave 10A/10B/10C: Autonomous Discovery, Unified Synergy & Equiv Rattle ───
+check_wave9a_freedom_report_telemetry() {
+    local probe_src="$TMP_DIR/freedom_report_telemetry_probe.zag"
+    local bin_off="$TMP_DIR/freedom_report_probe_off"
+    local bin_on="$TMP_DIR/freedom_report_probe_on"
 
+    cat > "$probe_src" <<'EOF'
+fn telemetry_kernel(x: i64, acc: i64) i64 {
+    let a: i64 = (x + 0) * 1;
+    let b: i64 = (x ^ x) + (x & 0);
+    let m1: i64 = x * 3;
+    let m2: i64 = x * 15;
+    let m3: i64 = x * 31;
+    let m4: i64 = x * 45;
+    return (acc * 7) + a + b + m1 + m2 + m3 + m4;
+}
+
+fn main() i32 {
+    let s: i64 = 19;
+    let i: i64 = 0;
+    while (i < 1000) {
+        s = telemetry_kernel(i + 1, s);
+        i = i + 1;
+    }
+    _zag_println(_zag_i64_to_str(s));
+    return 0;
+}
+EOF
+
+    local rep_off rep_on line_off line_on
+    rep_off=$("$ZNC" "$probe_src" --no-freedom --freedom-report --no-zagd --no-analyze --no-foreground-cache -o "$bin_off" 2>&1) || {
+        echo "failed to compile probe with --no-freedom --freedom-report"
+        printf '%s\n' "$rep_off"
+        return 1
+    }
+    rep_on=$("$ZNC" "$probe_src" --freedom-report --no-zagd --no-analyze --no-foreground-cache -o "$bin_on" 2>&1) || {
+        echo "failed to compile probe with --freedom-report"
+        printf '%s\n' "$rep_on"
+        return 1
+    }
+
+    line_off=$(printf '%s\n' "$rep_off" | grep -F 'znc freedom:' | tail -n 1 || true)
+    line_on=$(printf '%s\n' "$rep_on" | grep -F 'znc freedom:' | tail -n 1 || true)
+
+    echo "  --no-freedom report : ${line_off:-<missing>}"
+    echo "  Freedom-ON report   : ${line_on:-<missing>}"
+
+    [ -n "$line_off" ] || { echo "missing 'znc freedom:' line under --no-freedom"; return 1; }
+    [ -n "$line_on" ]  || { echo "missing 'znc freedom:' line under Freedom-ON"; return 1; }
+
+    local off_inv off_zir_inv
+    off_inv=$(extract_kv "$line_off" "invoked")
+    off_zir_inv=$(extract_kv "$line_off" "zir_invoked")
+    if [ "$off_inv" != "0" ]; then
+        echo "FAIL [--no-freedom]: expected invoked=0, got '$off_inv'"
+        return 1
+    fi
+    if [ -n "$off_zir_inv" ] && [ "$off_zir_inv" != "0" ]; then
+        echo "FAIL [--no-freedom]: expected zir_invoked=0, got '$off_zir_inv'"
+        return 1
+    fi
+
+    # Verify compatible `invoked=1` AND `zir_invoked=1` AND `proof_ok=1` plus all
+    # new precise telemetry fields: zir_invoked=, zir_verified=, rewrites=,
+    # rejected=, native_invoked=, native_derived=, native_effect=.
+    local on_inv on_zir_inv on_zir_ver on_rewrites on_rejected on_nat_inv on_nat_der on_nat_eff on_proof_ok
+    on_inv=$(extract_kv "$line_on" "invoked")
+    on_zir_inv=$(extract_kv "$line_on" "zir_invoked")
+    on_zir_ver=$(extract_kv "$line_on" "zir_verified")
+    on_rewrites=$(extract_kv "$line_on" "rewrites")
+    on_rejected=$(extract_kv "$line_on" "rejected")
+    on_nat_inv=$(extract_kv "$line_on" "native_invoked")
+    on_nat_der=$(extract_kv "$line_on" "native_derived")
+    on_nat_eff=$(extract_kv "$line_on" "native_effect")
+    on_proof_ok=$(extract_kv "$line_on" "proof_ok")
+
+    if [ "$on_inv" != "1" ]; then
+        echo "FAIL [Freedom-ON]: expected invoked=1, got '$on_inv'"
+        return 1
+    fi
+    if [ "$on_zir_inv" != "1" ]; then
+        echo "FAIL [Freedom-ON]: expected zir_invoked=1, got '$on_zir_inv'"
+        return 1
+    fi
+    if [ "$on_proof_ok" != "1" ]; then
+        echo "FAIL [Freedom-ON]: expected proof_ok=1, got '$on_proof_ok'"
+        return 1
+    fi
+
+    assert_nonneg_int "$on_zir_ver"  "zir_verified="  || return 1
+    assert_nonneg_int "$on_rewrites" "rewrites="      || return 1
+    assert_nonneg_int "$on_rejected" "rejected="      || return 1
+    assert_nonneg_int "$on_nat_inv"  "native_invoked=" || return 1
+    assert_nonneg_int "$on_nat_der"  "native_derived=" || return 1
+    assert_nonneg_int "$on_nat_eff"  "native_effect="  || return 1
+
+    # Verify compiled binaries produce identical checksum output
+    local out_off out_on
+    out_off=$("$bin_off") || return 1
+    out_on=$("$bin_on")   || return 1
+    if [ -z "$out_off" ] || [ "$out_off" != "$out_on" ]; then
+        echo "FAIL [Freedom-ON]: runtime output mismatch (--no-freedom='$out_off' vs Freedom-ON='$out_on')"
+        return 1
+    fi
+    echo "  verified telemetry: invoked=$on_inv zir_invoked=$on_zir_inv zir_verified=$on_zir_ver rewrites=$on_rewrites rejected=$on_rejected native_invoked=$on_nat_inv native_derived=$on_nat_der native_effect=$on_nat_eff proof_ok=$on_proof_ok output=$out_on"
+}
+
+# ── Wave 10A-v2 / 10B-v2 / 10C-v2: Upgraded Scientific Verification Gates ────
+
+# wave10a_ablation: runs bash tests/run_wave10_ablation.sh (verifying 20 problems,
+# Barrett signed max 8587968514, unsound-sampling rejection, and real hardware timing).
 check_wave10a_ablation() {
     [ -f docs/WAVE10_KNOWLEDGE_AUDIT.md ] || { echo "missing docs/WAVE10_KNOWLEDGE_AUDIT.md"; return 1; }
     [ -f selfhost/freedom_ablation_discover.zag ] || { echo "missing selfhost/freedom_ablation_discover.zag"; return 1; }
+    [ -f tests/run_wave10_ablation.sh ] || { echo "missing tests/run_wave10_ablation.sh"; return 1; }
     ZNC="$ZNC" bash tests/run_wave10_ablation.sh
 }
 
+# wave10b_synergy: runs bash tests/run_wave10_synergy.sh (verifying all 32 pillar
+# combinations + real hardware timing).
 check_wave10b_synergy() {
     [ -f docs/WAVE10_UNIFIED_SYNERGY.md ] || { echo "missing docs/WAVE10_UNIFIED_SYNERGY.md"; return 1; }
     [ -f selfhost/freedom_unified_synergy.zag ] || { echo "missing selfhost/freedom_unified_synergy.zag"; return 1; }
+    [ -f tests/run_wave10_synergy.sh ] || { echo "missing tests/run_wave10_synergy.sh"; return 1; }
     ZNC="$ZNC" bash tests/run_wave10_synergy.sh
 }
 
-check_wave10c_equiv_rattle() {
+# wave10c_rattle_equiv: enables ZAG_AUTO_BUILD_RATTLE=1 by default so online
+# Linux x86-64 CI runners build & run Rattle head-to-head while offline sandboxes
+# gracefully fail closed to UNMEASURED + COMPETITIVE_VERDICT=INCOMPLETE without hanging.
+check_wave10c_rattle_equiv() {
     [ -f docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md ] || { echo "missing docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md"; return 1; }
-    bash benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh         --znc "$ZNC" --runs 3 --out "$WORK/wave10c_equiv_report.md"
+    [ -f benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh ] || { echo "missing benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh"; return 1; }
+
+    mkdir -p "$TMP_DIR/wave10c"
+    local h2h_out=""
+    h2h_out=$(ZAG_AUTO_BUILD_RATTLE=${ZAG_AUTO_BUILD_RATTLE:-1} \
+        bash benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh \
+        --znc "$ZNC" \
+        --runs "${WAVE10C_RUNS:-3}" \
+        --out-dir "$TMP_DIR/wave10c") || return 1
+    printf '%s\n' "$h2h_out"
+
+    [ -s "$TMP_DIR/wave10c/zag_equiv_h2h_report.md" ] || { echo "missing wave10c Markdown report"; return 1; }
+    [ -s "$TMP_DIR/wave10c/zag_equiv_h2h_report.tsv" ] || { echo "missing wave10c TSV report"; return 1; }
+
+    # Enforce Brutal Honesty Rule: never allow a head-to-head victory verdict if
+    # any Rattle workload reported rattle_status=UNMEASURED.
+    if printf '%s\n' "$h2h_out" | grep -Fq 'rattle_status=UNMEASURED'; then
+        assert_contains "$h2h_out" \
+            "COMPETITIVE_VERDICT=INCOMPLETE (actual equivalent Rattle execution required before declaring victory)" \
+            "wave10c fail-closed INCOMPLETE verdict" || return 1
+        if printf '%s\n' "$h2h_out" | grep -Fq 'COMPETITIVE_VERDICT=MEASURED_HEAD_TO_HEAD'; then
+            echo "FAIL [wave10c]: emitted MEASURED_HEAD_TO_HEAD while rattle_status=UNMEASURED was present"
+            return 1
+        fi
+    else
+        assert_contains "$h2h_out" "COMPETITIVE_VERDICT=MEASURED_HEAD_TO_HEAD" \
+            "wave10c measured head-to-head verdict" || return 1
+    fi
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
-# Execute Full Freedom-Space & Wave 5–8 CI Scorecard
+# Execute Full Freedom-Space & Wave 5–10 CI Scorecard
 # ═════════════════════════════════════════════════════════════════════════════
 
-echo "── Freedom-Space & Wave 5–8 executable CI gate ($ZNC) ──"
+echo "── Freedom-Space & Wave 5–10 executable CI gate ($ZNC) ──"
 
 run_component "Wave 5A: Freedom-Space E-Graph Core & Proof Verifier" check_wave5a_egraph
 run_component "Wave 5B: Algorithm & Representation Discovery Engine" check_wave5b_algo_synth
@@ -472,15 +644,36 @@ else
     SKIP=$((SKIP + 1))
 fi
 
+run_component "Wave 9A+: znc --freedom-report Precise Telemetry Contract" check_wave9a_freedom_report_telemetry
 
 if [ -f tests/run_wave10_ablation.sh ]; then
-    run_component "Wave 10A: Knowledge Audit, Progressive Ablation & Novel Discovery" check_wave10a_ablation
+    run_component "Wave 10A-v2 (wave10a_ablation): 20-Problem Ablation, Barrett Max 8587968514 & Hardware Timing" check_wave10a_ablation
+elif [ "${ZAG_REQUIRE_WAVE10:-0}" = "1" ]; then
+    echo "  XX  Wave 10A-v2: tests/run_wave10_ablation.sh missing (required)" >&2
+    FAIL=$((FAIL + 1))
+else
+    echo "  --  Wave 10A-v2: tests/run_wave10_ablation.sh not present"
+    SKIP=$((SKIP + 1))
 fi
+
 if [ -f tests/run_wave10_synergy.sh ]; then
-    run_component "Wave 10B: Unified 5-Pillar Synergy & 3 Integrated Programs" check_wave10b_synergy
+    run_component "Wave 10B-v2 (wave10b_synergy): 32-Combination 5-Pillar Synergy & Hardware Timing" check_wave10b_synergy
+elif [ "${ZAG_REQUIRE_WAVE10:-0}" = "1" ]; then
+    echo "  XX  Wave 10B-v2: tests/run_wave10_synergy.sh missing (required)" >&2
+    FAIL=$((FAIL + 1))
+else
+    echo "  --  Wave 10B-v2: tests/run_wave10_synergy.sh not present"
+    SKIP=$((SKIP + 1))
 fi
+
 if [ -f benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh ]; then
-    run_component "Wave 10C: Equivalent-Workload Rattle vs. Zag Competition" check_wave10c_equiv_rattle
+    run_component "Wave 10C-v2 (wave10c_rattle_equiv): Live Rattle Auto-Build, Equivalent Execution & Fail-Closed Verdict" check_wave10c_rattle_equiv
+elif [ "${ZAG_REQUIRE_WAVE10:-0}" = "1" ]; then
+    echo "  XX  Wave 10C-v2: benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh missing (required)" >&2
+    FAIL=$((FAIL + 1))
+else
+    echo "  --  Wave 10C-v2: benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh not present"
+    SKIP=$((SKIP + 1))
 fi
 
 echo "════ freedom-ci-gate pass=$PASS fail=$FAIL skip=$SKIP ════"

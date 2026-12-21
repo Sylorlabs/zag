@@ -75,7 +75,9 @@ compile_arm64() {
 binary_has_arm64_word() {
   local bin=$1
   local word_hex=$2
-  od -An -tx4 -v "$bin" | tr -s ' \n' '\n' | grep -iq "^${word_hex}$"
+  local words
+  words=$(od -An -tx4 -v "$bin" | tr -s ' \n' '\n')
+  printf '%s\n' "$words" | grep -iq "^${word_hex}$"
 }
 
 expect_exit() {
@@ -262,7 +264,7 @@ expect_trap sanitize_double_free \
   --sanitize=memory
 
 make_case sanitize_invalid_free \
-  'extern fn _zag_free(p:*u8)void; fn main() i32 { unsafe { let x:i64=7; _zag_free((&x) as *u8); return 0; } }'
+  'extern fn _zag_free(p:*u8)void; fn main() i32 { unsafe { let x:i64=7; let bad:*u8=(&x) as *u8; _zag_free(bad); return 0; } }'
 expect_trap sanitize_invalid_free \
   'zag sanitizer: invalid free of non-allocator pointer [kind=invalid-free, align=0, width=0]' \
   --sanitize=memory
