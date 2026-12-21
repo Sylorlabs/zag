@@ -133,8 +133,13 @@ if [[ "$BENCH_CPP_ONLY" -eq 0 ]]; then
     exit 1
   fi
 
-  OUT="$("$BIN")"
+  BIN_RC=0
+  OUT="$("$BIN" 2>&1)" || BIN_RC=$?
   printf '%s\n' "$OUT"
+  if [[ "$BIN_RC" -ne 0 ]]; then
+    fail "freedom_ablation_test exited with rc=${BIN_RC}"
+    exit 1
+  fi
 
   assert_contains "$OUT" "BARRETT_SIGNED64_BOUND safe_max=8587968514 exact_at_max=1 rejected_at_8587968515=1 overflow_proven=1" \
     "Req 1: Exact Barrett signed-64 safe bound 8587968514 & overflow proof at 8587968515"

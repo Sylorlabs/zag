@@ -809,6 +809,7 @@ for wl in "${WORKLOADS[@]}"; do
         measure_cmd "$c_out" "$c_err" "$ZNC_BIN" "$zag_src" -o "$bin_nofree" --no-freedom --no-zagd --no-analyze --no-foreground-cache
         if [ "$LAST_RC" -ne 0 ] || [ ! -x "$bin_nofree" ]; then
             echo "WARN: znc --no-freedom failed for $wl (rc=$LAST_RC); recording FAILED_COMPILE" >&2
+            cat "$c_err" >&2 || true
             record_row "$wl" "zag_no_freedom" "FAILED_COMPILE" "$LAST_MS" "N/A" "$LAST_RSS_KB" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "compile_rc=$LAST_RC"
         else
             nf_cold_ms="$LAST_MS"
@@ -830,6 +831,7 @@ for wl in "${WORKLOADS[@]}"; do
         measure_cmd "$c_out" "$c_err" "$ZNC_BIN" "$zag_src" -o "$bin_free" --no-zagd --no-analyze --no-foreground-cache
         if [ "$LAST_RC" -ne 0 ] || [ ! -x "$bin_free" ]; then
             echo "WARN: znc Freedom-ON failed for $wl (rc=$LAST_RC); recording FAILED_COMPILE" >&2
+            cat "$c_err" >&2 || true
             record_row "$wl" "zag_freedom_on" "FAILED_COMPILE" "$LAST_MS" "N/A" "$LAST_RSS_KB" "N/A" "N/A" "N/A" "N/A" "N/A" "N/A" "compile_rc=$LAST_RC"
         else
             fr_cold_ms="$LAST_MS"

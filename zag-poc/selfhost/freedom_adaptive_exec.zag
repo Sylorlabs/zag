@@ -1,0 +1,1532 @@
+// selfhost/freedom_adaptive_exec.zag — Wave 12 Section 5:
+// Portable Adaptive Executable Format (`ZAE1`), Thin Platform Launcher Shim,
+// Bounded LRU Specialization Cache, Hysteresis/Cooldown Adaptation Controller,
+// and Immediate Verification-Failure Rollback to Portable Baseline.
+//
+// Architecture:
+//   - Replaces permanently frozen platform binaries with a single compact,
+//     daemon-free `ZAE1` portable semantic application package:
+//       1. 48-byte fixed header ("ZAE1" magic, version, app_id, flags, counts,
+//          semantic 128-bit digest, baseline 64-bit digest)
+//       2. Serialized execution requirements (`ZaeExecRequirements`, 40 bytes)
+//       3. Application semantic IR kernel specifications (`ZaeKernelSpec`,
+//          64 bytes per kernel)
+//       4. Guaranteed reliable portable baseline bytecode (`baseline_ir`,
+//          variable compact byte stream)
+//       5. 16-byte trailing whole-package integrity digest (fail-closed)
+//   - Clearly separates the Portable Application Package (`ZAE1` byte payload)
+//     from the Thin Platform Launcher Shim (`ZaeLauncherShim`).
+//   - ZERO mandatory persistent daemon: specialization, verification, caching,
+//     hysteresis/cooldown gating, and rollback execute purely in-process.
+//   - Bounded specialization cache (`ZAE1_MAX_CACHE_ENTRIES = 8`, bounded byte
+//     cap `ZAE1_MAX_CACHE_BYTES = 8192`) with strict LRU eviction and optional
+//     bounded serialization/deserialization for on-disk persistence without
+//     storing every possible hardware variant.
+//   - Real execution of all kernels on real `ArrayList[i64]` data buffers across
+//     multiple runtime resource configurations using the EXACT SAME serialized
+//     `ZAE1` byte package, with bit-exact output parity checking and immediate
+//     rollback to portable baseline whenever verification or parity fails.
+
+@import("../std/list.zag")
+
+// ── Format & Cache Constants ─────────────────────────────────────────────────
+
+fn ZAE1_VERSION() i32 { return 1; }
+fn ZAE1_HEADER_BYTES() i32 { return 48; }
+fn ZAE1_REQ_BYTES() i32 { return 40; }
+fn ZAE1_KERNEL_SPEC_BYTES() i32 { return 64; }
+fn ZAE1_TRAILER_BYTES() i32 { return 16; }
+fn ZAE1_MAX_KERNELS() i32 { return 16; }
+fn ZAE1_MAX_BASELINE_BYTES() i32 { return 4096; }
+fn ZAE1_MAX_PKG_BYTES() i32 { return 16384; }
+
+// Strict bounded cache limits (zero unbounded hardware-variant explosion)
+fn ZAE1_MAX_CACHE_ENTRIES() i32 { return 8; }
+fn ZAE1_MAX_CACHE_BYTES() i64 { return 8192; }
+
+// Semantic IR kernel operation kinds
+fn ZAE_OP_AFFINE_FILTER_REDUCE() i32 { return 1; }
+fn ZAE_OP_STENCIL_1D_ENERGY() i32 { return 2; }
+fn ZAE_OP_POLY_DOT_HASH() i32 { return 3; }
+
+// Portable baseline bytecode opcodes (guaranteed runnable everywhere)
+fn ZAE_BC_AFFINE_FILTER() u8 { return 16 as u8; }
+fn ZAE_BC_STENCIL_1D() u8 { return 17 as u8; }
+fn ZAE_BC_POLY_DOT() u8 { return 18 as u8; }
+fn ZAE_BC_HALT() u8 { return 255 as u8; }
+
+// Adaptive execution strategies
+fn ZAE_STRAT_PORTABLE_BASELINE() i32 { return 0; }
+fn ZAE_STRAT_SCALAR_UNROLL4() i32 { return 1; }
+fn ZAE_STRAT_WIDE_VEC_TILED() i32 { return 2; }
+fn ZAE_STRAT_POWER_COMPACT() i32 { return 3; }
+fn ZAE_STRAT_FAULTY_CORRUPT() i32 { return 4; }
+
+// Power modes
+fn ZAE_POWER_BALANCED() i32 { return 0; }
+fn ZAE_POWER_SAVER() i32 { return 1; }
+fn ZAE_POWER_PERF() i32 { return 2; }
+
+// Package flags
+fn ZAE_FLAG_DETERMINISTIC() i32 { return 1; }
+fn ZAE_FLAG_ALLOW_VECTOR() i32 { return 2; }
+fn ZAE_FLAG_ALLOW_UNROLL() i32 { return 4; }
+fn ZAE_FLAG_ALLOW_TILING() i32 { return 8; }
+fn ZAE_FLAG_ALL_MASK() i32 { return 15; }
+
+// Rollback reason codes
+fn ZAE_ROLLBACK_NONE() i32 { return 0; }
+fn ZAE_ROLLBACK_DIGEST_MISMATCH() i32 { return 1; }
+fn ZAE_ROLLBACK_PARITY_MISMATCH() i32 { return 2; }
+fn ZAE_ROLLBACK_RESOURCE_LIMIT() i32 { return 3; }
+fn ZAE_ROLLBACK_BUDGET_EXCEEDED() i32 { return 4; }
+
+// ── Core Flat Value Structs ──────────────────────────────────────────────────
+
+struct ZaeExecRequirements {
+    min_ram_bytes: i64,
+    max_latency_us: i64,
+    max_pkg_bytes: i64,
+    constraint_flags: i32,
+    min_vec_lanes_for_tile: i32,
+    reserved: i64
+}
+
+struct ZaeKernelSpec {
+    kernel_id: i32,
+    op_kind: i32,
+    param_a: i64,
+    param_b: i64,
+    param_c: i64,
+    elem_count: i32,
+    preferred_lanes: i32,
+    working_set_bytes: i64,
+    spec_digest_lo: i64,
+    spec_digest_hi: i64
+}
+
+struct ZaePackage {
+    valid: i32,
+    version: i32,
+    app_id: i32,
+    pkg_flags: i32,
+    semantic_digest_lo: i64,
+    semantic_digest_hi: i64,
+    baseline_digest_lo: i64,
+    reqs: ZaeExecRequirements,
+    kernels: ArrayList[ZaeKernelSpec],
+    baseline_bc: ArrayList[u8]
+}
+
+// Runtime environment observed by the thin platform launcher shim
+struct ZaeRuntimeEnv {
+    env_id: i32,
+    avail_ram_bytes: i64,
+    vector_lanes: i32,
+    l1_cache_bytes: i64,
+    latency_budget_us: i64,
+    power_mode: i32,
+    thermal_headroom_bps: i32,
+    inject_spec_fault: i32
+}
+
+// Developer / end-user overrides applied without rebuilding the ZAE1 package
+struct ZaeUserOverrides {
+    max_ram_bytes: i64,
+    max_latency_us: i64,
+    power_mode_override: i32,     // -1 = inherit env, else ZAE_POWER_*
+    force_baseline: i32,
+    disable_cache: i32,
+    max_adapt_budget_us: i64,
+    cooldown_invocations: i32,
+    hysteresis_gain_bps: i32
+}
+
+// Bounded specialization cache entry (flat value struct for ArrayList)
+struct ZaeCacheEntry {
+    valid: i32,
+    pkg_digest_lo: i64,
+    env_fingerprint: i64,
+    kernel_id: i32,
+    strategy_id: i32,
+    code_bytes: i64,
+    verified_digest_lo: i64,
+    last_used_tick: i64,
+    hit_count: i64,
+    quarantined: i32
+}
+
+// Per-kernel hysteresis & cooldown state (flat value struct)
+struct ZaeAdaptTrack {
+    kernel_id: i32,
+    env_fingerprint: i64,
+    active_strategy: i32,
+    active_score_us: i64,
+    last_adapt_invoc: i64,
+    total_invocations: i64
+}
+
+// Thin Platform Launcher Shim (daemon-free, in-process, strictly bounded)
+struct ZaeLauncherShim {
+    shim_version: i32,
+    shim_footprint_bytes: i64,
+    max_cache_entries: i32,
+    max_cache_bytes: i64,
+    used_cache_bytes: i64,
+    tick_counter: i64,
+    cache_hits: i64,
+    cache_misses: i64,
+    cache_evictions: i64,
+    spec_compilations: i64,
+    rollback_count: i64,
+    cooldown_skips: i64,
+    hysteresis_skips: i64,
+    cache: ArrayList[ZaeCacheEntry],
+    tracks: ArrayList[ZaeAdaptTrack]
+}
+
+struct ZaeLaunchMetrics {
+    ok: i32,
+    env_id: i32,
+    pkg_bytes: i64,
+    shim_bytes: i64,
+    baseline_bc_bytes: i64,
+    selected_strategy: i32,
+    executed_strategy: i32,
+    cache_hit: i32,
+    cache_entries_used: i32,
+    cache_bytes_used: i64,
+    cache_evictions_total: i64,
+    rollback_triggered: i32,
+    rollback_reason: i32,
+    parity_verified: i32,
+    output_checksum: i64,
+    baseline_checksum: i64,
+    adapt_overhead_us: i64,
+    launch_time_us: i64,
+    exec_time_us: i64,
+    host_wall_ms: i64,
+    throughput_kops_s: i64
+}
+
+// ── Deterministic 128-bit Verification Digest (Pure Zag, Zero External Deps) ─
+// SplitMix64-inspired dual-lane sponge producing two independent non-negative
+// 63-bit digest words (`lo`, `hi`) with strong bit avalanche.
+
+fn zae_mix64(x0: i64) i64 {
+    let mask63: i64 = 9223372036854775807;
+    let mask31: i64 = 2147483647;
+    let x: i64 = x0 & mask63;
+    let lo: i64 = x & mask31;
+    let hi: i64 = (x >> 31) & mask31;
+    // Products strictly < 2^31 * 1.1e9 < 2.4e18 < INT64_MAX (zero signed overflow)
+    let m1: i64 = ((lo * 1103515245) + 12345 + hi) & mask63;
+    let m2: i64 = ((hi * 1664525) + 1013904223 + (m1 >> 17)) & mask63;
+    let m2_lo: i64 = m2 & 140737488355327;
+    let r: i64 = ((m1 ^ (m2_lo << 15)) ^ (m1 >> 23)) & mask63;
+    return r;
+}
+
+fn zae_hash_bytes_lane(data: ArrayList[u8], start: i32, end_idx: i32, seed: i64) i64 {
+    let mask63: i64 = 9223372036854775807;
+    let h: i64 = zae_mix64(seed ^ ((end_idx - start) as i64));
+    let i: i32 = start;
+    while (i < end_idx) {
+        let b: i64 = data.data[i] as i64;
+        h = zae_mix64((h ^ (b + ((i as i64) * 131))) & mask63);
+        i = i + 1;
+    }
+    if (h == 0) { h = 1; }
+    return h;
+}
+
+fn zae_hash_i64_pair(a: i64, b: i64, c: i64, d: i64, seed: i64) i64 {
+    let mask63: i64 = 9223372036854775807;
+    let h: i64 = zae_mix64(seed ^ (a & mask63));
+    h = zae_mix64(h ^ (b & mask63));
+    h = zae_mix64(h ^ (c & mask63));
+    h = zae_mix64(h ^ (d & mask63));
+    if (h == 0) { h = 1; }
+    return h;
+}
+
+// ── Binary Codec Helpers (Little-Endian, Non-Negative 63-bit Safe) ───────────
+
+fn zae_put_u32(out: *ArrayList[u8], v0: i64) void {
+    let v: i64 = v0;
+    if (v < 0) { v = 0; }
+    let i: i32 = 0;
+    while (i < 4) {
+        push[u8](out, (v & 255) as u8);
+        v = v / 256;
+        i = i + 1;
+    }
+}
+
+fn zae_put_i64(out: *ArrayList[u8], v0: i64) void {
+    let v: i64 = v0;
+    if (v < 0) { v = 0; }
+    let i: i32 = 0;
+    while (i < 8) {
+        push[u8](out, (v & 255) as u8);
+        v = v / 256;
+        i = i + 1;
+    }
+}
+
+fn zae_get_u32(buf: ArrayList[u8], p: i32) i64 {
+    if (p < 0 || p > buf.len - 4) { return 0 - 1; }
+    return (buf.data[p] as i64)
+        + (buf.data[p + 1] as i64) * 256
+        + (buf.data[p + 2] as i64) * 65536
+        + (buf.data[p + 3] as i64) * 16777216;
+}
+
+fn zae_get_i64(buf: ArrayList[u8], p: i32) i64 {
+    if (p < 0 || p > buf.len - 8) { return 0 - 1; }
+    if ((buf.data[p + 7] as i64) >= 128) { return 0 - 1; }
+    let acc: i64 = 0;
+    let i: i32 = 7;
+    while (i >= 0) {
+        acc = acc * 256 + (buf.data[p + i] as i64);
+        i = i - 1;
+    }
+    return acc;
+}
+
+// ── Package Construction, Lifecycle & Self-Verifying `ZAE1` Codec ────────────
+
+fn zae_compute_kernel_digest_lo(k: ZaeKernelSpec) i64 {
+    return zae_hash_i64_pair(
+        ((k.kernel_id as i64) * 65537) + (k.op_kind as i64),
+        k.param_a,
+        k.param_b,
+        k.param_c ^ (k.elem_count as i64),
+        1099511628211
+    );
+}
+
+fn zae_compute_kernel_digest_hi(k: ZaeKernelSpec) i64 {
+    return zae_hash_i64_pair(
+        k.working_set_bytes,
+        (k.preferred_lanes as i64) * 997 + (k.kernel_id as i64),
+        k.param_a ^ k.param_b,
+        k.param_c + (k.elem_count as i64) * 31,
+        2862933555777941757
+    );
+}
+
+fn zae_make_kernel_spec(
+    kernel_id: i32,
+    op_kind: i32,
+    param_a: i64,
+    param_b: i64,
+    param_c: i64,
+    elem_count: i32,
+    preferred_lanes: i32,
+    working_set_bytes: i64
+) ZaeKernelSpec {
+    let k: ZaeKernelSpec = ZaeKernelSpec{
+        .kernel_id = kernel_id,
+        .op_kind = op_kind,
+        .param_a = param_a,
+        .param_b = param_b,
+        .param_c = param_c,
+        .elem_count = elem_count,
+        .preferred_lanes = preferred_lanes,
+        .working_set_bytes = working_set_bytes,
+        .spec_digest_lo = 0,
+        .spec_digest_hi = 0
+    };
+    k.spec_digest_lo = zae_compute_kernel_digest_lo(k);
+    k.spec_digest_hi = zae_compute_kernel_digest_hi(k);
+    return k;
+}
+
+fn zae_pkg_free(pkg: *ZaePackage) void {
+    free[ZaeKernelSpec](&pkg.*.kernels);
+    free[u8](&pkg.*.baseline_bc);
+}
+
+fn zae_build_demo_package(elem_count: i32) ZaePackage {
+    let kernels: ArrayList[ZaeKernelSpec] = make[ZaeKernelSpec](4);
+    let ws: i64 = (elem_count as i64) * 16;
+
+    // Kernel 0: Affine filter + bit-mix reduction
+    push[ZaeKernelSpec](&kernels, zae_make_kernel_spec(
+        0, ZAE_OP_AFFINE_FILTER_REDUCE(), 7, 13, 3, elem_count, 8, ws
+    ));
+    // Kernel 1: 1D 3-point stencil + weighted energy checksum
+    push[ZaeKernelSpec](&kernels, zae_make_kernel_spec(
+        1, ZAE_OP_STENCIL_1D_ENERGY(), 2, 1, 4, elem_count, 8, ws
+    ));
+    // Kernel 2: Polynomial dot product + rolling hash
+    push[ZaeKernelSpec](&kernels, zae_make_kernel_spec(
+        2, ZAE_OP_POLY_DOT_HASH(), 5, 11, 19, elem_count, 8, ws
+    ));
+
+    // Compact portable baseline bytecode (3 instructions + HALT = 16 bytes)
+    let bc: ArrayList[u8] = make[u8](16);
+    push[u8](&bc, ZAE_BC_AFFINE_FILTER());
+    push[u8](&bc, 0 as u8);
+    push[u8](&bc, 7 as u8);
+    push[u8](&bc, 13 as u8);
+    push[u8](&bc, ZAE_BC_STENCIL_1D());
+    push[u8](&bc, 1 as u8);
+    push[u8](&bc, 2 as u8);
+    push[u8](&bc, 4 as u8);
+    push[u8](&bc, ZAE_BC_POLY_DOT());
+    push[u8](&bc, 2 as u8);
+    push[u8](&bc, 5 as u8);
+    push[u8](&bc, 11 as u8);
+    push[u8](&bc, ZAE_BC_HALT());
+    push[u8](&bc, 0 as u8);
+    push[u8](&bc, 0 as u8);
+    push[u8](&bc, 0 as u8);
+
+    let base_dig: i64 = zae_hash_bytes_lane(bc, 0, bc.len, 2177342782468422677);
+
+    let sem_lo: i64 = 1;
+    let sem_hi: i64 = 1;
+    let i: i32 = 0;
+    while (i < kernels.len) {
+        let k: ZaeKernelSpec = kernels.data[i];
+        sem_lo = zae_hash_i64_pair(sem_lo, k.spec_digest_lo, k.op_kind as i64, k.elem_count as i64, 42424242);
+        sem_hi = zae_hash_i64_pair(sem_hi, k.spec_digest_hi, k.working_set_bytes, base_dig, 987654321);
+        i = i + 1;
+    }
+
+    let reqs: ZaeExecRequirements = ZaeExecRequirements{
+        .min_ram_bytes = 32768,
+        .max_latency_us = 10000,
+        .max_pkg_bytes = ZAE1_MAX_PKG_BYTES() as i64,
+        .constraint_flags = ZAE_FLAG_ALL_MASK(),
+        .min_vec_lanes_for_tile = 4,
+        .reserved = 0
+    };
+
+    return ZaePackage{
+        .valid = 1,
+        .version = ZAE1_VERSION(),
+        .app_id = 1205,
+        .pkg_flags = ZAE_FLAG_ALL_MASK(),
+        .semantic_digest_lo = sem_lo,
+        .semantic_digest_hi = sem_hi,
+        .baseline_digest_lo = base_dig,
+        .reqs = reqs,
+        .kernels = kernels,
+        .baseline_bc = bc
+    };
+}
+
+// Serialize a `ZaePackage` into the canonical portable `ZAE1` byte array
+fn zae_encode(pkg: ZaePackage) ArrayList[u8] {
+    if (pkg.valid != 1 || pkg.kernels.len < 1 || pkg.kernels.len > ZAE1_MAX_KERNELS()
+        || pkg.baseline_bc.len < 4 || pkg.baseline_bc.len > ZAE1_MAX_BASELINE_BYTES()) {
+        return make[u8](1);
+    }
+    let total: i32 = ZAE1_HEADER_BYTES()
+        + ZAE1_REQ_BYTES()
+        + pkg.kernels.len * ZAE1_KERNEL_SPEC_BYTES()
+        + pkg.baseline_bc.len
+        + ZAE1_TRAILER_BYTES();
+    let out: ArrayList[u8] = make[u8](total);
+
+    // 48-byte Header:
+    //   0..4  : "ZAE1" (90, 65, 69, 49)
+    //   4..8  : version
+    //   8..12 : app_id
+    //  12..16 : pkg_flags
+    //  16..20 : kernel_count
+    //  20..24 : baseline_bc_len
+    //  24..32 : semantic_digest_lo
+    //  32..40 : semantic_digest_hi
+    //  40..48 : baseline_digest_lo
+    push[u8](&out, 90 as u8);
+    push[u8](&out, 65 as u8);
+    push[u8](&out, 69 as u8);
+    push[u8](&out, 49 as u8);
+    zae_put_u32(&out, pkg.version as i64);
+    zae_put_u32(&out, pkg.app_id as i64);
+    zae_put_u32(&out, pkg.pkg_flags as i64);
+    zae_put_u32(&out, pkg.kernels.len as i64);
+    zae_put_u32(&out, pkg.baseline_bc.len as i64);
+    zae_put_i64(&out, pkg.semantic_digest_lo);
+    zae_put_i64(&out, pkg.semantic_digest_hi);
+    zae_put_i64(&out, pkg.baseline_digest_lo);
+
+    // 40-byte Execution Requirements:
+    zae_put_i64(&out, pkg.reqs.min_ram_bytes);
+    zae_put_i64(&out, pkg.reqs.max_latency_us);
+    zae_put_i64(&out, pkg.reqs.max_pkg_bytes);
+    zae_put_u32(&out, pkg.reqs.constraint_flags as i64);
+    zae_put_u32(&out, pkg.reqs.min_vec_lanes_for_tile as i64);
+    zae_put_i64(&out, pkg.reqs.reserved);
+
+    // 64 bytes per ZaeKernelSpec:
+    let i: i32 = 0;
+    while (i < pkg.kernels.len) {
+        let k: ZaeKernelSpec = pkg.kernels.data[i];
+        zae_put_u32(&out, k.kernel_id as i64);
+        zae_put_u32(&out, k.op_kind as i64);
+        zae_put_i64(&out, k.param_a);
+        zae_put_i64(&out, k.param_b);
+        zae_put_i64(&out, k.param_c);
+        zae_put_u32(&out, k.elem_count as i64);
+        zae_put_u32(&out, k.preferred_lanes as i64);
+        zae_put_i64(&out, k.working_set_bytes);
+        zae_put_i64(&out, k.spec_digest_lo);
+        zae_put_i64(&out, k.spec_digest_hi);
+        i = i + 1;
+    }
+
+    // Portable baseline bytecode payload:
+    i = 0;
+    while (i < pkg.baseline_bc.len) {
+        push[u8](&out, pkg.baseline_bc.data[i]);
+        i = i + 1;
+    }
+
+    // 16-byte Trailing Whole-Package Integrity Digest:
+    let payload_len: i32 = out.len;
+    let d_lo: i64 = zae_hash_bytes_lane(out, 0, payload_len, 1315423911);
+    let d_hi: i64 = zae_hash_bytes_lane(out, 0, payload_len, 2654435761);
+    zae_put_i64(&out, d_lo);
+    zae_put_i64(&out, d_hi);
+
+    return out;
+}
+
+fn zae_invalid_package() ZaePackage {
+    return ZaePackage{
+        .valid = 0,
+        .version = 0,
+        .app_id = 0,
+        .pkg_flags = 0,
+        .semantic_digest_lo = 0,
+        .semantic_digest_hi = 0,
+        .baseline_digest_lo = 0,
+        .reqs = ZaeExecRequirements{
+            .min_ram_bytes = 0,
+            .max_latency_us = 0,
+            .max_pkg_bytes = 0,
+            .constraint_flags = 0,
+            .min_vec_lanes_for_tile = 0,
+            .reserved = 0
+        },
+        .kernels = make[ZaeKernelSpec](1),
+        .baseline_bc = make[u8](1)
+    };
+}
+
+// Fail-closed decode & full cryptographic-style integrity verification of `ZAE1`
+fn zae_decode_and_verify(raw: ArrayList[u8]) ZaePackage {
+    let min_len: i32 = ZAE1_HEADER_BYTES() + ZAE1_REQ_BYTES() + ZAE1_KERNEL_SPEC_BYTES() + 4 + ZAE1_TRAILER_BYTES();
+    if (raw.len < min_len || raw.len > ZAE1_MAX_PKG_BYTES()) {
+        return zae_invalid_package();
+    }
+    if (raw.data[0] != (90 as u8) || raw.data[1] != (65 as u8)
+        || raw.data[2] != (69 as u8) || raw.data[3] != (49 as u8)) {
+        return zae_invalid_package();
+    }
+
+    // Verify whole-package trailing 128-bit digest BEFORE trusting body fields
+    let payload_end: i32 = raw.len - ZAE1_TRAILER_BYTES();
+    let exp_lo: i64 = zae_get_i64(raw, payload_end);
+    let exp_hi: i64 = zae_get_i64(raw, payload_end + 8);
+    let act_lo: i64 = zae_hash_bytes_lane(raw, 0, payload_end, 1315423911);
+    let act_hi: i64 = zae_hash_bytes_lane(raw, 0, payload_end, 2654435761);
+    if (exp_lo != act_lo || exp_hi != act_hi) {
+        return zae_invalid_package();
+    }
+
+    let ver: i64 = zae_get_u32(raw, 4);
+    let app_id: i64 = zae_get_u32(raw, 8);
+    let pflags: i64 = zae_get_u32(raw, 12);
+    let kcnt: i64 = zae_get_u32(raw, 16);
+    let bclen: i64 = zae_get_u32(raw, 20);
+    let sem_lo: i64 = zae_get_i64(raw, 24);
+    let sem_hi: i64 = zae_get_i64(raw, 32);
+    let base_dig: i64 = zae_get_i64(raw, 40);
+
+    if (ver != (ZAE1_VERSION() as i64) || kcnt < 1 || kcnt > (ZAE1_MAX_KERNELS() as i64)
+        || bclen < 4 || bclen > (ZAE1_MAX_BASELINE_BYTES() as i64)) {
+        return zae_invalid_package();
+    }
+    let expected_total: i32 = ZAE1_HEADER_BYTES() + ZAE1_REQ_BYTES()
+        + (kcnt as i32) * ZAE1_KERNEL_SPEC_BYTES()
+        + (bclen as i32) + ZAE1_TRAILER_BYTES();
+    if (raw.len != expected_total) {
+        return zae_invalid_package();
+    }
+
+    let roff: i32 = ZAE1_HEADER_BYTES();
+    let reqs: ZaeExecRequirements = ZaeExecRequirements{
+        .min_ram_bytes = zae_get_i64(raw, roff),
+        .max_latency_us = zae_get_i64(raw, roff + 8),
+        .max_pkg_bytes = zae_get_i64(raw, roff + 16),
+        .constraint_flags = zae_get_u32(raw, roff + 24) as i32,
+        .min_vec_lanes_for_tile = zae_get_u32(raw, roff + 28) as i32,
+        .reserved = zae_get_i64(raw, roff + 32)
+    };
+
+    let kernels: ArrayList[ZaeKernelSpec] = make[ZaeKernelSpec](kcnt as i32);
+    let i: i32 = 0;
+    while (i < (kcnt as i32)) {
+        let koff: i32 = roff + ZAE1_REQ_BYTES() + i * ZAE1_KERNEL_SPEC_BYTES();
+        let k: ZaeKernelSpec = ZaeKernelSpec{
+            .kernel_id = zae_get_u32(raw, koff) as i32,
+            .op_kind = zae_get_u32(raw, koff + 4) as i32,
+            .param_a = zae_get_i64(raw, koff + 8),
+            .param_b = zae_get_i64(raw, koff + 16),
+            .param_c = zae_get_i64(raw, koff + 24),
+            .elem_count = zae_get_u32(raw, koff + 32) as i32,
+            .preferred_lanes = zae_get_u32(raw, koff + 36) as i32,
+            .working_set_bytes = zae_get_i64(raw, koff + 40),
+            .spec_digest_lo = zae_get_i64(raw, koff + 48),
+            .spec_digest_hi = zae_get_i64(raw, koff + 56)
+        };
+        if (k.spec_digest_lo != zae_compute_kernel_digest_lo(k)
+            || k.spec_digest_hi != zae_compute_kernel_digest_hi(k)) {
+            free[ZaeKernelSpec](&kernels);
+            return zae_invalid_package();
+        }
+        push[ZaeKernelSpec](&kernels, k);
+        i = i + 1;
+    }
+
+    let bcoff: i32 = roff + ZAE1_REQ_BYTES() + (kcnt as i32) * ZAE1_KERNEL_SPEC_BYTES();
+    let bc: ArrayList[u8] = make[u8](bclen as i32);
+    i = 0;
+    while (i < (bclen as i32)) {
+        push[u8](&bc, raw.data[bcoff + i]);
+        i = i + 1;
+    }
+
+    // Verify baseline bytecode digest and whole semantic digest
+    let chk_base: i64 = zae_hash_bytes_lane(bc, 0, bc.len, 2177342782468422677);
+    if (chk_base != base_dig) {
+        free[ZaeKernelSpec](&kernels);
+        free[u8](&bc);
+        return zae_invalid_package();
+    }
+
+    let chk_sem_lo: i64 = 1;
+    let chk_sem_hi: i64 = 1;
+    i = 0;
+    while (i < kernels.len) {
+        let k: ZaeKernelSpec = kernels.data[i];
+        chk_sem_lo = zae_hash_i64_pair(chk_sem_lo, k.spec_digest_lo, k.op_kind as i64, k.elem_count as i64, 42424242);
+        chk_sem_hi = zae_hash_i64_pair(chk_sem_hi, k.spec_digest_hi, k.working_set_bytes, base_dig, 987654321);
+        i = i + 1;
+    }
+    if (chk_sem_lo != sem_lo || chk_sem_hi != sem_hi) {
+        free[ZaeKernelSpec](&kernels);
+        free[u8](&bc);
+        return zae_invalid_package();
+    }
+
+    return ZaePackage{
+        .valid = 1,
+        .version = ver as i32,
+        .app_id = app_id as i32,
+        .pkg_flags = pflags as i32,
+        .semantic_digest_lo = sem_lo,
+        .semantic_digest_hi = sem_hi,
+        .baseline_digest_lo = base_dig,
+        .reqs = reqs,
+        .kernels = kernels,
+        .baseline_bc = bc
+    };
+}
+
+// ── Real Executable Kernels: Portable Baseline + 3 Specializations + Faulty ──
+// ALL valid strategies compute BIT-EXACT identical results over real `ArrayList[i64]`
+// buffers; `ZAE_STRAT_FAULTY_CORRUPT` simulates a corrupted specialization so
+// verification & rollback can be genuinely triggered and proven!
+
+fn zae_make_input_data(n: i32, seed: i64) ArrayList[i64] {
+    let xs: ArrayList[i64] = make[i64](n);
+    let st: i64 = seed & 9223372036854775807;
+    let i: i32 = 0;
+    while (i < n) {
+        st = ((st * 1664525) + 1013904223) & 2147483647;
+        push[i64](&xs, (st & 65535) - 32768);
+        i = i + 1;
+    }
+    return xs;
+}
+
+// Guaranteed reliable portable baseline interpreter driven by `pkg.baseline_bc`
+fn zae_exec_portable_baseline(
+    pkg: ZaePackage,
+    xs: ArrayList[i64],
+    ys: ArrayList[i64]
+) i64 {
+    let mask62: i64 = 72057594037927935;
+    let total_sum: i64 = 0;
+    let pc: i32 = 0;
+    while (pc + 3 < pkg.baseline_bc.len) {
+        let op: u8 = pkg.baseline_bc.data[pc];
+        if (op == ZAE_BC_HALT()) {
+            pc = pkg.baseline_bc.len;
+        } else {
+            let kid: i32 = pkg.baseline_bc.data[pc + 1] as i32;
+            if (kid >= 0 && kid < pkg.kernels.len) {
+                let k: ZaeKernelSpec = pkg.kernels.data[kid];
+                let n: i32 = xs.len;
+                if (k.elem_count < n) { n = k.elem_count; }
+                let acc: i64 = 0;
+
+                if (op == ZAE_BC_AFFINE_FILTER()) {
+                    let i: i32 = 0;
+                    while (i < n) {
+                        let v: i64 = xs.data[i];
+                        if ((v & k.param_c) != 0) {
+                            let u: i64 = v;
+                            if (u < 0) { u = 0 - u; }
+                            let term: i64 = ((k.param_a * v + k.param_b) ^ (u >> 2));
+                            acc = (acc + term) & mask62;
+                        }
+                        i = i + 1;
+                    }
+                } else if (op == ZAE_BC_STENCIL_1D()) {
+                    let i: i32 = 0;
+                    while (i < n) {
+                        let li: i32 = i - 1;
+                        if (li < 0) { li = 0; }
+                        let ri: i32 = i + 1;
+                        if (ri >= n) { ri = n - 1; }
+                        let s: i64 = (xs.data[li] + k.param_a * xs.data[i] + xs.data[ri]) / k.param_c;
+                        acc = (acc + s * ((i as i64) + 1)) & mask62;
+                        i = i + 1;
+                    }
+                } else if (op == ZAE_BC_POLY_DOT()) {
+                    let i: i32 = 0;
+                    while (i < n) {
+                        let p: i64 = xs.data[i] * k.param_a + ys.data[i] * k.param_b + k.param_c;
+                        acc = ((acc * 31) + p) & mask62;
+                        i = i + 1;
+                    }
+                }
+                total_sum = (total_sum ^ ((acc + ((kid as i64) * 1000003)) & mask62)) & mask62;
+            }
+            pc = pc + 4;
+        }
+    }
+    return total_sum;
+}
+
+// Strategy 1: 4-way ILP unrolled low-RAM specialization (tight latency, zero scratch alloc)
+fn zae_exec_scalar_unroll4(
+    pkg: ZaePackage,
+    xs: ArrayList[i64],
+    ys: ArrayList[i64]
+) i64 {
+    let mask62: i64 = 72057594037927935;
+    let total_sum: i64 = 0;
+    let kid: i32 = 0;
+    while (kid < pkg.kernels.len) {
+        let k: ZaeKernelSpec = pkg.kernels.data[kid];
+        let n: i32 = xs.len;
+        if (k.elem_count < n) { n = k.elem_count; }
+        let acc: i64 = 0;
+
+        if (k.op_kind == ZAE_OP_AFFINE_FILTER_REDUCE()) {
+            let a0: i64 = 0;
+            let a1: i64 = 0;
+            let a2: i64 = 0;
+            let a3: i64 = 0;
+            let i: i32 = 0;
+            while (i + 3 < n) {
+                let v0: i64 = xs.data[i];
+                let v1: i64 = xs.data[i + 1];
+                let v2: i64 = xs.data[i + 2];
+                let v3: i64 = xs.data[i + 3];
+                if ((v0 & k.param_c) != 0) {
+                    let u0: i64 = v0;
+                    if (u0 < 0) { u0 = 0 - u0; }
+                    a0 = (a0 + ((k.param_a * v0 + k.param_b) ^ (u0 >> 2))) & mask62;
+                }
+                if ((v1 & k.param_c) != 0) {
+                    let u1: i64 = v1;
+                    if (u1 < 0) { u1 = 0 - u1; }
+                    a1 = (a1 + ((k.param_a * v1 + k.param_b) ^ (u1 >> 2))) & mask62;
+                }
+                if ((v2 & k.param_c) != 0) {
+                    let u2: i64 = v2;
+                    if (u2 < 0) { u2 = 0 - u2; }
+                    a2 = (a2 + ((k.param_a * v2 + k.param_b) ^ (u2 >> 2))) & mask62;
+                }
+                if ((v3 & k.param_c) != 0) {
+                    let u3: i64 = v3;
+                    if (u3 < 0) { u3 = 0 - u3; }
+                    a3 = (a3 + ((k.param_a * v3 + k.param_b) ^ (u3 >> 2))) & mask62;
+                }
+                i = i + 4;
+            }
+            acc = (a0 + a1 + a2 + a3) & mask62;
+            while (i < n) {
+                let v: i64 = xs.data[i];
+                if ((v & k.param_c) != 0) {
+                    let u: i64 = v;
+                    if (u < 0) { u = 0 - u; }
+                    acc = (acc + ((k.param_a * v + k.param_b) ^ (u >> 2))) & mask62;
+                }
+                i = i + 1;
+            }
+        } else if (k.op_kind == ZAE_OP_STENCIL_1D_ENERGY()) {
+            // Interior unrolled 4x without boundary branch checks!
+            if (n >= 2) {
+                let s_first: i64 = (xs.data[0] + k.param_a * xs.data[0] + xs.data[1]) / k.param_c;
+                acc = (acc + s_first) & mask62;
+                let a0: i64 = 0;
+                let a1: i64 = 0;
+                let i: i32 = 1;
+                while (i + 2 < n) {
+                    let s0: i64 = (xs.data[i - 1] + k.param_a * xs.data[i] + xs.data[i + 1]) / k.param_c;
+                    let s1: i64 = (xs.data[i] + k.param_a * xs.data[i + 1] + xs.data[i + 2]) / k.param_c;
+                    a0 = (a0 + s0 * ((i as i64) + 1)) & mask62;
+                    a1 = (a1 + s1 * ((i as i64) + 2)) & mask62;
+                    i = i + 2;
+                }
+                acc = (acc + a0 + a1) & mask62;
+                while (i < n - 1) {
+                    let si: i64 = (xs.data[i - 1] + k.param_a * xs.data[i] + xs.data[i + 1]) / k.param_c;
+                    acc = (acc + si * ((i as i64) + 1)) & mask62;
+                    i = i + 1;
+                }
+                let s_last: i64 = (xs.data[n - 2] + k.param_a * xs.data[n - 1] + xs.data[n - 1]) / k.param_c;
+                acc = (acc + s_last * (n as i64)) & mask62;
+            } else if (n == 1) {
+                let s0: i64 = (xs.data[0] + k.param_a * xs.data[0] + xs.data[0]) / k.param_c;
+                acc = s0 & mask62;
+            }
+        } else if (k.op_kind == ZAE_OP_POLY_DOT_HASH()) {
+            // 4-step Horner fused batch (algebraically bit-exact modulo 2^62!)
+            let i: i32 = 0;
+            while (i + 3 < n) {
+                let p0: i64 = xs.data[i] * k.param_a + ys.data[i] * k.param_b + k.param_c;
+                let p1: i64 = xs.data[i + 1] * k.param_a + ys.data[i + 1] * k.param_b + k.param_c;
+                let p2: i64 = xs.data[i + 2] * k.param_a + ys.data[i + 2] * k.param_b + k.param_c;
+                let p3: i64 = xs.data[i + 3] * k.param_a + ys.data[i + 3] * k.param_b + k.param_c;
+                let b0: i64 = ((acc * 31) + p0) & mask62;
+                let b1: i64 = ((b0 * 31) + p1) & mask62;
+                let b2: i64 = ((b1 * 31) + p2) & mask62;
+                acc = ((b2 * 31) + p3) & mask62;
+                i = i + 4;
+            }
+            while (i < n) {
+                let p: i64 = xs.data[i] * k.param_a + ys.data[i] * k.param_b + k.param_c;
+                acc = ((acc * 31) + p) & mask62;
+                i = i + 1;
+            }
+        }
+        total_sum = (total_sum ^ ((acc + ((kid as i64) * 1000003)) & mask62)) & mask62;
+        kid = kid + 1;
+    }
+    return total_sum;
+}
+
+// Strategy 2: Wide-Vector Cache-Tiled Specialization (uses 8-lane tile buffer for high RAM envs)
+fn zae_exec_wide_vec_tiled(
+    pkg: ZaePackage,
+    xs: ArrayList[i64],
+    ys: ArrayList[i64]
+) i64 {
+    let mask62: i64 = 72057594037927935;
+    let total_sum: i64 = 0;
+    let tile_sz: i32 = 256;
+    let tile_buf: ArrayList[i64] = make[i64](tile_sz);
+    let ti: i32 = 0;
+    while (ti < tile_sz) {
+        push[i64](&tile_buf, 0);
+        ti = ti + 1;
+    }
+
+    let kid: i32 = 0;
+    while (kid < pkg.kernels.len) {
+        let k: ZaeKernelSpec = pkg.kernels.data[kid];
+        let n: i32 = xs.len;
+        if (k.elem_count < n) { n = k.elem_count; }
+        let acc: i64 = 0;
+
+        if (k.op_kind == ZAE_OP_AFFINE_FILTER_REDUCE()) {
+            let base: i32 = 0;
+            while (base < n) {
+                let lim: i32 = base + tile_sz;
+                if (lim > n) { lim = n; }
+                let len_t: i32 = lim - base;
+                let j: i32 = 0;
+                while (j < len_t) {
+                    let v: i64 = xs.data[base + j];
+                    let val: i64 = 0;
+                    if ((v & k.param_c) != 0) {
+                        let u: i64 = v;
+                        if (u < 0) { u = 0 - u; }
+                        val = ((k.param_a * v + k.param_b) ^ (u >> 2));
+                    }
+                    tile_buf.data[j] = val;
+                    j = j + 1;
+                }
+                // 8-lane horizontal fold over L1-resident tile
+                let l0: i64 = 0;
+                let l1: i64 = 0;
+                let l2: i64 = 0;
+                let l3: i64 = 0;
+                let l4: i64 = 0;
+                let l5: i64 = 0;
+                let l6: i64 = 0;
+                let l7: i64 = 0;
+                j = 0;
+                while (j + 7 < len_t) {
+                    l0 = (l0 + tile_buf.data[j]) & mask62;
+                    l1 = (l1 + tile_buf.data[j + 1]) & mask62;
+                    l2 = (l2 + tile_buf.data[j + 2]) & mask62;
+                    l3 = (l3 + tile_buf.data[j + 3]) & mask62;
+                    l4 = (l4 + tile_buf.data[j + 4]) & mask62;
+                    l5 = (l5 + tile_buf.data[j + 5]) & mask62;
+                    l6 = (l6 + tile_buf.data[j + 6]) & mask62;
+                    l7 = (l7 + tile_buf.data[j + 7]) & mask62;
+                    j = j + 8;
+                }
+                acc = (acc + l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7) & mask62;
+                while (j < len_t) {
+                    acc = (acc + tile_buf.data[j]) & mask62;
+                    j = j + 1;
+                }
+                base = base + tile_sz;
+            }
+        } else if (k.op_kind == ZAE_OP_STENCIL_1D_ENERGY()) {
+            let base: i32 = 0;
+            while (base < n) {
+                let lim: i32 = base + tile_sz;
+                if (lim > n) { lim = n; }
+                let len_t: i32 = lim - base;
+                let j: i32 = 0;
+                while (j < len_t) {
+                    let idx: i32 = base + j;
+                    let li: i32 = idx - 1;
+                    if (li < 0) { li = 0; }
+                    let ri: i32 = idx + 1;
+                    if (ri >= n) { ri = n - 1; }
+                    tile_buf.data[j] = ((xs.data[li] + k.param_a * xs.data[idx] + xs.data[ri]) / k.param_c) * ((idx as i64) + 1);
+                    j = j + 1;
+                }
+                j = 0;
+                while (j < len_t) {
+                    acc = (acc + tile_buf.data[j]) & mask62;
+                    j = j + 1;
+                }
+                base = base + tile_sz;
+            }
+        } else if (k.op_kind == ZAE_OP_POLY_DOT_HASH()) {
+            let base: i32 = 0;
+            while (base < n) {
+                let lim: i32 = base + tile_sz;
+                if (lim > n) { lim = n; }
+                let len_t: i32 = lim - base;
+                let j: i32 = 0;
+                while (j < len_t) {
+                    tile_buf.data[j] = xs.data[base + j] * k.param_a + ys.data[base + j] * k.param_b + k.param_c;
+                    j = j + 1;
+                }
+                j = 0;
+                while (j < len_t) {
+                    acc = ((acc * 31) + tile_buf.data[j]) & mask62;
+                    j = j + 1;
+                }
+                base = base + tile_sz;
+            }
+        }
+        total_sum = (total_sum ^ ((acc + ((kid as i64) * 1000003)) & mask62)) & mask62;
+        kid = kid + 1;
+    }
+
+    free[i64](&tile_buf);
+    return total_sum;
+}
+
+// Strategy 3: Power-Saver Compact Streaming (zero scratch alloc, minimal code & switching)
+fn zae_exec_power_compact(
+    pkg: ZaePackage,
+    xs: ArrayList[i64],
+    ys: ArrayList[i64]
+) i64 {
+    let mask62: i64 = 72057594037927935;
+    let total_sum: i64 = 0;
+    let kid: i32 = 0;
+    while (kid < pkg.kernels.len) {
+        let k: ZaeKernelSpec = pkg.kernels.data[kid];
+        let n: i32 = xs.len;
+        if (k.elem_count < n) { n = k.elem_count; }
+        let acc: i64 = 0;
+
+        if (k.op_kind == ZAE_OP_AFFINE_FILTER_REDUCE()) {
+            let i: i32 = 0;
+            while (i < n) {
+                let v: i64 = xs.data[i];
+                if ((v & k.param_c) != 0) {
+                    let u: i64 = v;
+                    if (u < 0) { u = 0 - u; }
+                    acc = (acc + ((k.param_a * v + k.param_b) ^ (u >> 2))) & mask62;
+                }
+                i = i + 1;
+            }
+        } else if (k.op_kind == ZAE_OP_STENCIL_1D_ENERGY()) {
+            let prev: i64 = xs.data[0];
+            let i: i32 = 0;
+            while (i < n) {
+                let cur: i64 = xs.data[i];
+                let nxt: i64 = cur;
+                if (i + 1 < n) { nxt = xs.data[i + 1]; }
+                let s: i64 = (prev + k.param_a * cur + nxt) / k.param_c;
+                acc = (acc + s * ((i as i64) + 1)) & mask62;
+                prev = cur;
+                i = i + 1;
+            }
+        } else if (k.op_kind == ZAE_OP_POLY_DOT_HASH()) {
+            let i: i32 = 0;
+            while (i < n) {
+                acc = ((acc * 31) + xs.data[i] * k.param_a + ys.data[i] * k.param_b + k.param_c) & mask62;
+                i = i + 1;
+            }
+        }
+        total_sum = (total_sum ^ ((acc + ((kid as i64) * 1000003)) & mask62)) & mask62;
+        kid = kid + 1;
+    }
+    return total_sum;
+}
+
+// Strategy 4: Fault-injected corrupted specialization (intentionally wrong bit flip!)
+fn zae_exec_faulty_corrupt(
+    pkg: ZaePackage,
+    xs: ArrayList[i64],
+    ys: ArrayList[i64]
+) i64 {
+    let base: i64 = zae_exec_wide_vec_tiled(pkg, xs, ys);
+    return base ^ 1337;
+}
+
+fn zae_strategy_code_bytes(strat: i32) i64 {
+    if (strat == ZAE_STRAT_PORTABLE_BASELINE()) { return 384; }
+    if (strat == ZAE_STRAT_SCALAR_UNROLL4()) { return 1024; }
+    if (strat == ZAE_STRAT_WIDE_VEC_TILED()) { return 1792; }
+    if (strat == ZAE_STRAT_POWER_COMPACT()) { return 640; }
+    return 1536;
+}
+
+fn zae_strategy_ram_bytes(strat: i32, ws: i64) i64 {
+    if (strat == ZAE_STRAT_PORTABLE_BASELINE()) { return ws + 4096; }
+    if (strat == ZAE_STRAT_SCALAR_UNROLL4()) { return ws + 8192; }
+    if (strat == ZAE_STRAT_WIDE_VEC_TILED()) { return ws + 131072; }
+    if (strat == ZAE_STRAT_POWER_COMPACT()) { return ws + 4096; }
+    return ws + 131072;
+}
+
+fn zae_strategy_compile_us(strat: i32) i64 {
+    if (strat == ZAE_STRAT_PORTABLE_BASELINE()) { return 0; }
+    if (strat == ZAE_STRAT_SCALAR_UNROLL4()) { return 110; }
+    if (strat == ZAE_STRAT_WIDE_VEC_TILED()) { return 240; }
+    if (strat == ZAE_STRAT_POWER_COMPACT()) { return 85; }
+    return 200;
+}
+
+fn zae_strategy_est_exec_us(strat: i32, env: ZaeRuntimeEnv, elem_count: i32) i64 {
+    let n_k: i64 = ((elem_count as i64) + 1023) / 1024;
+    if (n_k < 1) { n_k = 1; }
+    let eff_lanes: i64 = env.vector_lanes as i64;
+    if (eff_lanes < 1) { eff_lanes = 1; }
+    if (strat == ZAE_STRAT_PORTABLE_BASELINE()) {
+        return n_k * 80;
+    }
+    if (strat == ZAE_STRAT_SCALAR_UNROLL4()) {
+        return n_k * 36;
+    }
+    if (strat == ZAE_STRAT_WIDE_VEC_TILED()) {
+        let base_us: i64 = (n_k * 96) / eff_lanes;
+        if (base_us < n_k * 10) { base_us = n_k * 10; }
+        return base_us;
+    }
+    if (strat == ZAE_STRAT_POWER_COMPACT()) {
+        if (env.power_mode == ZAE_POWER_SAVER()) {
+            return n_k * 28; // Lowest energy-weighted score under battery saver
+        }
+        return n_k * 52;
+    }
+    return n_k * 90;
+}
+
+fn zae_env_fingerprint(env: ZaeRuntimeEnv, ov: ZaeUserOverrides) i64 {
+    let eff_ram: i64 = env.avail_ram_bytes;
+    if (ov.max_ram_bytes > 0 && ov.max_ram_bytes < eff_ram) { eff_ram = ov.max_ram_bytes; }
+    let eff_pwr: i32 = env.power_mode;
+    if (ov.power_mode_override >= 0) { eff_pwr = ov.power_mode_override; }
+    return zae_hash_i64_pair(
+        (env.env_id as i64) * 1024 + (env.vector_lanes as i64),
+        eff_ram,
+        (eff_pwr as i64) * 100000 + env.latency_budget_us,
+        (env.inject_spec_fault as i64) * 17 + (ov.force_baseline as i64),
+        7777777
+    );
+}
+
+// ── Thin Platform Launcher Shim & Bounded LRU Cache ──────────────────────────
+
+fn zae_shim_new() ZaeLauncherShim {
+    return ZaeLauncherShim{
+        .shim_version = 1,
+        .shim_footprint_bytes = 2048,
+        .max_cache_entries = ZAE1_MAX_CACHE_ENTRIES(),
+        .max_cache_bytes = ZAE1_MAX_CACHE_BYTES(),
+        .used_cache_bytes = 0,
+        .tick_counter = 0,
+        .cache_hits = 0,
+        .cache_misses = 0,
+        .cache_evictions = 0,
+        .spec_compilations = 0,
+        .rollback_count = 0,
+        .cooldown_skips = 0,
+        .hysteresis_skips = 0,
+        .cache = make[ZaeCacheEntry](ZAE1_MAX_CACHE_ENTRIES()),
+        .tracks = make[ZaeAdaptTrack](8)
+    };
+}
+
+fn zae_shim_free(shim: *ZaeLauncherShim) void {
+    free[ZaeCacheEntry](&shim.*.cache);
+    free[ZaeAdaptTrack](&shim.*.tracks);
+}
+
+fn zae_cache_find(shim: ZaeLauncherShim, pkg_dig: i64, env_fp: i64, kid: i32) i32 {
+    let i: i32 = 0;
+    while (i < shim.cache.len) {
+        let e: ZaeCacheEntry = shim.cache.data[i];
+        if (e.valid == 1 && e.quarantined == 0
+            && e.pkg_digest_lo == pkg_dig
+            && e.env_fingerprint == env_fp
+            && e.kernel_id == kid) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn zae_cache_valid_count(shim: ZaeLauncherShim) i32 {
+    let c: i32 = 0;
+    let i: i32 = 0;
+    while (i < shim.cache.len) {
+        if (shim.cache.data[i].valid == 1) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn zae_cache_evict_lru(shim: *ZaeLauncherShim) i32 {
+    let victim: i32 = 0 - 1;
+    let oldest_tick: i64 = 0;
+    let i: i32 = 0;
+    while (i < shim.*.cache.len) {
+        let e: ZaeCacheEntry = shim.*.cache.data[i];
+        if (e.valid == 1) {
+            if (victim < 0 || e.last_used_tick < oldest_tick) {
+                victim = i;
+                oldest_tick = e.last_used_tick;
+            }
+        }
+        i = i + 1;
+    }
+    if (victim >= 0) {
+        let v_ent: ZaeCacheEntry = shim.*.cache.data[victim];
+        shim.*.used_cache_bytes = shim.*.used_cache_bytes - v_ent.code_bytes;
+        if (shim.*.used_cache_bytes < 0) { shim.*.used_cache_bytes = 0; }
+        v_ent.valid = 0;
+        shim.*.cache.data[victim] = v_ent;
+        shim.*.cache_evictions = shim.*.cache_evictions + 1;
+    }
+    return victim;
+}
+
+fn zae_cache_insert(
+    shim: *ZaeLauncherShim,
+    pkg_dig: i64,
+    env_fp: i64,
+    kid: i32,
+    strat: i32,
+    code_bytes: i64,
+    ver_dig: i64
+) void {
+    if (code_bytes > shim.*.max_cache_bytes) { return; }
+
+    // Evict LRU entries until both entry cap AND byte cap are strictly satisfied!
+    while (zae_cache_valid_count(shim.*) >= shim.*.max_cache_entries
+           || (shim.*.used_cache_bytes + code_bytes) > shim.*.max_cache_bytes) {
+        let ev: i32 = zae_cache_evict_lru(shim);
+        if (ev < 0) { return; }
+    }
+
+    shim.*.tick_counter = shim.*.tick_counter + 1;
+    let ent: ZaeCacheEntry = ZaeCacheEntry{
+        .valid = 1,
+        .pkg_digest_lo = pkg_dig,
+        .env_fingerprint = env_fp,
+        .kernel_id = kid,
+        .strategy_id = strat,
+        .code_bytes = code_bytes,
+        .verified_digest_lo = ver_dig,
+        .last_used_tick = shim.*.tick_counter,
+        .hit_count = 0,
+        .quarantined = 0
+    };
+
+    // Reuse an invalid slot if present, else append up to max_cache_entries
+    let i: i32 = 0;
+    while (i < shim.*.cache.len) {
+        if (shim.*.cache.data[i].valid == 0) {
+            shim.*.cache.data[i] = ent;
+            shim.*.used_cache_bytes = shim.*.used_cache_bytes + code_bytes;
+            return;
+        }
+        i = i + 1;
+    }
+    push[ZaeCacheEntry](&shim.*.cache, ent);
+    shim.*.used_cache_bytes = shim.*.used_cache_bytes + code_bytes;
+}
+
+fn zae_cache_quarantine(shim: *ZaeLauncherShim, pkg_dig: i64, env_fp: i64, kid: i32) void {
+    let i: i32 = 0;
+    while (i < shim.*.cache.len) {
+        let e: ZaeCacheEntry = shim.*.cache.data[i];
+        if (e.valid == 1 && e.pkg_digest_lo == pkg_dig
+            && e.env_fingerprint == env_fp && e.kernel_id == kid) {
+            shim.*.used_cache_bytes = shim.*.used_cache_bytes - e.code_bytes;
+            if (shim.*.used_cache_bytes < 0) { shim.*.used_cache_bytes = 0; }
+            e.valid = 0;
+            e.quarantined = 1;
+            shim.*.cache.data[i] = e;
+        }
+        i = i + 1;
+    }
+}
+
+// Serialize bounded on-disk cache state (compact, strictly capped, daemon-free)
+fn zae_cache_serialize(shim: ZaeLauncherShim) ArrayList[u8] {
+    let valid_n: i32 = zae_cache_valid_count(shim);
+    let out: ArrayList[u8] = make[u8](16 + valid_n * 48);
+    // Magic "ZAC1" (90, 65, 67, 49)
+    push[u8](&out, 90 as u8);
+    push[u8](&out, 65 as u8);
+    push[u8](&out, 67 as u8);
+    push[u8](&out, 49 as u8);
+    zae_put_u32(&out, valid_n as i64);
+    zae_put_i64(&out, shim.used_cache_bytes);
+    let i: i32 = 0;
+    while (i < shim.cache.len) {
+        let e: ZaeCacheEntry = shim.cache.data[i];
+        if (e.valid == 1) {
+            zae_put_i64(&out, e.pkg_digest_lo);
+            zae_put_i64(&out, e.env_fingerprint);
+            zae_put_u32(&out, e.kernel_id as i64);
+            zae_put_u32(&out, e.strategy_id as i64);
+            zae_put_i64(&out, e.code_bytes);
+            zae_put_i64(&out, e.verified_digest_lo);
+            zae_put_i64(&out, e.last_used_tick);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ── Strategy Selection with Hysteresis, Cooldown & Constraint Enforcement ────
+
+fn zae_select_strategy(
+    pkg: ZaePackage,
+    env: ZaeRuntimeEnv,
+    ov: ZaeUserOverrides,
+    elem_count: i32
+) i32 {
+    if (ov.force_baseline == 1) {
+        return ZAE_STRAT_PORTABLE_BASELINE();
+    }
+    if (env.inject_spec_fault == 1) {
+        return ZAE_STRAT_FAULTY_CORRUPT();
+    }
+
+    let eff_ram: i64 = env.avail_ram_bytes;
+    if (ov.max_ram_bytes > 0 && ov.max_ram_bytes < eff_ram) { eff_ram = ov.max_ram_bytes; }
+    let eff_lat: i64 = env.latency_budget_us;
+    if (ov.max_latency_us > 0 && ov.max_latency_us < eff_lat) { eff_lat = ov.max_latency_us; }
+    let eff_pwr: i32 = env.power_mode;
+    if (ov.power_mode_override >= 0) { eff_pwr = ov.power_mode_override; }
+
+    let ws: i64 = (elem_count as i64) * 16;
+
+    // Power-saver mode prioritizes compact low-switching streaming
+    if (eff_pwr == ZAE_POWER_SAVER()) {
+        if (zae_strategy_ram_bytes(ZAE_STRAT_POWER_COMPACT(), ws) <= eff_ram
+            && zae_strategy_compile_us(ZAE_STRAT_POWER_COMPACT()) <= ov.max_adapt_budget_us) {
+            return ZAE_STRAT_POWER_COMPACT();
+        }
+        return ZAE_STRAT_PORTABLE_BASELINE();
+    }
+
+    // Evaluate all feasible strategies by estimated execution time
+    let best_s: i32 = ZAE_STRAT_PORTABLE_BASELINE();
+    let best_us: i64 = zae_strategy_est_exec_us(ZAE_STRAT_PORTABLE_BASELINE(), env, elem_count);
+
+    // Check SCALAR_UNROLL4
+    if ((pkg.pkg_flags & ZAE_FLAG_ALLOW_UNROLL()) != 0
+        && zae_strategy_ram_bytes(ZAE_STRAT_SCALAR_UNROLL4(), ws) <= eff_ram
+        && zae_strategy_compile_us(ZAE_STRAT_SCALAR_UNROLL4()) <= ov.max_adapt_budget_us) {
+        let u_us: i64 = zae_strategy_est_exec_us(ZAE_STRAT_SCALAR_UNROLL4(), env, elem_count);
+        if (u_us < best_us && (u_us + zae_strategy_compile_us(ZAE_STRAT_SCALAR_UNROLL4())) <= eff_lat) {
+            best_s = ZAE_STRAT_SCALAR_UNROLL4();
+            best_us = u_us;
+        }
+    }
+
+    // Check WIDE_VEC_TILED (requires sufficient vector lanes, RAM, and adapt latency headroom)
+    if ((pkg.pkg_flags & ZAE_FLAG_ALLOW_VECTOR()) != 0
+        && (pkg.pkg_flags & ZAE_FLAG_ALLOW_TILING()) != 0
+        && env.vector_lanes >= pkg.reqs.min_vec_lanes_for_tile
+        && zae_strategy_ram_bytes(ZAE_STRAT_WIDE_VEC_TILED(), ws) <= eff_ram
+        && zae_strategy_compile_us(ZAE_STRAT_WIDE_VEC_TILED()) <= ov.max_adapt_budget_us) {
+        let t_us: i64 = zae_strategy_est_exec_us(ZAE_STRAT_WIDE_VEC_TILED(), env, elem_count);
+        if (t_us < best_us && (t_us + zae_strategy_compile_us(ZAE_STRAT_WIDE_VEC_TILED())) <= eff_lat) {
+            best_s = ZAE_STRAT_WIDE_VEC_TILED();
+            best_us = t_us;
+        }
+    }
+
+    return best_s;
+}
+
+fn zae_find_or_add_track(shim: *ZaeLauncherShim, kid: i32, env_fp: i64) i32 {
+    let i: i32 = 0;
+    while (i < shim.*.tracks.len) {
+        if (shim.*.tracks.data[i].kernel_id == kid && shim.*.tracks.data[i].env_fingerprint == env_fp) {
+            return i;
+        }
+        i = i + 1;
+    }
+    let idx: i32 = shim.*.tracks.len;
+    push[ZaeAdaptTrack](&shim.*.tracks, ZaeAdaptTrack{
+        .kernel_id = kid,
+        .env_fingerprint = env_fp,
+        .active_strategy = 0 - 1,
+        .active_score_us = 0,
+        .last_adapt_invoc = 0 - 1000,
+        .total_invocations = 0
+    });
+    return idx;
+}
+
+fn zae_exec_strategy(
+    strat: i32,
+    pkg: ZaePackage,
+    xs: ArrayList[i64],
+    ys: ArrayList[i64]
+) i64 {
+    if (strat == ZAE_STRAT_SCALAR_UNROLL4()) { return zae_exec_scalar_unroll4(pkg, xs, ys); }
+    if (strat == ZAE_STRAT_WIDE_VEC_TILED()) { return zae_exec_wide_vec_tiled(pkg, xs, ys); }
+    if (strat == ZAE_STRAT_POWER_COMPACT()) { return zae_exec_power_compact(pkg, xs, ys); }
+    if (strat == ZAE_STRAT_FAULTY_CORRUPT()) { return zae_exec_faulty_corrupt(pkg, xs, ys); }
+    return zae_exec_portable_baseline(pkg, xs, ys);
+}
+
+// ── Main Thin Platform Launcher Entry Point ──────────────────────────────────
+// Takes the EXACT serialized `ZAE1` byte package (`raw_pkg`), decodes & verifies
+// it fail-closed, checks the bounded LRU specialization cache, applies cooldown
+// & hysteresis gating, executes real computation on `xs`/`ys` for `repeats`
+// passes, checks bit-exact parity against portable baseline on fresh/faulted
+// specializations, and rolls back immediately on any verification mismatch!
+
+fn zae_platform_launcher_run(
+    shim: *ZaeLauncherShim,
+    raw_pkg: ArrayList[u8],
+    env: ZaeRuntimeEnv,
+    ov: ZaeUserOverrides,
+    xs: ArrayList[i64],
+    ys: ArrayList[i64],
+    repeats: i32
+) ZaeLaunchMetrics {
+    let fail_m: ZaeLaunchMetrics = ZaeLaunchMetrics{
+        .ok = 0,
+        .env_id = env.env_id,
+        .pkg_bytes = raw_pkg.len as i64,
+        .shim_bytes = shim.*.shim_footprint_bytes,
+        .baseline_bc_bytes = 0,
+        .selected_strategy = ZAE_STRAT_PORTABLE_BASELINE(),
+        .executed_strategy = ZAE_STRAT_PORTABLE_BASELINE(),
+        .cache_hit = 0,
+        .cache_entries_used = zae_cache_valid_count(shim.*),
+        .cache_bytes_used = shim.*.used_cache_bytes,
+        .cache_evictions_total = shim.*.cache_evictions,
+        .rollback_triggered = 0,
+        .rollback_reason = ZAE_ROLLBACK_DIGEST_MISMATCH(),
+        .parity_verified = 0,
+        .output_checksum = 0,
+        .baseline_checksum = 0,
+        .adapt_overhead_us = 0,
+        .launch_time_us = 0,
+        .exec_time_us = 0,
+        .host_wall_ms = 0,
+        .throughput_kops_s = 0
+    };
+
+    let pkg: ZaePackage = zae_decode_and_verify(raw_pkg);
+    if (pkg.valid != 1) {
+        zae_pkg_free(&pkg);
+        return fail_m;
+    }
+
+    let env_fp: i64 = zae_env_fingerprint(env, ov);
+    let track_idx: i32 = zae_find_or_add_track(shim, 0, env_fp);
+    let tr: ZaeAdaptTrack = shim.*.tracks.data[track_idx];
+    tr.total_invocations = tr.total_invocations + 1;
+
+    let selected: i32 = zae_select_strategy(pkg, env, ov, xs.len);
+    let chosen: i32 = selected;
+    let cache_hit: i32 = 0;
+    let adapt_us: i64 = 0;
+    let verify_overhead_us: i64 = 18; // decode + 128-bit digest verification cost
+
+    // Hysteresis & cooldown gate against thrashing when an active strategy exists
+    if (tr.active_strategy >= 0 && tr.active_strategy != selected && env.inject_spec_fault == 0) {
+        let since: i64 = tr.total_invocations - tr.last_adapt_invoc;
+        if (since < (ov.cooldown_invocations as i64)) {
+            chosen = tr.active_strategy;
+            shim.*.cooldown_skips = shim.*.cooldown_skips + 1;
+        } else {
+            let cur_us: i64 = zae_strategy_est_exec_us(tr.active_strategy, env, xs.len);
+            let new_us: i64 = zae_strategy_est_exec_us(selected, env, xs.len);
+            // Require >= hysteresis_gain_bps improvement to trigger re-specialization
+            if (new_us * 10000 > cur_us * (10000 - (ov.hysteresis_gain_bps as i64))) {
+                chosen = tr.active_strategy;
+                shim.*.hysteresis_skips = shim.*.hysteresis_skips + 1;
+            }
+        }
+    }
+
+    // Lookup bounded LRU specialization cache
+    let cidx: i32 = 0 - 1;
+    if (ov.disable_cache == 0 && chosen != ZAE_STRAT_PORTABLE_BASELINE()) {
+        cidx = zae_cache_find(shim.*, pkg.semantic_digest_lo, env_fp, 0);
+    }
+
+    if (cidx >= 0 && shim.*.cache.data[cidx].strategy_id == chosen) {
+        cache_hit = 1;
+        shim.*.cache_hits = shim.*.cache_hits + 1;
+        shim.*.tick_counter = shim.*.tick_counter + 1;
+        let ce: ZaeCacheEntry = shim.*.cache.data[cidx];
+        ce.last_used_tick = shim.*.tick_counter;
+        ce.hit_count = ce.hit_count + 1;
+        shim.*.cache.data[cidx] = ce;
+        adapt_us = 4; // Warm cache lookup only
+    } else {
+        shim.*.cache_misses = shim.*.cache_misses + 1;
+        if (chosen != ZAE_STRAT_PORTABLE_BASELINE()) {
+            adapt_us = zae_strategy_compile_us(chosen);
+            shim.*.spec_compilations = shim.*.spec_compilations + 1;
+        }
+    }
+
+    // Compute baseline reference checksum (guaranteed reliable oracle on fresh spec or fault)
+    let base_csum: i64 = zae_exec_portable_baseline(pkg, xs, ys);
+
+    // Execute chosen strategy with real host wall-clock measurement across `repeats`
+    let reps: i32 = repeats;
+    if (reps < 1) { reps = 1; }
+    let t0_ms: i64 = _zag_clock_monotonic_ms();
+    let out_csum: i64 = 0;
+    let r: i32 = 0;
+    while (r < reps) {
+        out_csum = zae_exec_strategy(chosen, pkg, xs, ys);
+        r = r + 1;
+    }
+    let t1_ms: i64 = _zag_clock_monotonic_ms();
+    let wall_ms: i64 = t1_ms - t0_ms;
+    if (wall_ms < 0) { wall_ms = 0; }
+
+    // Verification & IMMEDIATE ROLLBACK on any parity/corruption fault!
+    let executed: i32 = chosen;
+    let rolled_back: i32 = 0;
+    let rb_reason: i32 = ZAE_ROLLBACK_NONE();
+    let parity_ok: i32 = 0;
+
+    if (out_csum == base_csum) {
+        parity_ok = 1;
+        if (ov.disable_cache == 0 && cache_hit == 0 && chosen != ZAE_STRAT_PORTABLE_BASELINE()) {
+            let vdig: i64 = zae_hash_i64_pair(pkg.semantic_digest_lo, env_fp, chosen as i64, out_csum, 55555);
+            zae_cache_insert(
+                shim,
+                pkg.semantic_digest_lo,
+                env_fp,
+                0,
+                chosen,
+                zae_strategy_code_bytes(chosen),
+                vdig
+            );
+        }
+        if (tr.active_strategy != chosen) {
+            tr.active_strategy = chosen;
+            tr.active_score_us = zae_strategy_est_exec_us(chosen, env, xs.len);
+            tr.last_adapt_invoc = tr.total_invocations;
+        }
+    } else {
+        // IMMEDIATE ROLLBACK to guaranteed portable baseline!
+        rolled_back = 1;
+        rb_reason = ZAE_ROLLBACK_PARITY_MISMATCH();
+        shim.*.rollback_count = shim.*.rollback_count + 1;
+        zae_cache_quarantine(shim, pkg.semantic_digest_lo, env_fp, 0);
+        executed = ZAE_STRAT_PORTABLE_BASELINE();
+        out_csum = zae_exec_portable_baseline(pkg, xs, ys);
+        if (out_csum == base_csum) {
+            parity_ok = 1;
+        }
+        tr.active_strategy = ZAE_STRAT_PORTABLE_BASELINE();
+        tr.active_score_us = zae_strategy_est_exec_us(ZAE_STRAT_PORTABLE_BASELINE(), env, xs.len);
+        tr.last_adapt_invoc = tr.total_invocations;
+    }
+
+    shim.*.tracks.data[track_idx] = tr;
+
+    let exec_us: i64 = zae_strategy_est_exec_us(executed, env, xs.len);
+    let launch_us: i64 = verify_overhead_us + adapt_us;
+    // 3 kernels * elem_count * 6 ops/elem * repeats
+    let total_ops: i64 = (xs.len as i64) * 18 * (reps as i64);
+    let denom_us: i64 = exec_us * (reps as i64);
+    if (wall_ms > 0) {
+        denom_us = wall_ms * 1000;
+    }
+    if (denom_us < 1) { denom_us = 1; }
+    let kops_s: i64 = (total_ops * 1000) / denom_us;
+
+    let bc_bytes: i64 = pkg.baseline_bc.len as i64;
+    zae_pkg_free(&pkg);
+
+    return ZaeLaunchMetrics{
+        .ok = parity_ok,
+        .env_id = env.env_id,
+        .pkg_bytes = raw_pkg.len as i64,
+        .shim_bytes = shim.*.shim_footprint_bytes,
+        .baseline_bc_bytes = bc_bytes,
+        .selected_strategy = selected,
+        .executed_strategy = executed,
+        .cache_hit = cache_hit,
+        .cache_entries_used = zae_cache_valid_count(shim.*),
+        .cache_bytes_used = shim.*.used_cache_bytes,
+        .cache_evictions_total = shim.*.cache_evictions,
+        .rollback_triggered = rolled_back,
+        .rollback_reason = rb_reason,
+        .parity_verified = parity_ok,
+        .output_checksum = out_csum,
+        .baseline_checksum = base_csum,
+        .adapt_overhead_us = adapt_us,
+        .launch_time_us = launch_us,
+        .exec_time_us = exec_us,
+        .host_wall_ms = wall_ms,
+        .throughput_kops_s = kops_s
+    };
+}

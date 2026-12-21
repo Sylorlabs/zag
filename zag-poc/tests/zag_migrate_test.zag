@@ -1,0 +1,468 @@
+// tests/zag_migrate_test.zag — Wave 12 Section 8 Verification Suite & CLI Driver
+// for selfhost/zag_migrate.zag (4-Level Source Migration, Privacy-Safe Dependency
+// Discovery, and Authorized ELF64/x86-64 Binary Recovery).
+//
+// CLI Modes (used by tests/run_wave12_migration.sh for real cross-execution parity):
+//   --migrate <py|c|js> <1..4> <in_file> <out_zag_file>
+//   --deps <py|c|js> <in_file>
+//   --recover-elf <1|2> <elf_file> <sym_name|*> <out_zag_file> [--emit-harness]
+//
+// Default (no args): runs full deterministic Pure-Zag unit & negative test suite.
+
+@import("../selfhost/zag_migrate.zag")
+
+fn zmt_check(cond: i32, msg: []u8, passes: *i32, fails: *i32) void {
+    if (cond == 1) {
+        passes.* = passes.* + 1;
+        return;
+    }
+    _zag_print("FAIL zag_migrate_test: ");
+    _zag_println(msg);
+    fails.* = fails.* + 1;
+}
+
+fn zmt_buf_contains(buf: *ArrayList[u8], needle: []u8) i32 {
+    if (needle.len <= 0 || buf.*.len < needle.len) { return 0; }
+    let i: i32 = 0;
+    while (i <= buf.*.len - needle.len) {
+        let ok: i32 = 1;
+        let j: i32 = 0;
+        while (j < needle.len) {
+            if (buf.*.data[i + j] != needle[j]) { ok = 0; break; }
+            j = j + 1;
+        }
+        if (ok == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn zmt_parse_lang(s: []u8) i32 {
+    if (@strEq(s, "py") || @strEq(s, "python")) { return LANG_PYTHON(); }
+    if (@strEq(s, "c")) { return LANG_C(); }
+    if (@strEq(s, "js") || @strEq(s, "ts") || @strEq(s, "js_ts")) { return LANG_JS_TS(); }
+    return 0;
+}
+
+fn zmt_parse_level(s: []u8) i32 {
+    if (@strEq(s, "1")) { return MIG_L1_RAW(); }
+    if (@strEq(s, "2")) { return MIG_L2_STRUCTURED(); }
+    if (@strEq(s, "3")) { return MIG_L3_IDIOMATIC(); }
+    if (@strEq(s, "4")) { return MIG_L4_ADAPTIVE(); }
+    return 2;
+}
+
+// Helper to push little-endian integers into a synthetic ELF64 byte buffer
+fn zmt_push_u16(b: *ArrayList[u8], v: i32) void {
+    push[u8](b, (v & 255) as u8);
+    push[u8](b, ((v >> 8) & 255) as u8);
+}
+
+fn zmt_push_u32(b: *ArrayList[u8], v: i32) void {
+    push[u8](b, (v & 255) as u8);
+    push[u8](b, ((v >> 8) & 255) as u8);
+    push[u8](b, ((v >> 16) & 255) as u8);
+    push[u8](b, ((v >> 24) & 255) as u8);
+}
+
+fn zmt_push_u64(b: *ArrayList[u8], v: u64) void {
+    let i: i32 = 0;
+    while (i < 8) {
+        let sh: u64 = (i * 8) as u64;
+        push[u8](b, ((v >> sh) & (255 as u64)) as u8);
+        i = i + 1;
+    }
+}
+
+fn zmt_push_zeros(b: *ArrayList[u8], n: i32) void {
+    let i: i32 = 0;
+    while (i < n) { push[u8](b, 0 as u8); i = i + 1; }
+}
+
+// Construct a valid minimal ELF64 little-endian x86-64 binary with:
+//   - 64B ELF header (offset 0)
+//   - 1 PT_LOAD PF_X Program Header (56B, offset 64)
+//   - .text section at offset 128 containing real x86-64 machine code
+//   - .shstrtab at offset 192 ("\0.text\0.shstrtab\0")
+//   - 3 Section Headers (null, .text, .shstrtab) at offset 224 (3 * 64B = 192B)
+fn zmt_build_synth_elf64(inject_unknown: i32) ArrayList[u8] {
+    let b: ArrayList[u8] = make[u8](512);
+    // e_ident (16 bytes): \x7fELF, class=2 (64-bit), data=1 (LE), ver=1
+    push[u8](&b, 127 as u8);
+    push[u8](&b, 69 as u8);
+    push[u8](&b, 76 as u8);
+    push[u8](&b, 70 as u8);
+    push[u8](&b, 2 as u8);
+    push[u8](&b, 1 as u8);
+    push[u8](&b, 1 as u8);
+    zmt_push_zeros(&b, 9);
+
+    zmt_push_u16(&b, 2);              // e_type = ET_EXEC
+    zmt_push_u16(&b, 62);             // e_machine = EM_X86_64
+    zmt_push_u32(&b, 1);              // e_version = 1
+    zmt_push_u64(&b, 4194432 as u64); // e_entry = 0x400080
+    zmt_push_u64(&b, 64 as u64);      // e_phoff = 64
+    zmt_push_u64(&b, 224 as u64);     // e_shoff = 224
+    zmt_push_u32(&b, 0);              // e_flags
+    zmt_push_u16(&b, 64);             // e_ehsize
+    zmt_push_u16(&b, 56);             // e_phentsize
+    zmt_push_u16(&b, 1);              // e_phnum
+    zmt_push_u16(&b, 64);             // e_shentsize
+    zmt_push_u16(&b, 3);              // e_shnum
+    zmt_push_u16(&b, 2);              // e_shstrndx = 2
+
+    // Program header 0 at offset 64 (56 bytes): PT_LOAD, PF_R|PF_X (5)
+    zmt_push_u32(&b, 1);              // p_type = PT_LOAD
+    zmt_push_u32(&b, 5);              // p_flags = PF_R | PF_X
+    zmt_push_u64(&b, 0 as u64);       // p_offset
+    zmt_push_u64(&b, 4194304 as u64); // p_vaddr = 0x400000
+    zmt_push_u64(&b, 4194304 as u64); // p_paddr
+    zmt_push_u64(&b, 416 as u64);     // p_filesz
+    zmt_push_u64(&b, 416 as u64);     // p_memsz
+    zmt_push_u64(&b, 4096 as u64);    // p_align
+
+    // Pad from 120 to 128
+    zmt_push_zeros(&b, 8);
+
+    // .text at offset 128: real x86-64 code:
+    //   55                push rbp
+    //   48 89 e5          mov rbp, rsp
+    //   48 89 f8          mov rax, rdi
+    //   48 6b c0 03       imul rax, rax, 3
+    //   48 01 f0          add rax, rsi
+    //   48 83 f0 07       xor rax, 7
+    //   5d                pop rbp
+    //   c3                ret
+    let code_start: i32 = b.len;
+    push[u8](&b, 85 as u8);
+    push[u8](&b, 72 as u8); push[u8](&b, 137 as u8); push[u8](&b, 229 as u8);
+    push[u8](&b, 72 as u8); push[u8](&b, 137 as u8); push[u8](&b, 248 as u8);
+    push[u8](&b, 72 as u8); push[u8](&b, 107 as u8); push[u8](&b, 192 as u8); push[u8](&b, 3 as u8);
+    push[u8](&b, 72 as u8); push[u8](&b, 1 as u8);   push[u8](&b, 240 as u8);
+    push[u8](&b, 72 as u8); push[u8](&b, 131 as u8); push[u8](&b, 240 as u8); push[u8](&b, 7 as u8);
+    if (inject_unknown == 1) {
+        // Inject 0x0f 0x0b (ud2) + 0xf1 (unknown byte) before epilogue!
+        push[u8](&b, 15 as u8); push[u8](&b, 11 as u8);
+        push[u8](&b, 241 as u8);
+    }
+    push[u8](&b, 93 as u8);
+    push[u8](&b, 195 as u8);
+    let code_len: i32 = b.len - code_start;
+
+    // Pad .text region up to offset 192
+    zmt_push_zeros(&b, 192 - b.len);
+
+    // .shstrtab at offset 192: "\0.text\0.shstrtab\0" (17 bytes)
+    let shstr_start: i32 = b.len;
+    push[u8](&b, 0 as u8);
+    mig_buf_str(&b, ".text");
+    push[u8](&b, 0 as u8);
+    mig_buf_str(&b, ".shstrtab");
+    push[u8](&b, 0 as u8);
+    let shstr_len: i32 = b.len - shstr_start;
+    zmt_push_zeros(&b, 224 - b.len);
+
+    // Section header 0 (NULL, 64 bytes) at offset 224
+    zmt_push_zeros(&b, 64);
+
+    // Section header 1 (.text, name_off=1, type=SHT_PROGBITS=1)
+    zmt_push_u32(&b, 1);                  // sh_name = 1 (".text")
+    zmt_push_u32(&b, 1);                  // sh_type = SHT_PROGBITS
+    zmt_push_u64(&b, 6 as u64);           // sh_flags = SHF_ALLOC | SHF_EXECINSTR
+    zmt_push_u64(&b, 4194432 as u64);     // sh_addr = 0x400080
+    zmt_push_u64(&b, 128 as u64);         // sh_offset = 128
+    zmt_push_u64(&b, code_len as u64);    // sh_size
+    zmt_push_u32(&b, 0);                  // sh_link
+    zmt_push_u32(&b, 0);                  // sh_info
+    zmt_push_u64(&b, 16 as u64);          // sh_addralign
+    zmt_push_u64(&b, 0 as u64);           // sh_entsize
+
+    // Section header 2 (.shstrtab, name_off=7, type=SHT_STRTAB=3)
+    zmt_push_u32(&b, 7);                  // sh_name = 7 (".shstrtab")
+    zmt_push_u32(&b, 3);                  // sh_type = SHT_STRTAB
+    zmt_push_u64(&b, 0 as u64);           // sh_flags
+    zmt_push_u64(&b, 0 as u64);           // sh_addr
+    zmt_push_u64(&b, 192 as u64);         // sh_offset = 192
+    zmt_push_u64(&b, shstr_len as u64);   // sh_size
+    zmt_push_u32(&b, 0);                  // sh_link
+    zmt_push_u32(&b, 0);                  // sh_info
+    zmt_push_u64(&b, 1 as u64);           // sh_addralign
+    zmt_push_u64(&b, 0 as u64);           // sh_entsize
+
+    return b;
+}
+
+fn zmt_run_cli_migrate() i32 {
+    if (_zag_argc() < 6) {
+        _zag_println("ERR usage: --migrate <py|c|js> <1..4> <in_file> <out_file>");
+        return 1;
+    }
+    let lang: i32 = zmt_parse_lang(_zag_arg(2));
+    let level: i32 = zmt_parse_level(_zag_arg(3));
+    let in_path: []u8 = _zag_arg(4);
+    let out_path: []u8 = _zag_arg(5);
+    let src: []u8 = _zag_read_file(in_path);
+    if (src.len < 0) {
+        _zag_print("ERR cannot read input file: ");
+        _zag_println(in_path);
+        return 2;
+    }
+    let rep: MigrationReport = mig_migrate_source(src, lang, level);
+    let wr: i32 = _zag_write_file(out_path, rep.emitted_code.data[0..rep.emitted_code.len]);
+    _zag_print("MIGRATE_RESULT lang=");
+    _zag_print(mig_lang_name(rep.source_lang));
+    _zag_print(" level=");
+    _zag_print(mig_level_name(rep.target_level));
+    _zag_print(" funcs=");
+    _zag_print(_zag_i64_to_str(rep.functions_migrated as i64));
+    _zag_print(" stmts=");
+    _zag_print(_zag_i64_to_str(rep.stmts_migrated as i64));
+    _zag_print(" unresolved=");
+    _zag_print(_zag_i64_to_str(rep.unresolved_count as i64));
+    _zag_print(" uncertain=");
+    _zag_print(_zag_i64_to_str(rep.uncertain_markers_emitted as i64));
+    _zag_print(" pure_fns=");
+    _zag_print(_zag_i64_to_str(rep.proven_pure_fns as i64));
+    _zag_print(" noalloc_fns=");
+    _zag_print(_zag_i64_to_str(rep.proven_noalloc_fns as i64));
+    _zag_print(" adaptive_hooks=");
+    _zag_print(_zag_i64_to_str(rep.adaptive_hooks_emitted as i64));
+    _zag_print(" confidence_bps=");
+    _zag_println(_zag_i64_to_str(rep.confidence_bps as i64));
+    mig_report_free(&rep);
+    if (wr < 0) { return 3; }
+    return 0;
+}
+
+fn zmt_run_cli_deps() i32 {
+    if (_zag_argc() < 4) {
+        _zag_println("ERR usage: --deps <py|c|js> <in_file>");
+        return 1;
+    }
+    let lang: i32 = zmt_parse_lang(_zag_arg(2));
+    let in_path: []u8 = _zag_arg(3);
+    let src: []u8 = _zag_read_file(in_path);
+    if (src.len < 0) { return 2; }
+    let m: MigDepManifest = mig_discover_dependencies(src, lang);
+    _zag_print("DEP_MANIFEST total=");
+    _zag_print(_zag_i64_to_str(m.deps.len as i64));
+    _zag_print(" app_logic=");
+    _zag_print(_zag_i64_to_str(m.app_logic_count as i64));
+    _zag_print(" external_lib=");
+    _zag_print(_zag_i64_to_str(m.external_lib_count as i64));
+    _zag_print(" os_driver=");
+    _zag_print(_zag_i64_to_str(m.os_driver_count as i64));
+    _zag_print(" browser_runtime=");
+    _zag_print(_zag_i64_to_str(m.browser_runtime_count as i64));
+    _zag_print(" asset_config=");
+    _zag_print(_zag_i64_to_str(m.asset_config_count as i64));
+    _zag_print(" skipped_private_refs=");
+    _zag_println(_zag_i64_to_str(m.skipped_private_refs as i64));
+    mig_dep_manifest_free(&m);
+    return 0;
+}
+
+fn zmt_run_cli_recover_elf() i32 {
+    if (_zag_argc() < 6) {
+        _zag_println("ERR usage: --recover-elf <1|2> <elf_file> <sym|*> <out_file> [--emit-harness]");
+        return 1;
+    }
+    let level: i32 = zmt_parse_level(_zag_arg(2));
+    let elf_path: []u8 = _zag_arg(3);
+    let sym_name: []u8 = _zag_arg(4);
+    let out_path: []u8 = _zag_arg(5);
+    let harness: i32 = 0;
+    if (_zag_argc() >= 7 && @strEq(_zag_arg(6), "--emit-harness")) { harness = 1; }
+    let bytes: []u8 = _zag_read_file(elf_path);
+    if (bytes.len < 64) {
+        _zag_println("ERR cannot read ELF64 file");
+        return 2;
+    }
+    let res: BinRecoveryResult = bin_recover_elf64(bytes, sym_name, level, harness);
+    let wr: i32 = _zag_write_file(out_path, res.emitted_code.data[0..res.emitted_code.len]);
+    _zag_print("ELF_RECOVERY_RESULT valid=");
+    _zag_print(_zag_i64_to_str(res.elf_valid as i64));
+    _zag_print(" machine=");
+    _zag_print(_zag_i64_to_str(res.e_machine as i64));
+    _zag_print(" text_off=");
+    _zag_print(_zag_i64_to_str(res.text_offset as i64));
+    _zag_print(" text_size=");
+    _zag_print(_zag_i64_to_str(res.text_size as i64));
+    _zag_print(" sym_found=");
+    _zag_print(_zag_i64_to_str(res.sym_found as i64));
+    _zag_print(" code_size=");
+    _zag_print(_zag_i64_to_str(res.code_size as i64));
+    _zag_print(" insns=");
+    _zag_print(_zag_i64_to_str(res.insns_decoded as i64));
+    _zag_print(" blocks=");
+    _zag_print(_zag_i64_to_str(res.blocks_built as i64));
+    _zag_print(" unknown=");
+    _zag_print(_zag_i64_to_str(res.unknown_opcodes as i64));
+    _zag_print(" level=");
+    _zag_print(mig_level_name(res.target_level));
+    _zag_print(" confidence_bps=");
+    _zag_println(_zag_i64_to_str(res.confidence_bps as i64));
+    bin_result_free(&res);
+    if (wr < 0) { return 3; }
+    return 0;
+}
+
+fn main() i32 {
+    let argc: i32 = _zag_argc();
+    if (argc >= 2) {
+        if (@strEq(_zag_arg(1), "--migrate")) { return zmt_run_cli_migrate(); }
+        if (@strEq(_zag_arg(1), "--deps")) { return zmt_run_cli_deps(); }
+        if (@strEq(_zag_arg(1), "--recover-elf")) { return zmt_run_cli_recover_elf(); }
+    }
+
+    let passes: i32 = 0;
+    let fails: i32 = 0;
+
+    // ── 1. Python Migration across ALL 4 Levels ──────────────────────────────
+    let py_src: []u8 = "def mix_step(acc, val, salt):\n    if val > 20:\n        acc = (acc * 3 + val) ^ salt\n    else:\n        acc = acc + (val << 1)\n    return acc & 65535\n\ndef weighted_sum(arr, n):\n    total = 0\n    for i in range(n):\n        total = mix_step(total, arr[i], i + 7)\n    return total\n\ndef main():\n    data = [10, 25, 40, 5]\n    print(weighted_sum(data, 4))\n";
+
+    let r_py1: MigrationReport = mig_migrate_source(py_src, LANG_PYTHON(), MIG_L1_RAW());
+    zmt_check((r_py1.functions_migrated == 3 && r_py1.unresolved_count == 0) as i32,
+        "Python L1 migrated 3 functions with 0 unresolved", &passes, &fails);
+    zmt_check((zmt_buf_contains(&r_py1.emitted_code, "RAW_STMT") == 1 &&
+               zmt_buf_contains(&r_py1.emitted_code, "// UNCERTAIN:") == 1 &&
+               r_py1.uncertain_markers_emitted >= 2) as i32,
+        "Python L1 emitted RAW_STMT and UNCERTAIN dynamic-type markers", &passes, &fails);
+    mig_report_free(&r_py1);
+
+    let r_py2: MigrationReport = mig_migrate_source(py_src, LANG_PYTHON(), MIG_L2_STRUCTURED());
+    zmt_check((r_py2.functions_migrated == 3 && r_py2.confidence_bps == 10000 &&
+               zmt_buf_contains(&r_py2.emitted_code, "while (i < n)") == 1 &&
+               zmt_buf_contains(&r_py2.emitted_code, "arr: *i64") == 1) as i32,
+        "Python L2 recovered structured while-loop, *i64 array param, 100% confidence", &passes, &fails);
+    mig_report_free(&r_py2);
+
+    let r_py3: MigrationReport = mig_migrate_source(py_src, LANG_PYTHON(), MIG_L3_IDIOMATIC());
+    zmt_check((r_py3.proven_pure_fns == 1 && r_py3.proven_noalloc_fns == 2 &&
+               zmt_buf_contains(&r_py3.emitted_code, "@pure @noalloc") == 1) as i32,
+        "Python L3 proved @pure @noalloc on mix_step and @noalloc on weighted_sum", &passes, &fails);
+    mig_report_free(&r_py3);
+
+    let r_py4: MigrationReport = mig_migrate_source(py_src, LANG_PYTHON(), MIG_L4_ADAPTIVE());
+    zmt_check((r_py4.adaptive_hooks_emitted == 2 &&
+               zmt_buf_contains(&r_py4.emitted_code, "@spec complexity_class: O(N)") == 1 &&
+               zmt_buf_contains(&r_py4.emitted_code, "weighted_sum_adaptive(1,") == 1) as i32,
+        "Python L4 emitted @spec annotations and adaptive workload-specialization hooks", &passes, &fails);
+    mig_report_free(&r_py4);
+
+    // ── 2. C Migration across Levels 2, 3, 4 ─────────────────────────────────
+    let c_src: []u8 = "#include <stdio.h>\nlong long fold_bits(long long x, long long y) {\n    long long r = (x * 5) ^ (y >> 1);\n    if (r < 0) { r = 0 - r; }\n    return r;\n}\nint main(void) {\n    long long vals[] = {12, 34, 56};\n    long long acc = 0;\n    for (long long i = 0; i < 3; i++) { acc += fold_bits(vals[i], i); }\n    printf(\"%lld\\n\", acc);\n    return 0;\n}\n";
+
+    let r_c3: MigrationReport = mig_migrate_source(c_src, LANG_C(), MIG_L3_IDIOMATIC());
+    zmt_check((r_c3.functions_migrated == 2 && r_c3.unresolved_count == 0 &&
+               r_c3.proven_pure_fns == 1 &&
+               zmt_buf_contains(&r_c3.emitted_code, "_zag_free(_raw_vals as *i8)") == 1) as i32,
+        "C L3 migrated 2 functions, proved @pure @noalloc, emitted paired _zag_free", &passes, &fails);
+    mig_report_free(&r_c3);
+
+    // ── 3. JS/TS Migration & camelCase -> snake_case Idiomatic Normalization ─
+    let js_src: []u8 = "function computeFoldStep(accVal: number, itemVal: number): number {\n    let nextVal: number = (accVal * 7 + itemVal) ^ 15;\n    return nextVal & 1023;\n}\nfunction main() {\n    let items = [3, 9, 27];\n    let s = 0;\n    for (let idx = 0; idx < 3; idx++) { s = computeFoldStep(s, items[idx]); }\n    console.log(s);\n}\n";
+
+    let r_js3: MigrationReport = mig_migrate_source(js_src, LANG_JS_TS(), MIG_L3_IDIOMATIC());
+    zmt_check((r_js3.functions_migrated == 2 && r_js3.unresolved_count == 0 &&
+               zmt_buf_contains(&r_js3.emitted_code, "fn compute_fold_step(acc_val: i64, item_val: i64) i64 @pure @noalloc") == 1 &&
+               zmt_buf_contains(&r_js3.emitted_code, "compute_fold_step(s, items[") == 1) as i32,
+        "JS/TS L3 normalized camelCase -> snake_case across decls & calls + proved @pure", &passes, &fails);
+    mig_report_free(&r_js3);
+
+    // ── 4. Negative Tests: Unsupported Constructs NEVER Silently Dropped! ────
+    let py_bad: []u8 = "import numpy\nasync def fetch_remote(x):\n    return await x\ndef risky(a):\n    y = eval(\"a + 1\")\n    z = __import__(\"os\")\n    return a + 2\n";
+
+    let r_pybad: MigrationReport = mig_migrate_source(py_bad, LANG_PYTHON(), MIG_L3_IDIOMATIC());
+    zmt_check((r_pybad.unresolved_count >= 4 &&
+               r_pybad.confidence_bps < 7800 &&
+               r_pybad.proven_pure_fns == 0 &&
+               zmt_buf_contains(&r_pybad.emitted_code, "// UNRESOLVED_MIGRATION:") == 1 &&
+               zmt_buf_contains(&r_pybad.emitted_code, "dynamic_eval_or_exec_unsupported") == 1 &&
+               zmt_buf_contains(&r_pybad.emitted_code, "async_await_concurrency") == 1) as i32,
+        "Python negative test preserved all unsupported constructs without silent drop & lowered confidence", &passes, &fails);
+    mig_report_free(&r_pybad);
+
+    let c_bad: []u8 = "#include <dlfcn.h>\nlong long f(long long n) {\n    long long p = malloc(n);\n    dlopen(\"libfoo.so\", 1);\n    return n;\n}\n";
+
+    let r_cbad: MigrationReport = mig_migrate_source(c_bad, LANG_C(), MIG_L2_STRUCTURED());
+    zmt_check((r_cbad.unresolved_count >= 3 &&
+               r_cbad.confidence_bps < 7800 &&
+               zmt_buf_contains(&r_cbad.emitted_code, "manual_malloc_free_or_ffi_dlopen") == 1) as i32,
+        "C negative test flagged #include <dlfcn.h>, malloc, and dlopen with exact lines", &passes, &fails);
+    mig_report_free(&r_cbad);
+
+    let js_bad: []u8 = "function uiUpdate(x) {\n    let el = document.querySelector(\"#app\");\n    let v = eval(\"x * 2\");\n    return x;\n}\n";
+
+    let r_jsbad: MigrationReport = mig_migrate_source(js_bad, LANG_JS_TS(), MIG_L4_ADAPTIVE());
+    zmt_check((r_jsbad.unresolved_count >= 2 &&
+               r_jsbad.adaptive_hooks_emitted == 0 &&
+               r_jsbad.confidence_bps < 7800 &&
+               zmt_buf_contains(&r_jsbad.emitted_code, "PARTIAL_UNRESOLVED") == 1 &&
+               zmt_buf_contains(&r_jsbad.emitted_code, "browser_dom_or_web_api") == 1) as i32,
+        "JS negative test flagged DOM + eval and refused false L4 VERIFIED_COMPLETE", &passes, &fails);
+    mig_report_free(&r_jsbad);
+
+    // ── 5. Dependency Manifest Discovery & Strict Privacy/Secret Refusal ─────
+    let dep_src: []u8 = "import './local_math'\nimport 'lodash'\nconst dev = '/dev/dri/renderD128';\nconst ui = document.getElementById('root');\nconst cfg = 'settings/app.json';\nconst font = 'assets/inter.woff2';\nconst css = 'styles/theme.css';\nconst secret_file = '/home/alice/.ssh/id_rsa';\nconst env_file = '.env';\nconst tok = process.env.API_KEY_SECRET;\n";
+
+    let dm: MigDepManifest = mig_discover_dependencies(dep_src, LANG_JS_TS());
+    zmt_check((dm.app_logic_count >= 1 &&
+               dm.external_lib_count >= 1 &&
+               dm.os_driver_count >= 1 &&
+               dm.browser_runtime_count >= 1 &&
+               dm.asset_config_count >= 3) as i32,
+        "Dependency discovery classified all 5 categories accurately", &passes, &fails);
+    zmt_check((dm.skipped_private_refs >= 3) as i32,
+        "Dependency discovery strictly refused/redacted private files & secret env vars", &passes, &fails);
+    // Double-check no recorded dependency entry leaks .ssh, id_rsa, .env, or secret
+    let leaked: i32 = 0;
+    let di: i32 = 0;
+    while (di < dm.deps.len) {
+        let d: MigDependency = dm.deps.data[di];
+        if (mig_is_private_or_secret(dep_src, d.name_start, d.name_end) == 1) {
+            leaked = 1;
+        }
+        di = di + 1;
+    }
+    zmt_check((leaked == 0) as i32,
+        "Zero credential or private file references entered MigDepManifest", &passes, &fails);
+    mig_dep_manifest_free(&dm);
+
+    // ── 6. Authorized ELF64 / x86-64 Binary Recovery Self-Tests ──────────────
+    let elf_clean: ArrayList[u8] = zmt_build_synth_elf64(0);
+    let br1: BinRecoveryResult = bin_recover_elf64(elf_clean.data[0..elf_clean.len], "synth_kernel", MIG_L1_RAW(), 0);
+    zmt_check((br1.elf_valid == 1 && br1.e_machine == 62 && br1.text_offset == 128 &&
+               br1.insns_decoded == 8 && br1.blocks_built == 1 && br1.unknown_opcodes == 0 &&
+               br1.confidence_bps == 10000 &&
+               zmt_buf_contains(&br1.emitted_code, "Level 1 Raw Zag") == 1 &&
+               zmt_buf_contains(&br1.emitted_code, "r[0] = r[0] * 3") == 1) as i32,
+        "ELF64 L1 Raw recovery parsed header/text and lifted all 8 x86-64 instructions", &passes, &fails);
+    bin_result_free(&br1);
+
+    let br2: BinRecoveryResult = bin_recover_elf64(elf_clean.data[0..elf_clean.len], "synth_kernel", MIG_L2_STRUCTURED(), 0);
+    zmt_check((br2.elf_valid == 1 && br2.unknown_opcodes == 0 && br2.confidence_bps == 10000 &&
+               zmt_buf_contains(&br2.emitted_code, "fn synth_kernel(arg0: i64, arg1: i64) i64 @pure @noalloc") == 1 &&
+               zmt_buf_contains(&br2.emitted_code, "v_rax = v_rax * 3;") == 1 &&
+               zmt_buf_contains(&br2.emitted_code, "return v_rax;") == 1) as i32,
+        "ELF64 L2 Structured recovery lifted clean @pure @noalloc Zag function", &passes, &fails);
+    bin_result_free(&br2);
+    free[u8](&elf_clean);
+
+    // Negative ELF64 test with unknown opcodes (0x0f 0x0b ud2 + 0xf1) -> UNCERTAIN, never dropped!
+    let elf_unk: ArrayList[u8] = zmt_build_synth_elf64(1);
+    let br_unk: BinRecoveryResult = bin_recover_elf64(elf_unk.data[0..elf_unk.len], "synth_unk", MIG_L2_STRUCTURED(), 0);
+    zmt_check((br_unk.elf_valid == 1 && br_unk.unknown_opcodes == 2 &&
+               br_unk.confidence_bps < 7500 &&
+               zmt_buf_contains(&br_unk.emitted_code, "// UNCERTAIN: unknown x86-64 opcode 0x0b") == 1 &&
+               zmt_buf_contains(&br_unk.emitted_code, "// UNCERTAIN: unknown x86-64 opcode 0xf1") == 1) as i32,
+        "ELF64 negative test preserved unknown opcodes as UNCERTAIN & lowered confidence", &passes, &fails);
+    bin_result_free(&br_unk);
+    free[u8](&elf_unk);
+
+    _zag_print("zag_migrate_test: pass=");
+    _zag_print(_zag_i64_to_str(passes as i64));
+    _zag_print(" fail=");
+    _zag_println(_zag_i64_to_str(fails as i64));
+    return fails;
+}

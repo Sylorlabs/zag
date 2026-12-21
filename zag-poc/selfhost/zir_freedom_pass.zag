@@ -943,21 +943,19 @@ fn zfp_eval_mul_dag_ma(mul_dag: MulDag, reach: ArrayList[i32], arch: MicroarchPr
 }
 
 // Evaluates a ZIR block under Wave 8C's microarchitectural model in bounded
-// 32-op chunks so compile-time complexity stays linear even on large functions.
+// 128-compute-op chunks (excluding 0-cycle arith.constant / func.return ops) so
+// expanding a single multiply into shifts/adds never artificially splits a block
+// into extra chunks and compile-time complexity stays linear on large functions.
 fn zfp_block_microarch_mcyc(blk: ZBlock, arch: MicroarchProfile) i64 {
     let total_mcyc: i64 = 0;
     let n: i32 = blk.ops.len;
-    let chunk_start: i32 = 0;
-    while (chunk_start < n) {
-        let chunk_end: i32 = chunk_start + 32;
-        if (chunk_end > n) { chunk_end = n; }
-
+    let i: i32 = 0;
+    while (i < n) {
         let dag: MaDag = ma_dag_new(4096, 1);
-        let ssa_map: map.StringMap[i32] = map.make[i32](64);
+        let ssa_map: map.StringMap[i32] = map.make[i32](128);
         let compute_nodes: i32 = 0;
 
-        let i: i32 = chunk_start;
-        while (i < chunk_end) {
+        while (i < n && compute_nodes < 128) {
             let op: ZOp = blk.ops.data[i];
             if (!@strEq(op.name, "arith.constant") && !@strEq(op.name, "func.return") && op.regions.len == 0) {
                 let wbits: i32 = 64;
@@ -987,7 +985,7 @@ fn zfp_block_microarch_mcyc(blk: ZBlock, arch: MicroarchProfile) i64 {
                     }
                 }
                 let opc: i32 = zfp_zir_op_to_ma_opcode(op.name);
-                let is_out: i32 = (i + 1 == chunk_end) as i32;
+                let is_out: i32 = (i + 1 == n || compute_nodes + 1 == 128) as i32;
                 let nid: i32 = ma_dag_add_op(&dag, opc, op0_id, op1_id, wbits, is_out);
                 compute_nodes = compute_nodes + 1;
                 if (op.results.len > 0 && op.results.data[0].name.len > 0) {
@@ -1015,9 +1013,86 @@ fn zfp_block_microarch_mcyc(blk: ZBlock, arch: MicroarchProfile) i64 {
         }
         map.free[i32](&ssa_map);
         ma_dag_free(&dag);
-        chunk_start = chunk_end;
     }
     return total_mcyc;
+}
+
+// Fast O(N) zero-allocation structural semantic identity hash for ZIR modules.
+// Avoids allocating and concatenating full MLIR strings twice per optimization
+// pass while still binding every function, op, operand, result, and attribute.
+fn zfp_hash_mix_str(acc: i64, s: []u8) i64 {
+    let h: i64 = zfp_hash_mix_i64(acc, s.len as i64);
+    let i: i32 = 0;
+    while (i < s.len) {
+        h = zfp_hash_mix_i64(h, (s[i] as i64) & 255);
+        i = i + 1;
+    }
+    return h;
+}
+
+fn zfp_fast_block_identity(blk: ZBlock, h1: *i64, h2: *i64, bytes: *i64) void {
+    h1.* = zfp_hash_mix_i64(h1.*, blk.ops.len as i64);
+    h2.* = zfp_hash_mix_i64(h2.*, (blk.ops.len as i64) * 17 + 3);
+    let i: i32 = 0;
+    while (i < blk.ops.len) {
+        let op: ZOp = blk.ops.data[i];
+        h1.* = zfp_hash_mix_str(h1.*, op.name);
+        h2.* = zfp_hash_mix_i64(h2.*, (op.results.len as i64) * 31 + (op.operands.len as i64));
+        bytes.* = bytes.* + (op.name.len as i64) + 8;
+        let ri: i32 = 0;
+        while (ri < op.results.len) {
+            h1.* = zfp_hash_mix_str(h1.*, op.results.data[ri].name);
+            h2.* = zfp_hash_mix_str(h2.*, op.results.data[ri].ty);
+            bytes.* = bytes.* + (op.results.data[ri].name.len as i64);
+            ri = ri + 1;
+        }
+        let oi: i32 = 0;
+        while (oi < op.operands.len) {
+            h2.* = zfp_hash_mix_str(h2.*, op.operands.data[oi].name);
+            bytes.* = bytes.* + (op.operands.data[oi].name.len as i64);
+            oi = oi + 1;
+        }
+        let ai: i32 = 0;
+        while (ai < op.attrs.len) {
+            h1.* = zfp_hash_mix_str(h1.*, op.attrs.data[ai].key);
+            h2.* = zfp_hash_mix_str(h2.*, op.attrs.data[ai].val);
+            bytes.* = bytes.* + (op.attrs.data[ai].val.len as i64);
+            ai = ai + 1;
+        }
+        let gi: i32 = 0;
+        while (gi < op.regions.len) {
+            let reg: ZRegion = op.regions.data[gi];
+            let bi: i32 = 0;
+            while (bi < reg.blocks.len) {
+                zfp_fast_block_identity(reg.blocks.data[bi], h1, h2, bytes);
+                bi = bi + 1;
+            }
+            gi = gi + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn zfp_fast_module_identity(m: ZModule) ZirSemanticIdentity {
+    let h1: i64 = 146959810;
+    let h2: i64 = 216613626;
+    let bytes: i64 = 0;
+    h1 = zfp_hash_mix_i64(h1, m.funcs.len as i64);
+    let fi: i32 = 0;
+    while (fi < m.funcs.len) {
+        let f: ZFunc = m.funcs.data[fi];
+        h1 = zfp_hash_mix_str(h1, f.name);
+        h2 = zfp_hash_mix_str(h2, f.ret);
+        bytes = bytes + (f.name.len as i64) + (f.ret.len as i64) + 16;
+        let pi: i32 = 0;
+        while (pi < f.params.len) {
+            h2 = zfp_hash_mix_str(h2, f.params.data[pi].name);
+            pi = pi + 1;
+        }
+        zfp_fast_block_identity(f.body, &h1, &h2, &bytes);
+        fi = fi + 1;
+    }
+    return ZirSemanticIdentity{ .first = h1, .second = h2, .bytes = bytes };
 }
 
 fn zfp_module_microarch_mcyc(m: ZModule, arch: MicroarchProfile) i64 {
@@ -1763,7 +1838,7 @@ fn zfp_optimize_module_with_policy(raw: ZModule, arch_id: i32, reject_mask: i32)
 
     let ma_before: i64 = zfp_module_microarch_mcyc(raw, arch);
 
-    let before_id: ZirSemanticIdentity = zir_semantic_identity(raw);
+    let before_id: ZirSemanticIdentity = zfp_fast_module_identity(raw);
     let digest: i64 = 216613626;
     digest = zfp_hash_mix_i64(digest, before_id.first);
     digest = zfp_hash_mix_i64(digest, before_id.second);
@@ -1820,7 +1895,7 @@ fn zfp_optimize_module_with_policy(raw: ZModule, arch_id: i32, reject_mask: i32)
         return zfp_fallback_result(raw, ops_before, before_cost, ma_before, arch.arch_id, post_rej);
     }
 
-    let after_id: ZirSemanticIdentity = zir_semantic_identity(opt);
+    let after_id: ZirSemanticIdentity = zfp_fast_module_identity(opt);
     let spec_ok: i32 = zfp_verify_spec_proof(
         before_id, after_id, derived_rewrites, supplied_rewrites, &digest
     );

@@ -584,11 +584,9 @@ check_wave10c_rattle_equiv() {
     [ -f docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md ] || { echo "missing docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md"; return 1; }
     [ -f benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh ] || { echo "missing benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh"; return 1; }
 
-    # PR #85 benchmark-integrity regression gate (rejects failed warm compiles
-    # and absent Rattle runtime rows before running the real harness).
-    if [ -f tests/test_wave10c_reporting.sh ]; then
-        bash tests/test_wave10c_reporting.sh || return 1
-    fi
+    # PR #85 benchmark-integrity regression gate (fail-closed: must exist & pass).
+    [ -f tests/test_wave10c_reporting.sh ] || { echo "missing tests/test_wave10c_reporting.sh"; return 1; }
+    bash tests/test_wave10c_reporting.sh || return 1
 
     mkdir -p "$TMP_DIR/wave10c"
     local h2h_out=""
@@ -620,7 +618,7 @@ check_wave10c_rattle_equiv() {
     fi
 }
 
-# ── Wave 11: Independent Discovery, Structure, KB, 200-Problem Eval, Calibration & DX ──
+# ── Wave 11 & Wave 12: Honest Discovery, Beyond-Template Algorithms, Adaptive Exec, Migration & Real Apps ──
 
 check_wave11_struct_kb() {
     [ -f tests/run_wave11_struct_kb.sh ] || { echo "missing tests/run_wave11_struct_kb.sh"; return 1; }
@@ -647,11 +645,31 @@ check_wave11_real_apps_dx() {
     ZNC="$ZNC" bash tests/run_wave11_real_apps_dx.sh
 }
 
+check_wave12_algo_discover() {
+    [ -f tests/run_wave12_algo_discover.sh ] || { echo "missing tests/run_wave12_algo_discover.sh"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave12_algo_discover.sh
+}
+
+check_wave12_adaptive_cap() {
+    [ -f tests/run_wave12_adaptive_cap.sh ] || { echo "missing tests/run_wave12_adaptive_cap.sh"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave12_adaptive_cap.sh
+}
+
+check_wave12_migration() {
+    [ -f tests/run_wave12_migration.sh ] || { echo "missing tests/run_wave12_migration.sh"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave12_migration.sh
+}
+
+check_wave12_prism_and_calib() {
+    [ -f tests/run_wave12_prism_and_calib.sh ] || { echo "missing tests/run_wave12_prism_and_calib.sh"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave12_prism_and_calib.sh
+}
+
 # ═════════════════════════════════════════════════════════════════════════════
-# Execute Full Freedom-Space & Wave 5–11 CI Scorecard
+# Execute Full Freedom-Space & Wave 5–12 CI Scorecard (All Gates Fail-Closed)
 # ═════════════════════════════════════════════════════════════════════════════
 
-echo "── Freedom-Space & Wave 5–11 executable CI gate ($ZNC) ──"
+echo "── Freedom-Space & Wave 5–12 executable CI gate ($ZNC) ──"
 
 run_component "Wave 5A: Freedom-Space E-Graph Core & Proof Verifier" check_wave5a_egraph
 run_component "Wave 5B: Algorithm & Representation Discovery Engine" check_wave5b_algo_synth
@@ -675,73 +693,31 @@ run_component "Wave 6B: Unseen Telemetry Fusion (unseen_telemetry_fusion.zag)" c
 run_component "Wave 6B: Unseen Packet Filter (unseen_packet_filter.zag)" check_wave6b_packet_filter
 run_component "Wave 6B: Unseen Stencil Adapt (unseen_stencil_adapt.zag)" check_wave6b_stencil
 run_component "Wave 6B: Unseen Workloads Unified Proof Bundle" check_wave6b_proof_bundle
-if [ -f tests/freedom_unseen_workloads_test.zag ]; then
-    run_component "Wave 6B: Unified Unseen Workloads Test" \
-        compile_and_run_zag "freedom_unseen_workloads_test" "tests/freedom_unseen_workloads_test.zag" "" --no-analyze
-fi
+run_component "Wave 6B: Unified Unseen Workloads Test" \
+    compile_and_run_zag "freedom_unseen_workloads_test" "tests/freedom_unseen_workloads_test.zag" "" --no-analyze
 
 run_component "Wave 7A: Performance-First Freedom-Space ZIR Pass" check_wave7a_zir_freedom_pass
 run_component "Wave 8B: Constructive Zero-Rule Derivation Engine" check_wave8b_derive
 run_component "Wave 8C: Microarchitectural Performance-First Cost Model" check_wave8c_microarch
 run_component "Wave 8D: Compositional Spec-to-Impl Synthesis & Proof Kernel" check_wave8d_spec_synth
 
-if [ -f tests/run_freedom_integration.sh ]; then
-    run_component_verbose "Wave 9A: Live Ordinary-Compilation Freedom Integration" check_wave9a_integration
-elif [ "${ZAG_REQUIRE_FREEDOM_INTEGRATION:-0}" = "1" ]; then
-    echo "  XX  Wave 9A: tests/run_freedom_integration.sh missing (required)" >&2
-    FAIL=$((FAIL + 1))
-else
-    echo "  --  Wave 9A: tests/run_freedom_integration.sh not present yet (auto-enabled once Wave 9A lands)"
-    SKIP=$((SKIP + 1))
-fi
-
+# All Wave 9–12 suites are mandatory and fail closed if any script or artifact is missing.
+run_component_verbose "Wave 9A: Live Ordinary-Compilation Freedom Integration" check_wave9a_integration
 run_component_verbose "Wave 9A+: znc --freedom-report Precise Telemetry Contract" check_wave9a_freedom_report_telemetry
+run_component_verbose "Wave 10A/11A (wave10a_ablation): Unbiased 20-Problem Ablation, 7-Category Taxonomy & Hardware Timing" check_wave10a_ablation
+run_component_verbose "Wave 10B/11B (wave10b_synergy): Mechanism-Independent 32-Config Synergy & Hardware Timing" check_wave10b_synergy
+run_component_verbose "Wave 10C-v2 (wave10c_rattle_equiv): PR #85 Integrity Gate, Live Rattle Auto-Build & Fail-Closed Verdict" check_wave10c_rattle_equiv
 
-if [ -f tests/run_wave10_ablation.sh ]; then
-    run_component_verbose "Wave 10A/11A (wave10a_ablation): Unbiased 20-Problem Ablation, 7-Category Taxonomy & Hardware Timing" check_wave10a_ablation
-elif [ "${ZAG_REQUIRE_WAVE10:-0}" = "1" ]; then
-    echo "  XX  Wave 10A/11A: tests/run_wave10_ablation.sh missing (required)" >&2
-    FAIL=$((FAIL + 1))
-else
-    echo "  --  Wave 10A/11A: tests/run_wave10_ablation.sh not present"
-    SKIP=$((SKIP + 1))
-fi
+run_component_verbose "Wave 11C (wave11c_struct_kb): Autonomous Structure Discovery & Reusable Verified Math KB" check_wave11_struct_kb
+run_component_verbose "Wave 11D/12A (wave11d_eval200): Honest Blind-Spec 204-Problem Eval, Mutation-Catching Verifier & SHA-256 Freeze" check_wave11_eval200
+run_component_verbose "Wave 11E-1 (wave11e_controlled_opt): Same-Source Controlled Optimization & ELF/Runtime Proof" check_wave11_controlled_opt
+run_component_verbose "Wave 11E-2 (wave11e_hw_calibration): Microarchitectural Cost Model Empirical Calibration" check_wave11_hw_calibration
+run_component_verbose "Wave 11E-3 (wave11e_real_apps_dx): Spec-Driven App, Real DX Controls & Unfamiliar App Generalization" check_wave11_real_apps_dx
 
-if [ -f tests/run_wave10_synergy.sh ]; then
-    run_component_verbose "Wave 10B/11B (wave10b_synergy): Mechanism-Independent 32-Config Synergy & Hardware Timing" check_wave10b_synergy
-elif [ "${ZAG_REQUIRE_WAVE10:-0}" = "1" ]; then
-    echo "  XX  Wave 10B/11B: tests/run_wave10_synergy.sh missing (required)" >&2
-    FAIL=$((FAIL + 1))
-else
-    echo "  --  Wave 10B/11B: tests/run_wave10_synergy.sh not present"
-    SKIP=$((SKIP + 1))
-fi
-
-if [ -f benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh ]; then
-    run_component_verbose "Wave 10C-v2 (wave10c_rattle_equiv): PR #85 Integrity Gate, Live Rattle Auto-Build & Fail-Closed Verdict" check_wave10c_rattle_equiv
-elif [ "${ZAG_REQUIRE_WAVE10:-0}" = "1" ]; then
-    echo "  XX  Wave 10C-v2: benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh missing (required)" >&2
-    FAIL=$((FAIL + 1))
-else
-    echo "  --  Wave 10C-v2: benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh not present"
-    SKIP=$((SKIP + 1))
-fi
-
-if [ -f tests/run_wave11_struct_kb.sh ]; then
-    run_component_verbose "Wave 11C (wave11c_struct_kb): Autonomous Structure Discovery & Reusable Verified Math KB" check_wave11_struct_kb
-fi
-if [ -f tests/run_wave11_eval200.sh ]; then
-    run_component_verbose "Wave 11D (wave11d_eval200): 204-Problem Evaluation across 17 Domains (Dev vs Frozen Held-Out)" check_wave11_eval200
-fi
-if [ -f tests/run_wave11_controlled_opt.sh ]; then
-    run_component_verbose "Wave 11E-1 (wave11e_controlled_opt): Same-Source Controlled Optimization & ELF/Runtime Proof" check_wave11_controlled_opt
-fi
-if [ -f tests/run_wave11_hw_calibration.sh ]; then
-    run_component_verbose "Wave 11E-2 (wave11e_hw_calibration): Microarchitectural Cost Model Empirical Calibration" check_wave11_hw_calibration
-fi
-if [ -f tests/run_wave11_real_apps_dx.sh ]; then
-    run_component_verbose "Wave 11E-3 (wave11e_real_apps_dx): Spec-Driven App, Real DX Controls & Unfamiliar App Generalization" check_wave11_real_apps_dx
-fi
+run_component_verbose "Wave 12B (wave12b_algo_discover): 7-Tier Beyond-Template Algorithm Discovery & Lower Bounds" check_wave12_algo_discover
+run_component_verbose "Wave 12C (wave12c_adaptive_cap): ZAE1 Portable Adaptive Exec, Anonymous Capability Dispatch & Whole-App Scheduler" check_wave12_adaptive_cap
+run_component_verbose "Wave 12D (wave12d_migration): 4-Level Source Migration & Authorized ELF64 Binary Recovery" check_wave12_migration
+run_component_verbose "Wave 12E (wave12e_prism_calib): Physical OoO MLP Calibration v2 & Isolated PrismStudio Photonic CAD Demo" check_wave12_prism_and_calib
 
 echo "════ freedom-ci-gate pass=$PASS fail=$FAIL skip=$SKIP ════"
 [ "$FAIL" -eq 0 ]
