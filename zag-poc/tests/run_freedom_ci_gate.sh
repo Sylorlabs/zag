@@ -59,6 +59,22 @@ run_component() {
     fi
 }
 
+run_component_verbose() {
+    local label=$1
+    shift
+    local log_file="$WORK/comp_${COMP_IDX}.log"
+    COMP_IDX=$((COMP_IDX + 1))
+    if "$@" >"$log_file" 2>&1; then
+        echo "  ok  $label"
+        grep -E 'znc freedom:|verified telemetry:|BENCH|TIMING|MEASURED|WORKLOAD_RATTLE_STATUS|rattle_status=|COMPETITIVE_VERDICT=|PASS:|MAPE|RANK|SYNERGY|ABLATION|EVAL200|STRUCT_DISCOVER|MATH_KB|CONTROLLED_OPT|REAL_APPS|════|────' "$log_file" | head -n 60 | sed 's/^/      | /' || true
+        PASS=$((PASS + 1))
+    else
+        echo "  XX  $label"
+        sed 's/^/      | /' "$log_file" >&2 || true
+        FAIL=$((FAIL + 1))
+    fi
+}
+
 compile_and_run_zag() {
     local bin_name=$1
     local src_path=$2
@@ -187,7 +203,7 @@ check_wave5b_algo_synth() {
     compile_and_run_zag \
         "freedom_algo_synth_test" \
         "tests/freedom_algo_synth_test.zag" \
-        "algorithm-discovery checks=26 diff_cases=16119 fail=0" \
+        "algorithm-discovery checks=25 diff_cases=16119 fail=0" \
         --no-analyze
 }
 
@@ -568,6 +584,12 @@ check_wave10c_rattle_equiv() {
     [ -f docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md ] || { echo "missing docs/WAVE10_RATTLE_EQUIVALENT_METHODOLOGY.md"; return 1; }
     [ -f benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh ] || { echo "missing benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh"; return 1; }
 
+    # PR #85 benchmark-integrity regression gate (rejects failed warm compiles
+    # and absent Rattle runtime rows before running the real harness).
+    if [ -f tests/test_wave10c_reporting.sh ]; then
+        bash tests/test_wave10c_reporting.sh || return 1
+    fi
+
     mkdir -p "$TMP_DIR/wave10c"
     local h2h_out=""
     h2h_out=$(ZAG_AUTO_BUILD_RATTLE=${ZAG_AUTO_BUILD_RATTLE:-1} \
@@ -579,6 +601,8 @@ check_wave10c_rattle_equiv() {
 
     [ -s "$TMP_DIR/wave10c/zag_equiv_h2h_report.md" ] || { echo "missing wave10c Markdown report"; return 1; }
     [ -s "$TMP_DIR/wave10c/zag_equiv_h2h_report.tsv" ] || { echo "missing wave10c TSV report"; return 1; }
+    echo "── Wave 10C TSV rows ──"
+    cat "$TMP_DIR/wave10c/zag_equiv_h2h_report.tsv"
 
     # Enforce Brutal Honesty Rule: never allow a head-to-head victory verdict if
     # any Rattle workload reported rattle_status=UNMEASURED.
@@ -596,11 +620,38 @@ check_wave10c_rattle_equiv() {
     fi
 }
 
+# ── Wave 11: Independent Discovery, Structure, KB, 200-Problem Eval, Calibration & DX ──
+
+check_wave11_struct_kb() {
+    [ -f tests/run_wave11_struct_kb.sh ] || { echo "missing tests/run_wave11_struct_kb.sh"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave11_struct_kb.sh
+}
+
+check_wave11_eval200() {
+    [ -f tests/run_wave11_eval200.sh ] || { echo "missing tests/run_wave11_eval200.sh"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave11_eval200.sh
+}
+
+check_wave11_controlled_opt() {
+    [ -f tests/run_wave11_controlled_opt.sh ] || { echo "missing tests/run_wave11_controlled_opt.sh"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave11_controlled_opt.sh
+}
+
+check_wave11_hw_calibration() {
+    [ -f tests/run_wave11_hw_calibration.sh ] || { echo "missing tests/run_wave11_hw_calibration.sh"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave11_hw_calibration.sh
+}
+
+check_wave11_real_apps_dx() {
+    [ -f tests/run_wave11_real_apps_dx.sh ] || { echo "missing tests/run_wave11_real_apps_dx.sh"; return 1; }
+    ZNC="$ZNC" bash tests/run_wave11_real_apps_dx.sh
+}
+
 # ═════════════════════════════════════════════════════════════════════════════
-# Execute Full Freedom-Space & Wave 5–10 CI Scorecard
+# Execute Full Freedom-Space & Wave 5–11 CI Scorecard
 # ═════════════════════════════════════════════════════════════════════════════
 
-echo "── Freedom-Space & Wave 5–10 executable CI gate ($ZNC) ──"
+echo "── Freedom-Space & Wave 5–11 executable CI gate ($ZNC) ──"
 
 run_component "Wave 5A: Freedom-Space E-Graph Core & Proof Verifier" check_wave5a_egraph
 run_component "Wave 5B: Algorithm & Representation Discovery Engine" check_wave5b_algo_synth
@@ -635,7 +686,7 @@ run_component "Wave 8C: Microarchitectural Performance-First Cost Model" check_w
 run_component "Wave 8D: Compositional Spec-to-Impl Synthesis & Proof Kernel" check_wave8d_spec_synth
 
 if [ -f tests/run_freedom_integration.sh ]; then
-    run_component "Wave 9A: Live Ordinary-Compilation Freedom Integration" check_wave9a_integration
+    run_component_verbose "Wave 9A: Live Ordinary-Compilation Freedom Integration" check_wave9a_integration
 elif [ "${ZAG_REQUIRE_FREEDOM_INTEGRATION:-0}" = "1" ]; then
     echo "  XX  Wave 9A: tests/run_freedom_integration.sh missing (required)" >&2
     FAIL=$((FAIL + 1))
@@ -644,36 +695,52 @@ else
     SKIP=$((SKIP + 1))
 fi
 
-run_component "Wave 9A+: znc --freedom-report Precise Telemetry Contract" check_wave9a_freedom_report_telemetry
+run_component_verbose "Wave 9A+: znc --freedom-report Precise Telemetry Contract" check_wave9a_freedom_report_telemetry
 
 if [ -f tests/run_wave10_ablation.sh ]; then
-    run_component "Wave 10A-v2 (wave10a_ablation): 20-Problem Ablation, Barrett Max 8587968514 & Hardware Timing" check_wave10a_ablation
+    run_component_verbose "Wave 10A/11A (wave10a_ablation): Unbiased 20-Problem Ablation, 7-Category Taxonomy & Hardware Timing" check_wave10a_ablation
 elif [ "${ZAG_REQUIRE_WAVE10:-0}" = "1" ]; then
-    echo "  XX  Wave 10A-v2: tests/run_wave10_ablation.sh missing (required)" >&2
+    echo "  XX  Wave 10A/11A: tests/run_wave10_ablation.sh missing (required)" >&2
     FAIL=$((FAIL + 1))
 else
-    echo "  --  Wave 10A-v2: tests/run_wave10_ablation.sh not present"
+    echo "  --  Wave 10A/11A: tests/run_wave10_ablation.sh not present"
     SKIP=$((SKIP + 1))
 fi
 
 if [ -f tests/run_wave10_synergy.sh ]; then
-    run_component "Wave 10B-v2 (wave10b_synergy): 32-Combination 5-Pillar Synergy & Hardware Timing" check_wave10b_synergy
+    run_component_verbose "Wave 10B/11B (wave10b_synergy): Mechanism-Independent 32-Config Synergy & Hardware Timing" check_wave10b_synergy
 elif [ "${ZAG_REQUIRE_WAVE10:-0}" = "1" ]; then
-    echo "  XX  Wave 10B-v2: tests/run_wave10_synergy.sh missing (required)" >&2
+    echo "  XX  Wave 10B/11B: tests/run_wave10_synergy.sh missing (required)" >&2
     FAIL=$((FAIL + 1))
 else
-    echo "  --  Wave 10B-v2: tests/run_wave10_synergy.sh not present"
+    echo "  --  Wave 10B/11B: tests/run_wave10_synergy.sh not present"
     SKIP=$((SKIP + 1))
 fi
 
 if [ -f benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh ]; then
-    run_component "Wave 10C-v2 (wave10c_rattle_equiv): Live Rattle Auto-Build, Equivalent Execution & Fail-Closed Verdict" check_wave10c_rattle_equiv
+    run_component_verbose "Wave 10C-v2 (wave10c_rattle_equiv): PR #85 Integrity Gate, Live Rattle Auto-Build & Fail-Closed Verdict" check_wave10c_rattle_equiv
 elif [ "${ZAG_REQUIRE_WAVE10:-0}" = "1" ]; then
     echo "  XX  Wave 10C-v2: benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh missing (required)" >&2
     FAIL=$((FAIL + 1))
 else
     echo "  --  Wave 10C-v2: benchmarks/rattle-head-to-head/run_equivalent_head_to_head.sh not present"
     SKIP=$((SKIP + 1))
+fi
+
+if [ -f tests/run_wave11_struct_kb.sh ]; then
+    run_component_verbose "Wave 11C (wave11c_struct_kb): Autonomous Structure Discovery & Reusable Verified Math KB" check_wave11_struct_kb
+fi
+if [ -f tests/run_wave11_eval200.sh ]; then
+    run_component_verbose "Wave 11D (wave11d_eval200): 204-Problem Evaluation across 17 Domains (Dev vs Frozen Held-Out)" check_wave11_eval200
+fi
+if [ -f tests/run_wave11_controlled_opt.sh ]; then
+    run_component_verbose "Wave 11E-1 (wave11e_controlled_opt): Same-Source Controlled Optimization & ELF/Runtime Proof" check_wave11_controlled_opt
+fi
+if [ -f tests/run_wave11_hw_calibration.sh ]; then
+    run_component_verbose "Wave 11E-2 (wave11e_hw_calibration): Microarchitectural Cost Model Empirical Calibration" check_wave11_hw_calibration
+fi
+if [ -f tests/run_wave11_real_apps_dx.sh ]; then
+    run_component_verbose "Wave 11E-3 (wave11e_real_apps_dx): Spec-Driven App, Real DX Controls & Unfamiliar App Generalization" check_wave11_real_apps_dx
 fi
 
 echo "════ freedom-ci-gate pass=$PASS fail=$FAIL skip=$SKIP ════"

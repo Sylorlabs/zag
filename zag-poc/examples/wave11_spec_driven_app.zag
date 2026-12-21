@@ -1,0 +1,287 @@
+// examples/wave11_spec_driven_app.zag — Wave 11 Sections 9 & 10:
+// Realistic Spec-Driven Ordinary Zag Application (Streaming Telemetry Ingest,
+// Prefix-Filtered Aggregation & Integrity Verification) — Unfamiliar Third App.
+//
+// Developer Experience (DX) Workflow (zero daemon, zero bit-twiddling, zero asm):
+//   1. Fast default zero-daemon build:
+//        znc examples/wave11_spec_driven_app.zag --no-zagd -o /tmp/telemetry_app
+//   2. Inspect exact compiler-derived rewrites, proofs & provenance digest:
+//        znc examples/wave11_spec_driven_app.zag --freedom-report --no-zagd -o /tmp/telemetry_app
+//   3. Opt out for debugging or A/B baseline comparison:
+//        znc examples/wave11_spec_driven_app.zag --no-freedom --freedom-report --no-zagd -o /tmp/telemetry_base
+//   4. Pin target ISA / enable vectorization explicitly:
+//        znc examples/wave11_spec_driven_app.zag --cpu=x86-64-v3 --vectorize=on --freedom-report --no-zagd -o /tmp/telemetry_v3
+//
+// Notice how the programmer writes clean, readable behavior + declarative
+// contracts (`@pure`, `@noalloc`, `@realtime`) without manual shift-add
+// bit-twiddling or hand-written assembly. Zag's Freedom-Space pass automatically
+// derives constant-multiply strength reductions (`* 3`, `* 7`, `* 15`, `* 31`,
+// `* 45`, `* 63`, `* 127`) and algebraic simplifications while enforcing `@noalloc`
+// and `@realtime` statically at compile time.
+//
+// CLI modes:
+//   --mode verify (default) : Run correctness self-tests and print golden digest
+//   --mode bench            : Run multi-pass streaming ingest & aggregation bench
+
+// ── Domain Specification: Telemetry Record Aggregation State ─────────────────
+// Clean value struct holding fused single-pass aggregates over matching records.
+struct TelemetryAgg {
+    matched_count: i64,
+    sum_latency_us: i64,
+    min_latency_us: i64,
+    max_latency_us: i64,
+    weighted_risk_score: i64,
+    rolling_checksum: i64,
+}
+
+// ── Declarative Spec-Driven Pure Scoring Kernel (@pure @noalloc @realtime) ───
+// Clean domain formula combining latency, delta magnitude, and severity tier.
+// Contains natural small-constant weights that Freedom-Space derives into
+// shift/add/sub/lea sequences automatically without manual programmer bit-twiddling.
+fn score_telemetry_event(latency_us: i64, delta: i64, severity: i64) i64 @pure @noalloc @realtime {
+    let base: i64 = (latency_us + 0) * 1;
+    let sev_w: i64 = (severity * 31) + (severity * 7);
+    let lat_w: i64 = (base * 15) + (base * 3);
+    let del_w: i64 = (delta * 45) + (delta * 9);
+    let zero_guard: i64 = (severity ^ severity) + (delta & 0);
+    return lat_w + sev_w + del_w + zero_guard;
+}
+
+// ── Declarative Prefix Matcher (@pure @noalloc @realtime) ────────────────────
+// Checks whether record key at `keys[offset .. offset + prefix_len]` matches
+// `prefix[0 .. prefix_len]`. Written cleanly without manual SWAR intrinsics.
+fn matches_service_prefix(keys: *u8, offset: i32, prefix: *u8, prefix_len: i32) i32 @noalloc @realtime {
+    let i: i32 = 0;
+    while (i < prefix_len) {
+        if (keys[offset + i] != prefix[i]) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ── Declarative Rolling Integrity Checksum (@noalloc @realtime) ──────────────
+// Folds matched event score and channel ID into a running integrity digest.
+fn fold_integrity_digest(prev: i64, score: i64, channel_id: i64) i64 @pure @noalloc @realtime {
+    let step: i64 = (prev * 63) + (score * 17) + (channel_id * 127) + 19;
+    return step ^ ((step >> 13) & 4294967295);
+}
+
+// ── Streaming Prefix-Filtered Aggregation Pipeline (@noalloc @realtime) ──────
+// Processes `n_records` telemetry events stored in compact column buffers
+// (SoA layout: keys[n * key_stride], latency[n], delta[n], severity[n], chan[n])
+// under strict zero-allocation and real-time contracts.
+fn aggregate_telemetry_stream(
+    keys: *u8,
+    key_stride: i32,
+    latency: *i64,
+    delta: *i64,
+    severity: *i64,
+    channel: *i64,
+    n_records: i32,
+    prefix: *u8,
+    prefix_len: i32
+) TelemetryAgg @noalloc @realtime {
+    let matched: i64 = 0;
+    let sum_lat: i64 = 0;
+    let min_lat: i64 = 9223372036854775807;
+    let max_lat: i64 = 0 - 9223372036854775807;
+    let risk_acc: i64 = 0;
+    let digest: i64 = 1469598103;
+
+    let i: i32 = 0;
+    while (i < n_records) {
+        let off: i32 = i * key_stride;
+        if (matches_service_prefix(keys, off, prefix, prefix_len) == 1) {
+            let lat: i64 = latency[i];
+            let del: i64 = delta[i];
+            let sev: i64 = severity[i];
+            let ch: i64 = channel[i];
+
+            matched = matched + 1;
+            sum_lat = sum_lat + lat;
+            if (lat < min_lat) { min_lat = lat; }
+            if (lat > max_lat) { max_lat = lat; }
+
+            let sc: i64 = score_telemetry_event(lat, del, sev);
+            risk_acc = risk_acc + sc;
+            digest = fold_integrity_digest(digest, sc, ch);
+        }
+        i = i + 1;
+    }
+
+    if (matched == 0) {
+        min_lat = 0;
+        max_lat = 0;
+    }
+
+    return TelemetryAgg{
+        .matched_count = matched,
+        .sum_latency_us = sum_lat,
+        .min_latency_us = min_lat,
+        .max_latency_us = max_lat,
+        .weighted_risk_score = risk_acc,
+        .rolling_checksum = digest,
+    };
+}
+
+// ── Deterministic Synthetic Telemetry Stream Generator ───────────────────────
+// Populates 4 realistic service namespaces ("svc.edge.", "svc.core.",
+// "svc.auth.", "svc.bill.") with deterministic LCG metrics.
+fn fill_telemetry_corpus(
+    keys: *u8,
+    key_stride: i32,
+    latency: *i64,
+    delta: *i64,
+    severity: *i64,
+    channel: *i64,
+    n_records: i32
+) void @noalloc @realtime {
+    let st: u64 = 305419896 as u64;
+    let m32: u64 = 4294967295 as u64;
+    let i: i32 = 0;
+    while (i < n_records) {
+        st = ((st * (1664525 as u64)) + (1013904223 as u64)) & m32;
+        let off: i32 = i * key_stride;
+        // Common prefix "svc."
+        keys[off + 0] = 115 as u8; // 's'
+        keys[off + 1] = 118 as u8; // 'v'
+        keys[off + 2] = 99 as u8;  // 'c'
+        keys[off + 3] = 46 as u8;  // '.'
+        let ns: i32 = (i & 3);
+        if (ns == 0) {
+            // "edge."
+            keys[off + 4] = 101 as u8;
+            keys[off + 5] = 100 as u8;
+            keys[off + 6] = 103 as u8;
+            keys[off + 7] = 101 as u8;
+        } else if (ns == 1) {
+            // "core."
+            keys[off + 4] = 99 as u8;
+            keys[off + 5] = 111 as u8;
+            keys[off + 6] = 114 as u8;
+            keys[off + 7] = 101 as u8;
+        } else if (ns == 2) {
+            // "auth."
+            keys[off + 4] = 97 as u8;
+            keys[off + 5] = 117 as u8;
+            keys[off + 6] = 116 as u8;
+            keys[off + 7] = 104 as u8;
+        } else {
+            // "bill."
+            keys[off + 4] = 98 as u8;
+            keys[off + 5] = 105 as u8;
+            keys[off + 6] = 108 as u8;
+            keys[off + 7] = 108 as u8;
+        }
+        keys[off + 8] = 46 as u8; // '.'
+        let k: i32 = 9;
+        while (k < key_stride) {
+            keys[off + k] = (97 + (((st as i32) + k) & 15)) as u8;
+            k = k + 1;
+        }
+
+        latency[i] = 50 + (((st >> (8 as u64)) & (4095 as u64)) as i64);
+        delta[i] = (((st >> (16 as u64)) & (255 as u64)) as i64) - 128;
+        severity[i] = 1 + (((st >> (24 as u64)) & (3 as u64)) as i64);
+        channel[i] = (i & 63) as i64;
+        i = i + 1;
+    }
+}
+
+fn parse_mode() i32 {
+    let argc: i32 = _zag_argc();
+    let i: i32 = 1;
+    while (i < argc) {
+        let a: []u8 = _zag_arg(i);
+        if (@strEq(a, "--mode=bench")) { return 1; }
+        if (@strEq(a, "--mode") && (i + 1) < argc) {
+            if (@strEq(_zag_arg(i + 1), "bench")) { return 1; }
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main() i32 {
+    let mode: i32 = parse_mode();
+    let n_records: i32 = 200000;
+    let key_stride: i32 = 16;
+    let passes: i32 = 1;
+    if (mode == 1) { passes = 30; } // 30 * 200,000 = 6,000,000 records scanned
+
+    let raw_keys: *u8 = _zag_malloc((n_records * key_stride) as i64);
+    let raw_lat: *u8 = _zag_malloc(((n_records as i64) * (@sizeOf[i64]() as i64)));
+    let raw_del: *u8 = _zag_malloc(((n_records as i64) * (@sizeOf[i64]() as i64)));
+    let raw_sev: *u8 = _zag_malloc(((n_records as i64) * (@sizeOf[i64]() as i64)));
+    let raw_ch: *u8 = _zag_malloc(((n_records as i64) * (@sizeOf[i64]() as i64)));
+    let raw_pfx: *u8 = _zag_malloc(16);
+
+    let keys: *u8 = raw_keys;
+    let latency: *i64 = raw_lat as *i64;
+    let delta: *i64 = raw_del as *i64;
+    let severity: *i64 = raw_sev as *i64;
+    let channel: *i64 = raw_ch as *i64;
+    let pfx: *u8 = raw_pfx;
+
+    // Filter prefix: "svc.core." (9 bytes)
+    pfx[0] = 115 as u8;
+    pfx[1] = 118 as u8;
+    pfx[2] = 99 as u8;
+    pfx[3] = 46 as u8;
+    pfx[4] = 99 as u8;
+    pfx[5] = 111 as u8;
+    pfx[6] = 114 as u8;
+    pfx[7] = 101 as u8;
+    pfx[8] = 46 as u8;
+
+    fill_telemetry_corpus(keys, key_stride, latency, delta, severity, channel, n_records);
+
+    let total_matched: i64 = 0;
+    let total_risk: i64 = 0;
+    let final_digest: i64 = 0;
+    let last_min: i64 = 0;
+    let last_max: i64 = 0;
+    let p: i32 = 0;
+    while (p < passes) {
+        let idx_mod: i32 = p * 4 + 1;
+        latency[idx_mod] = latency[idx_mod] + 1;
+        let agg: TelemetryAgg = aggregate_telemetry_stream(
+            keys, key_stride, latency, delta, severity, channel, n_records, pfx, 9
+        );
+        total_matched = total_matched + agg.matched_count;
+        total_risk = total_risk + agg.weighted_risk_score;
+        final_digest = ((final_digest * 31) ^ agg.rolling_checksum) + (p as i64);
+        last_min = agg.min_latency_us;
+        last_max = agg.max_latency_us;
+        p = p + 1;
+    }
+
+    _zag_print("WAVE11_SPEC_APP mode=");
+    if (mode == 1) { _zag_print("bench"); } else { _zag_print("verify"); }
+    _zag_print(" matched=");
+    _zag_print(_zag_i64_to_str(total_matched));
+    _zag_print(" min_us=");
+    _zag_print(_zag_i64_to_str(last_min));
+    _zag_print(" max_us=");
+    _zag_print(_zag_i64_to_str(last_max));
+    _zag_print(" risk=");
+    _zag_print(_zag_i64_to_str(total_risk));
+    _zag_print(" digest=");
+    _zag_println(_zag_i64_to_str(final_digest));
+
+    let rc: i32 = 0;
+    if (mode == 0 && total_matched != 50000) {
+        rc = 1;
+    }
+
+    _zag_free(raw_pfx as *i8);
+    _zag_free(raw_ch as *i8);
+    _zag_free(raw_sev as *i8);
+    _zag_free(raw_del as *i8);
+    _zag_free(raw_lat as *i8);
+    _zag_free(raw_keys as *i8);
+    return rc;
+}

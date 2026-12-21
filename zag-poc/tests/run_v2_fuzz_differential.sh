@@ -587,7 +587,7 @@ fn gen_arithmetic(buf: *u8, cap: i64, st: *i64) i64 {
     p = emit_str(buf, p, cap, "    let r2: i64 = step(r1, a - b, d);\n");
     p = emit_str(buf, p, cap, "    let r3: i32 = ((r1 as i32) - (r2 as i32)) + ((a / d) as i32);\n");
     p = emit_str(buf, p, cap, "    print_int(r1); print_int(r2); print_int(r3 as i64);\n");
-    p = emit_str(buf, p, cap, "    let code: i64 = (r1 ^ r2 ^ (r3 as i64)) & 125;\n");
+    p = emit_str(buf, p, cap, "    let code: i64 = (r1 ^ r2 ^ (r3 as i64)) & 63;\n");
     p = emit_str(buf, p, cap, "    return code as i32;\n}\n");
     return p;
 }
@@ -606,7 +606,7 @@ fn gen_bitwise(buf: *u8, cap: i64, st: *i64) i64 {
     p = emit_str(buf, p, cap, "    let b: u32 = ((x as u32) ^ (y as u32)) & m;\n");
     p = emit_str(buf, p, cap, "    let c: u64 = ((x as u64) | ((y as u64) << 12)) ^ (b as u64);\n");
     p = emit_str(buf, p, cap, "    print_int(a); print_int(b as i64); print_int((c & 2147483647) as i64);\n");
-    p = emit_str(buf, p, cap, "    return ((a ^ (b as i64) ^ (c as i64)) & 125) as i32;\n}\n");
+    p = emit_str(buf, p, cap, "    return ((a ^ (b as i64) ^ (c as i64)) & 63) as i32;\n}\n");
     return p;
 }
 
@@ -628,7 +628,7 @@ fn gen_shifts(buf: *u8, cap: i64, st: *i64) i64 {
     p = emit_str(buf, p, cap, "    let w: u64 = ((u as u64) << "); p = emit_int(buf, p, cap, s3); p = emit_str(buf, p, cap, ") | 1;\n");
     p = emit_str(buf, p, cap, "    let z: u64 = shr64u(w, "); p = emit_int(buf, p, cap, s4); p = emit_str(buf, p, cap, ");\n");
     p = emit_str(buf, p, cap, "    print_int(u as i64); print_int(s as i64); print_int((z & 2147483647) as i64);\n");
-    p = emit_str(buf, p, cap, "    return (((u as i64) ^ (s as i64) ^ (z as i64)) & 125) as i32;\n}\n");
+    p = emit_str(buf, p, cap, "    return (((u as i64) ^ (s as i64) ^ (z as i64)) & 63) as i32;\n}\n");
     return p;
 }
 
@@ -649,7 +649,7 @@ fn gen_signed_unsigned(buf: *u8, cap: i64, st: *i64) i64 {
     p = emit_str(buf, p, cap, "    let r: u64 = hi % ((ub as u64) + 1);\n");
     p = emit_str(buf, p, cap, "    let mix: i64 = ((ua as i64) * 3 + (ub as i64)) + cmp1 + ((q & 65535) as i64) + (r as i64);\n");
     p = emit_str(buf, p, cap, "    print_int(cmp1); print_int((q & 2147483647) as i64); print_int(r as i64); print_int(mix);\n");
-    p = emit_str(buf, p, cap, "    return (mix & 125) as i32;\n}\n");
+    p = emit_str(buf, p, cap, "    return (mix & 63) as i32;\n}\n");
     return p;
 }
 
@@ -677,7 +677,7 @@ fn gen_structs(buf: *u8, cap: i64, st: *i64) i64 {
     p = emit_str(buf, p, cap, "    let s2: State = advance(s1, "); p = emit_int(buf, p, cap, k + 1); p = emit_str(buf, p, cap, ");\n");
     p = emit_str(buf, p, cap, "    let out: i64 = s0.a + (s0.b as i64) + (copy.b as i64) + s2.a + (s2.c as i64);\n");
     p = emit_str(buf, p, cap, "    print_int(s0.b as i64); print_int(copy.b as i64); print_int(s2.a); print_int(out);\n");
-    p = emit_str(buf, p, cap, "    return (out & 125) as i32;\n}\n");
+    p = emit_str(buf, p, cap, "    return (out & 63) as i32;\n}\n");
     return p;
 }
 
@@ -708,7 +708,7 @@ fn gen_control_flow(buf: *u8, cap: i64, st: *i64) i64 {
     p = emit_str(buf, p, cap, "            acc = acc ^ ((w as i64) + (i as i64));\n");
     p = emit_str(buf, p, cap, "        }\n    }\n");
     p = emit_str(buf, p, cap, "    print_int(i as i64); print_int(acc);\n");
-    p = emit_str(buf, p, cap, "    return (acc & 125) as i32;\n}\n");
+    p = emit_str(buf, p, cap, "    return (acc & 63) as i32;\n}\n");
     return p;
 }
 

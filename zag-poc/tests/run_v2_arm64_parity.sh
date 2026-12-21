@@ -77,7 +77,7 @@ binary_has_arm64_word() {
   local word_hex=$2
   local words
   words=$(od -An -tx4 -v "$bin" | tr -s ' \n' '\n')
-  printf '%s\n' "$words" | grep -iq "^${word_hex}$"
+  grep -iq "^${word_hex}$" <<< "$words"
 }
 
 expect_exit() {

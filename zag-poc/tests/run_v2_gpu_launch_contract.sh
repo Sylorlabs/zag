@@ -145,12 +145,12 @@ fn test_buffer_err(limits: GpuDeviceLimits, desc: GpuBufferDescriptor) !i32 {
     return 0;
 }
 
-fn test_arm_canary(out: @borrows *i32, count: i64, canary: i32) !i32 {
+fn test_arm_canary(out: @borrows_mut *i32, count: i64, canary: i32) !i32 {
     try gpu_arm_guard_canary(out, count, canary);
     return 0;
 }
 
-fn test_finish_checked(out: @borrows *i32, count: i64, expected: i32, canary: i32, driver_rc: i32) !i32 {
+fn test_finish_checked(out: @borrows_mut *i32, count: i64, expected: i32, canary: i32, driver_rc: i32) !i32 {
     let outcome: GpuFillOutcome = try gpu_finish_fill_checked(out, count, expected, canary, driver_rc);
     return outcome.driver_rc;
 }

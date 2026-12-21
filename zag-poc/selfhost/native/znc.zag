@@ -3077,19 +3077,78 @@ fn znc_freedom_enabled() i32 {
     return (has_flag("--no-freedom") == 0) as i32;
 }
 
+fn znc_freedom_pin_arch_flag() []u8 {
+    let i: i32 = 1;
+    let ac: i32 = _zag_argc();
+    while (i < ac) {
+        let a: []u8 = _zag_arg(i);
+        if (starts_with(a, "--freedom-pin=") == 1) { return a[14..]; }
+        if (@strEq(a, "--freedom-pin") && i + 1 < ac) { return _zag_arg(i + 1); }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn znc_freedom_reject_mask() i32 {
+    let mask: i32 = 0;
+    let i: i32 = 1;
+    let ac: i32 = _zag_argc();
+    while (i < ac) {
+        let a: []u8 = _zag_arg(i);
+        let v: []u8 = "";
+        if (starts_with(a, "--freedom-reject=") == 1) { v = a[17..]; }
+        else if (@strEq(a, "--freedom-reject") && i + 1 < ac) { v = _zag_arg(i + 1); i = i + 1; }
+        if (v.len > 0) {
+            if (@strEq(v, "const-fold")) { mask = mask | zfp_rej_const_fold(); }
+            else if (@strEq(v, "identity")) { mask = mask | zfp_rej_identity(); }
+            else if (@strEq(v, "bitwise")) { mask = mask | zfp_rej_bitwise(); }
+            else if (@strEq(v, "const-mul")) { mask = mask | zfp_rej_const_mul(); }
+            else if (@strEq(v, "native-mul")) { mask = mask | 16; }
+            else if (@strEq(v, "all")) { mask = mask | 31; }
+        }
+        i = i + 1;
+    }
+    return mask;
+}
+
 fn znc_freedom_arch_id(features: X86Features) i32 {
+    let pinned: []u8 = znc_freedom_pin_arch_flag();
+    if (@strEq(pinned, "zen5")) { return ARCH_X86_ZEN5(); }
+    if (@strEq(pinned, "golden-cove")) { return ARCH_X86_GOLDEN_COVE(); }
+    if (@strEq(pinned, "neoverse-v2")) { return ARCH_ARM64_NEOVERSE_V2(); }
     if (features.avx512 >= 1) { return ARCH_X86_ZEN5(); }
     if (features.avx2 >= 1) { return ARCH_X86_GOLDEN_COVE(); }
     return ARCH_X86_ZEN5();
 }
 
-// Production Freedom-Space ZIR pass (Wave 9A): invokes Wave 8B/8C/8D via
-// zir_freedom_pass.zag, failing closed to raw ZIR if post-pass verify_module
-// or Wave 8D proof verification fails.
+// Production Freedom-Space ZIR pass (Wave 9A + Wave 11 DX controls): invokes
+// Wave 8B/8C/8D via zir_freedom_pass.zag, supporting programmer --freedom-pin,
+// --freedom-reject, and --freedom-inspect controls, failing closed to raw ZIR
+// if post-pass verify_module or Wave 8D proof verification fails.
 fn znc_apply_freedom(a: ZirAuthority, features: X86Features, out_stats: *ZfpPassStats) ZirAuthority {
     let arch_id: i32 = znc_freedom_arch_id(features);
-    let fres: ZfpPassResult = zfp_optimize_module_for_arch(a.module, arch_id);
+    let rej_mask: i32 = znc_freedom_reject_mask();
+    let fres: ZfpPassResult = zfp_optimize_module_with_policy(a.module, arch_id, rej_mask);
     out_stats.* = fres.stats;
+    if (has_flag("--freedom-inspect") == 1) {
+        let pi: i32 = 0;
+        while (pi < fres.proofs.len) {
+            let pr: ZfpRewriteProof = fres.proofs.data[pi];
+            _zag_print("znc freedom-inspect: fn_idx=");
+            _zag_print(_zag_i64_to_str(pr.func_index as i64));
+            _zag_print(" op_idx=");
+            _zag_print(_zag_i64_to_str(pr.op_index as i64));
+            _zag_print(" law=");
+            _zag_print(pr.law_name);
+            _zag_print(" result=");
+            _zag_print(pr.result_ssa);
+            _zag_print(" cycles_saved=");
+            _zag_print(_zag_i64_to_str(pr.cycles_saved));
+            _zag_print(" digest=");
+            _zag_println(_zag_i64_to_str(pr.entry_digest));
+            pi = pi + 1;
+        }
+    }
     free[ZfpRewriteProof](&fres.proofs);
     if (fres.stats.verified_ok != 1 || fres.stats.spec_proof_verified != 1 ||
         verify_module(fres.module) != 0 || zir_module_ssa_unique_all(fres.module) == 0) {
@@ -6970,6 +7029,9 @@ fn znc_print_help() void {
         _zag_println("    --cache-report      report validated hit/miss, lowering count, and substitution");
         _zag_println("    --no-freedom        disable default Freedom-Space ZIR & native derivation pass");
         _zag_println("    --freedom-report    report Freedom-Space ZIR & native derivation metrics");
+        _zag_println("    --freedom-inspect   emit per-rewrite proof & cycle-savings trace");
+        _zag_println("    --freedom-reject=F  reject a rewrite family (const-fold|identity|bitwise|const-mul|native-mul|all)");
+        _zag_println("    --freedom-pin=ARCH  pin microarch profile (zen5|golden-cove|neoverse-v2)");
         _zag_println("    --foreground-transform const-i32-add-v1  explicitly opt into the checked i32-add rule");
         _zag_println("    --experimental-affine-loops  opt into bounded i32 recurrence lowering on Linux x86-64");
         _zag_println("    --analyze-strict    treat analyzer findings as errors");
@@ -7396,7 +7458,12 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
     let safety_checked: i32 = has_flag("--safety=checked") | sanitize_memory;
     let v2_edition: i32 = @strEq(v2_project_edition(path), "2027") as i32;
     let foreground_transform:i32=foreground_transform_requested();
-    let zir_authority:ZirAuthority=zir_prepare_production_with_origins(code_decls,eff,unit.origins);
+    let need_zir_module:i32=(foreground_transform==1||snapshot.len>0||
+        has_flag("--emit-zir")==1||has_flag("--freedom-report")==1||
+        has_flag("--freedom-inspect")==1||znc_vectorize_requested()==1||
+        zir_native_ast_subset(code_decls)==1) as i32;
+    let zir_authority:ZirAuthority=zir_prepare_production_with_origins_streaming(
+        code_decls,eff,unit.origins,(need_zir_module==0) as i32);
     if(foreground_transform==1){
         if(unit.profile==ModuleProfile.script||safety_checked==1||v2_edition==1){
             map.free[i32](&eff);
@@ -7484,12 +7551,14 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
     // right after vectorization (unless --no-freedom, safety-checked, or
     // foreground transform builds), failing closed to raw ZIR on verify fault.
     let freedom_enabled: i32 = znc_freedom_enabled();
+    let freedom_reject_mask: i32 = znc_freedom_reject_mask();
+    let native_freedom_enabled: i32 = (freedom_enabled == 1 && (freedom_reject_mask & 16) == 0) as i32;
     let zir_freedom_invoked: i32 = 0;
     let zir_freedom_verified: i32 = 0;
     let native_freedom_invoked: i32 = 0;
     let freedom_stats: ZfpPassStats = zfp_empty_stats();
     if (freedom_enabled == 1 && safety_checked == 0 && foreground_transform == 0) {
-        if (zir_native_subset_supported(zir_authority) == 1 || has_flag("--freedom-report") == 1 || has_flag("--emit-zir") == 1) {
+        if (zir_native_subset_supported(zir_authority) == 1 || has_flag("--freedom-report") == 1 || has_flag("--freedom-inspect") == 1 || has_flag("--emit-zir") == 1) {
             zir_authority = znc_apply_freedom(zir_authority, selected_cpu.features, &freedom_stats);
             zir_freedom_invoked = 1;
             if (freedom_stats.verified_ok == 1 && freedom_stats.spec_proof_verified == 1) {
@@ -7584,6 +7653,13 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
         abi_text=_zag_str_concat(abi_text,_zag_i64_to_str(dynamic_mode));
         if (freedom_enabled == 1) {
             abi_text = _zag_str_concat(abi_text, "|freedom=on");
+            if (freedom_reject_mask != 0) {
+                abi_text = _zag_str_concat(abi_text, _zag_str_concat("|frej=", _zag_i64_to_str(freedom_reject_mask as i64)));
+            }
+            let fpin: []u8 = znc_freedom_pin_arch_flag();
+            if (fpin.len > 0) {
+                abi_text = _zag_str_concat(abi_text, _zag_str_concat("|fpin=", fpin));
+            }
         } else {
             abi_text = _zag_str_concat(abi_text, "|freedom=off");
         }
@@ -7610,8 +7686,8 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
             if(vok==0){free[Instr](&vstaged);_zag_println("znc: hot reload aborted — vector lowering refused (see messages above)");return 1;}
             let prog2:ArrayList[Instr]=regalloc(vstaged);
             free[Instr](&vstaged);
-            if (freedom_enabled == 1) { native_freedom_invoked = 1; }
-            let prog3:ArrayList[Instr]=optimize_freedom_consume_stats(&prog2,freedom_enabled,&native_derived_count,&native_rejected_count);
+            if (native_freedom_enabled == 1) { native_freedom_invoked = 1; }
+            let prog3:ArrayList[Instr]=optimize_freedom_consume_stats(&prog2,native_freedom_enabled,&native_derived_count,&native_rejected_count);
             free[Instr](&prog2);
             let opt:ArrayList[Instr]=peephole(prog3);
             free[Instr](&prog3);
@@ -7651,8 +7727,8 @@ fn znc_driver(snapshot:[]u8,session:*EditSession) i32 {
         if(vok==0){free[Instr](&vstaged);_zag_println("znc: build aborted — vector lowering refused (see messages above)");return 1;}
         let prog2:ArrayList[Instr]=regalloc(vstaged);
         free[Instr](&vstaged);
-        if (freedom_enabled == 1) { native_freedom_invoked = 1; }
-        let prog3:ArrayList[Instr]=optimize_freedom_consume_stats(&prog2,freedom_enabled,&native_derived_count,&native_rejected_count);
+        if (native_freedom_enabled == 1) { native_freedom_invoked = 1; }
+        let prog3:ArrayList[Instr]=optimize_freedom_consume_stats(&prog2,native_freedom_enabled,&native_derived_count,&native_rejected_count);
         free[Instr](&prog2);
         let opt:ArrayList[Instr]=peephole(prog3);
         free[Instr](&prog3);

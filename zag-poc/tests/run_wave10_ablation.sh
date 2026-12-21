@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# tests/run_wave10_ablation.sh — Wave 10A v2 Progressive Knowledge Ablation,
-# Exact Barrett Signed-64 Bound, Unsound Sampling Rejection Gate, 20-Problem
-# Held-Out Discovery & Real Hardware Timing Benchmark Harness.
+# tests/run_wave10_ablation.sh — Wave 11 (Section 2) Unbiased Progressive Knowledge
+# Ablation, Exact 7-Category Typed Failure Taxonomy, Exact Barrett Signed-64 Bound,
+# Unsound Sampling Rejection Gate, 20-Problem Held-Out Discovery & Real Hardware Benchmark.
 #
-# Part 1 (Pure Zag Ablation & Discovery Audit):
+# Part 1 (Pure Zag Unbiased Ablation & 7-Category Failure Taxonomy Audit):
 #   Compiles and executes `tests/freedom_ablation_test.zag` using `${ZNC:-./znc}`
 #   and independently validates:
+#     0. ZERO predetermined task-specific `if (level <= ...)` shortcuts in
+#        `selfhost/freedom_ablation_discover.zag` + `attempted_mask=1048575` (20/20) at L3..L0.
 #     1. Exact Barrett signed 64-bit multiplication bound (`8587968514` exact,
 #        `8587968515` rejected & overflow proven).
 #     2. Unsound observational sampling rejection gate (`ablation_verify_candidate_independent`
@@ -13,10 +15,12 @@
 #        `deployed=0`).
 #     3. Structured self-reporting of remaining/stripped mathematical structures across
 #        Levels 3, 2, 1, 0 (`LEVEL_STRUCTURES` lines).
-#     4. All 20 held-out problems (Original 11 + Families A–D) across Levels 3->2->1->0:
-#        L3=20/20, L2=20/20 (0 rules), L1=16/20 (4 honest NOT_DISCOVERED),
-#        L0=10/20 (10 honest NOT_DISCOVERED including gray_decode_4bit & gf2_crc4_step).
-#     5. Quotient pruning > 50%, >=3 cross-family lemma reuses at L3-L1, valid proof certs.
+#     4. Exact 7-category typed failure taxonomy (`FAILURE_REASON=...` lines covering ALL 8
+#        codes: FAIL_NONE through FAIL_MATHEMATICAL_IMPOSSIBILITY).
+#     5. Unbiased 20-problem held-out ablation curve across Levels 3->2->1->0:
+#        L3=20/20, L2=20/20 (0 rules), L1=18/20 (2 genuine failed: gf2_crc4_step, morton4),
+#        L0=11/20 (9 genuine failed; gray_decode_4bit autonomously derived via G^3!).
+#     6. Quotient pruning > 50%, >=3 lemma reuses at L3-L1 and >=2 at L0, valid proof certs.
 #
 # Part 2 (Real Hardware Timing Benchmark — Tight Loops over Millions of Iterations):
 #   Generates ephemeral harnesses ONLY inside `$WORK` (under /tmp, deleted on EXIT;
@@ -93,7 +97,7 @@ assert_contains() {
 }
 
 # ============================================================================
-# PART 1: PURE ZAG WAVE 10A v2 ABLATION & VERIFICATION SUITE
+# PART 1: PURE ZAG WAVE 11 UNBIASED ABLATION & FAILURE TAXONOMY SUITE
 # ============================================================================
 
 if [[ "$BENCH_CPP_ONLY" -eq 0 ]]; then
@@ -102,14 +106,23 @@ if [[ "$BENCH_CPP_ONLY" -eq 0 ]]; then
     exit 1
   fi
 
-  echo "════ wave10a-v2-ablation: testing $ZNC ════"
+  echo "════ wave11-unbiased-ablation: testing $ZNC ════"
 
   BIN="$WORK/freedom_ablation_test"
   TEST_SRC="$ROOT/tests/freedom_ablation_test.zag"
+  DISC_SRC="$ROOT/selfhost/freedom_ablation_discover.zag"
 
   if [[ ! -f "$TEST_SRC" ]]; then
     echo "XX missing test source: $TEST_SRC" >&2
     exit 1
+  fi
+
+  if [[ -f "$DISC_SRC" ]]; then
+    if grep -En '^[[:space:]]*if[[:space:]]*\([^)]*level[[:space:]]*<=' "$DISC_SRC" >/dev/null; then
+      fail "Req 0: found predetermined level-gated shortcut (if (level <= ...)) in $DISC_SRC"
+    else
+      ok "Req 0: zero predetermined if (level <= ...) shortcuts in selfhost/freedom_ablation_discover.zag"
+    fi
   fi
 
   "$ZNC" "$TEST_SRC" --no-foreground-cache --no-analyze --no-zagd -o "$BIN"
@@ -135,20 +148,52 @@ if [[ "$BENCH_CPP_ONLY" -eq 0 ]]; then
     "Req 3: Level 1 supplied structures manifest reported"
   assert_contains "$OUT" "LEVEL_STRUCTURES level=0 name=Level_0_Minimal_Axioms_Only rewrite_table=0 skeletons=0 mul_euclid=0 multi_shift=0 bv_semantics=1 verifier=1" \
     "Req 3: Level 0 minimal axioms manifest reported"
-  assert_contains "$OUT" "FAMILY1_DIVMOD divisors=12 universal_proof=1 add_flag_both=1 tamper_rejected=1" \
-    "Family 1: constructive Euclidean div/mod over 12 unseen divisors + tamper rejection"
+  assert_contains "$OUT" "FAMILY1_DIVMOD divisors=12 universal_proof=1 add_flag_both=1 l0_d2_coq_derived=1 tamper_rejected=1" \
+    "Family 1: constructive Euclidean div/mod over 12 unseen divisors + L0 d=2 COQ proof + tamper rejection"
   assert_contains "$OUT" "sat_add_u8_exhaustive=65536 lemma_promotions=2" \
     "Families 2-4: COQ discovery + exhaustive 65536-pair sat_add_u8 + lemma promotions"
-  assert_contains "$OUT" "FAMILIES_ABCD_NEW sat_sub_u8_exhaustive=65536 gf2_crc4_exhaustive=256 morton4_exhaustive=16 gray_decode_l0_not_discovered=1 affine_monoid_l2_ok=1" \
-    "Req 4: Unrelated held-out Families A-D verified (including honest L0 NOT_DISCOVERED)"
+  assert_contains "$OUT" "FAMILIES_ABCD_NEW sat_sub_u8_exhaustive=65536 gf2_crc4_exhaustive=256 morton4_exhaustive=16 gray_decode_l0_g3_derived=1 affine_monoid_l1_coq_derived=1 const_mul_l1_coq_derived=1 const_mul3_l0_coq_derived=1" \
+    "Req 4: Unbiased Families A-D & const_mul verified (L1 const_mul/affine & L0 gray_decode G^3 derived!)"
   assert_contains "$OUT" "FAMILY5_REPR" \
     "Family 5: AoS vs SoA vs Bit-Packed representation discovery & bijection proof"
-  assert_contains "$OUT" "TASK_STATUS level=0 idx=12 task=gray_decode_4bit status=NOT_DISCOVERED" \
-    "Req 4: Honest Level 0 NOT_DISCOVERED reported for gray_decode_4bit"
-  assert_contains "$OUT" "TASK_STATUS level=0 idx=13 task=gf2_crc4_step status=NOT_DISCOVERED" \
-    "Req 4: Honest Level 0 NOT_DISCOVERED reported for gf2_crc4_step"
-  assert_contains "$OUT" "WAVE10A_V2_ABLATION_PASS problems=20 barrett_bound=8587968514 unsound_gate=ok all_assertions=ok" \
-    "Zag native 20-problem test suite exited 0 with all assertions green"
+
+  # Assert ALL 8 typed failure taxonomy categories (0..7) are emitted & distinct
+  assert_contains "$OUT" "FAILURE_REASON=FAIL_NONE" \
+    "Taxonomy 0: FAILURE_REASON=FAIL_NONE emitted"
+  assert_contains "$OUT" "FAILURE_REASON=FAIL_INSUFFICIENT_EXPRESSIVENESS" \
+    "Taxonomy 1: FAILURE_REASON=FAIL_INSUFFICIENT_EXPRESSIVENESS emitted"
+  assert_contains "$OUT" "FAILURE_REASON=FAIL_MISSING_PRIMITIVE_SEMANTICS" \
+    "Taxonomy 2: FAILURE_REASON=FAIL_MISSING_PRIMITIVE_SEMANTICS emitted"
+  assert_contains "$OUT" "FAILURE_REASON=FAIL_BUDGET_EXHAUSTION" \
+    "Taxonomy 3: FAILURE_REASON=FAIL_BUDGET_EXHAUSTION emitted"
+  assert_contains "$OUT" "FAILURE_REASON=FAIL_FAILED_DERIVATION" \
+    "Taxonomy 4: FAILURE_REASON=FAIL_FAILED_DERIVATION emitted"
+  assert_contains "$OUT" "FAILURE_REASON=FAIL_INVALID_PROOF" \
+    "Taxonomy 5: FAILURE_REASON=FAIL_INVALID_PROOF emitted"
+  assert_contains "$OUT" "FAILURE_REASON=FAIL_UNSUPPORTED_REPRESENTATION" \
+    "Taxonomy 6: FAILURE_REASON=FAIL_UNSUPPORTED_REPRESENTATION emitted"
+  assert_contains "$OUT" "FAILURE_REASON=FAIL_MATHEMATICAL_IMPOSSIBILITY" \
+    "Taxonomy 7: FAILURE_REASON=FAIL_MATHEMATICAL_IMPOSSIBILITY emitted"
+  assert_contains "$OUT" "TAXONOMY_7CAT_ALL_EXERCISED codes=0,1,2,3,4,5,6,7 distinct=1" \
+    "Taxonomy summary: all 7 failure categories + FAIL_NONE exercised and verified"
+
+  # Spot-check unbiased per-task status & typed FAILURE_REASON lines
+  assert_contains "$OUT" "TASK_STATUS level=1 idx=10 task=const_mul_65521 attempted=1 status=DERIVED FAILURE_REASON=FAIL_NONE" \
+    "Unbiased L1: const_mul_65521 genuinely DERIVED by general shift-add-sub COQ"
+  assert_contains "$OUT" "TASK_STATUS level=1 idx=19 task=affine_monoid_compose attempted=1 status=DERIVED FAILURE_REASON=FAIL_NONE" \
+    "Unbiased L1: affine_monoid_compose genuinely DERIVED by general 5-var COQ"
+  assert_contains "$OUT" "TASK_STATUS level=1 idx=13 task=gf2_crc4_step attempted=1 status=NOT_DISCOVERED FAILURE_REASON=FAIL_BUDGET_EXHAUSTION" \
+    "Unbiased L1: gf2_crc4_step honest FAIL_BUDGET_EXHAUSTION"
+  assert_contains "$OUT" "TASK_STATUS level=1 idx=18 task=morton_part1by1_4bit attempted=1 status=NOT_DISCOVERED FAILURE_REASON=FAIL_INSUFFICIENT_EXPRESSIVENESS" \
+    "Unbiased L1: morton_part1by1_4bit honest FAIL_INSUFFICIENT_EXPRESSIVENESS"
+  assert_contains "$OUT" "TASK_STATUS level=0 idx=12 task=gray_decode_4bit attempted=1 status=DERIVED FAILURE_REASON=FAIL_NONE" \
+    "Unbiased L0: gray_decode_4bit genuinely DERIVED via promoted gray_encode G^3"
+  assert_contains "$OUT" "TASK_STATUS level=0 idx=9 task=repr_layout_pack attempted=1 status=NOT_DISCOVERED FAILURE_REASON=FAIL_UNSUPPORTED_REPRESENTATION" \
+    "Unbiased L0: repr_layout_pack honest FAIL_UNSUPPORTED_REPRESENTATION"
+  assert_contains "$OUT" "TASK_STATUS level=0 idx=10 task=const_mul_65521 attempted=1 status=NOT_DISCOVERED FAILURE_REASON=FAIL_BUDGET_EXHAUSTION" \
+    "Unbiased L0: const_mul_65521 honest FAIL_BUDGET_EXHAUSTION after genuine COQ search"
+  assert_contains "$OUT" "WAVE11_UNBIASED_ABLATION_PASS problems=20 barrett_bound=8587968514 unsound_gate=ok taxonomy_7cat=ok zero_shortcuts=1 all_assertions=ok" \
+    "Zag native 20-problem unbiased test suite exited 0 with all assertions green"
 
   check_level() {
     local lvl="$1"
@@ -162,7 +207,7 @@ if [[ "$BENCH_CPP_ONLY" -eq 0 ]]; then
       return
     fi
 
-    local total="" derived="" failed="" supplied="" unsound="" prune="" verified="" reuses="" certs_ok=""
+    local total="" derived="" failed="" supplied="" unsound="" prune="" verified="" reuses="" att="" certs_ok=""
     total="$(extract_kv "$line" "total")"
     derived="$(extract_kv "$line" "derived")"
     failed="$(extract_kv "$line" "failed")"
@@ -171,12 +216,19 @@ if [[ "$BENCH_CPP_ONLY" -eq 0 ]]; then
     prune="$(extract_kv "$line" "quotient_prune_pct")"
     verified="$(extract_kv "$line" "verified")"
     reuses="$(extract_kv "$line" "lemma_reuses")"
+    att="$(extract_kv "$line" "attempted_mask")"
     certs_ok="$(extract_kv "$line" "certs_ok")"
 
     if [[ "$total" == "20" && "$derived" == "$exp_derived" && "$failed" == "$exp_failed" ]]; then
-      ok "level=${lvl}: total=20 derived=${derived} failed=${failed} (honest 20-problem ablation)"
+      ok "level=${lvl}: total=20 derived=${derived} failed=${failed} (unbiased 20-problem ablation)"
     else
       fail "level=${lvl}: expected total=20 derived=${exp_derived} failed=${exp_failed}, got total=${total} derived=${derived} failed=${failed}"
+    fi
+
+    if [[ "$att" == "1048575" ]]; then
+      ok "level=${lvl}: attempted_mask=1048575 (all 20/20 tasks genuinely attempted)"
+    else
+      fail "level=${lvl}: expected attempted_mask=1048575, got '${att}'"
     fi
 
     if [[ "$req_zero_rules" == "1" ]]; then
@@ -208,8 +260,8 @@ if [[ "$BENCH_CPP_ONLY" -eq 0 ]]; then
 
   check_level 3 20 0 0
   check_level 2 20 0 1
-  check_level 1 16 4 1
-  check_level 0 10 10 1
+  check_level 1 18 2 1
+  check_level 0 11 9 1
 fi
 
 # ============================================================================

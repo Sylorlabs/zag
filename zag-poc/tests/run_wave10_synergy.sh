@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Wave 10B (v2): Complete 32-Configuration (2^5) Unified 5-Pillar Synergy &
+# Wave 11 — Section 3 (updating Wave 10B runner): Mechanism-Independent
+# 32-Configuration (2^5) Synergy, Pareto Frontier, Factorial Interaction &
 # Real Hardware Wall-Clock Benchmark Runner
 #
 # Compiles and executes via Zag's native `znc` compiler:
-#   1. tests/freedom_unified_synergy_test.zag     (Full 32-config 2^5 truth table + 5 LOO proofs)
+#   1. tests/freedom_unified_synergy_test.zag     (Mechanism-independent 2^5 truth table,
+#                                                  5 primary + 4 held-out workloads,
+#                                                  4D/5D Pareto frontier, 2^5 interactions)
 #   2. examples/wave10_realtime_adler_stream.zag  (--no-freedom vs Freedom ON vs g++ -O3)
 #   3. examples/wave10_branchless_ray_packet.zag  (--no-freedom vs Freedom ON vs g++ -O3)
 #   4. examples/wave10_lz_hash_pipeline.zag       (--no-freedom vs Freedom ON vs g++ -O3)
@@ -38,7 +41,7 @@ if [ "$BENCH_REPS" -lt 1 ] 2>/dev/null; then
     BENCH_REPS=5
 fi
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/zag-wave10-synergy.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/zag-wave11-synergy.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 now_ns() {
@@ -137,7 +140,7 @@ if command -v g++ >/dev/null 2>&1; then
 fi
 
 echo "================================================================================"
-echo "  Zag Wave 10B (v2): 32-Config (2^5) Synergy & Real Hardware Wall-Clock Gate"
+echo "  Zag Wave 11 (Section 3): Mechanism-Independent 2^5 Synergy & Wall-Clock Gate"
 echo "  Compiler   : $ZNC"
 echo "  Host       : $(uname -srm)"
 echo "  Bench reps : $BENCH_REPS timed runs (+1 warmup), median reported"
@@ -145,10 +148,12 @@ echo "  C++ ref    : $GPP_VER"
 echo "================================================================================"
 echo ""
 
-# ── 1. Complete 32-Configuration (2^5) Synergy Truth Table ───────────────────
-echo "[1/5] Compiling & running complete 32-config (2^5) truth table (tests/freedom_unified_synergy_test.zag)..."
+# ── 1. Mechanism-Independent 32-Configuration (2^5) Synergy & Interaction Suite ─
+echo "[1/5] Compiling & running mechanism-independent 32-config (2^5) suite (tests/freedom_unified_synergy_test.zag)..."
 compile_native_freedom_on tests/freedom_unified_synergy_test.zag "$tmp/synergy_test"
-"$tmp/synergy_test"
+synergy_out="$("$tmp/synergy_test")"
+printf '%s\n' "$synergy_out"
+printf '%s\n' "$synergy_out" | grep -Fq "wave11-mechanism-independent-synergy: PASS"
 echo ""
 
 # ── Optional C++ Reference Generator (strictly inside $tmp) ──────────────────
@@ -890,5 +895,5 @@ echo "|----------------|---------|--------------:|------------:|----------------
 cat "$SUMMARY_FILE"
 echo ""
 echo "================================================================================"
-echo "  WAVE 10B (v2) UNIFIED SYNERGY GATE: ALL 5 CHECKS PASSED"
+echo "  WAVE 11 (SECTION 3) MECHANISM-INDEPENDENT SYNERGY GATE: ALL 5 CHECKS PASSED"
 echo "================================================================================"
